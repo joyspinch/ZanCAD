@@ -1,0 +1,68 @@
+redraw full
+wait 4300
+redraw full
+clickid AssistButton
+wait 260
+clickid RoundCheck
+wait 260
+dump tree summary.json
+clickid IssueListToggle
+wait 260
+dump tree list.json
+clickid Finding0
+wait 260
+dump tree overlap.json
+redraw full
+dump pixels overlap.raw
+clickid IssueNext
+wait 260
+dump tree edge.json
+clickid IssueNext
+wait 260
+dump tree touch.json
+redraw full
+dump pixels touch.raw
+clickid IssueNext
+wait 260
+dump tree short.json
+redraw full
+dump pixels short.raw
+clickid IssueNext
+wait 260
+dump tree rim.json
+clickid IssueNext
+wait 260
+dump tree wrap.json
+clickid RoundLimit
+wait 170
+keydown 65 1
+keyup 65 1
+type 0
+wait 260
+dump tree edit.json
+char 13
+wait 270
+dump tree invalid.json
+clickid RoundLimit
+wait 170
+keydown 65 1
+keyup 65 1
+type 0.5
+wait 260
+char 13
+wait 270
+dump tree equal.json
+clickid IssueNext
+wait 260
+dump tree worst.json
+keydown 27 0
+keyup 27 0
+wait 270
+dump tree cancel.json
+clickid RoundCheck
+wait 260
+dump tree again.json
+clickid RoundBack
+wait 260
+dump tree back.json
+quit

@@ -1,0 +1,79 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+/* 打开 DWG（窗体部分）：找到用户安装的 ODA File Converter，后台转换成 DXF 再导入。
+ * 转换期间界面不卡；没装转换器时给出下载地址。见 core/Dwg.zan。 */
+partial class ZanCAD {
+    public const string OdaDownloadUrl = "https://www.opendesign.com/guestfiles/oda_file_converter";
+    bool dwgBusy;
+
+    void OpenDwg(string p) {
+        if (!File.Exists(p)) { ed.Say(I18n.T("File not found") + ": " + p); return; }
+        string conv = DwgBridge.Find(settings.DwgConverter);
+        if (conv == "") { ShowDwgHelp(); return; }
+        if (dwgBusy) { return; }
+        dwgBusy = true;
+        ed.Say(I18n.F("Converting {0} with ODA File Converter...", ZanCAD.FileName(p)));
+        ConvertDwgAsync(conv, p);
+    }
+
+    async void ConvertDwgAsync(string conv, string p) {
+        string work = ZanCAD.Home() + "/.zancad/dwg-work";
+        string dxf = await DwgBridge.ConvertAsync(conv, p, work);
+        string detail = DwgBridge.LastDetail;
+        Zan.Gui.Dispatcher.Post(() => { FinishDwgOpen(p, dxf, detail, work); });
+    }
+
+    void FinishDwgOpen(string p, string dxf, string detail, string work) {
+        dwgBusy = false;
+        if (dxf == "") {
+            ed.Say(I18n.F2("Could not convert {0}: {1}", ZanCAD.FileName(p), detail));
+            return;
+        }
+        string err = doc.Open(dxf);
+        try { Directory.DeleteRecursive(work); } catch (Exception) { }
+        if (err != "") { ed.Say(I18n.T(err) + ": " + p); return; }
+        // 打开的是转换结果：不把临时 DXF 当作文件路径；保存时默认存成同名 .zcad（已存在会先确认）
+        doc.FilePath = "";
+        ed.Cancel();
+        SetPathText(ZanCAD.WithExtension(p, ".zcad"));
+        RememberFile(p);
+        ed.Say(I18n.F("Opened {0}", p));
+        if (DxfIO.LastSkipped > 0) { ed.Say(I18n.F("Unsupported objects skipped: {0}", DxfIO.LastSkippedKinds)); }
+        view.ZoomExtents();
+        ed.Touch();
+    }
+
+    void ShowDwgHelp() {
+        string msg = I18n.T("Opening DWG files needs the free ODA File Converter, which is installed separately.") + "\n"
+            + I18n.F("Download: {0}", ZanCAD.OdaDownloadUrl) + "\n"
+            + I18n.T("Install it, then open the file again. If it is installed in another folder, use DWG CONVERTER <path>.");
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("OK"));
+        acts.Add(() => { });
+        labels.Add(I18n.T("Open download page"));
+        acts.Add(() => { Process.OpenUrl(ZanCAD.OdaDownloadUrl); });
+        ShowDialogEx(I18n.T("DWG files"), msg, labels, acts, 0);
+    }
+
+    void DwgCommand(string arg) {
+        string a = arg.Trim();
+        string sub = a;
+        string rest = "";
+        int sp = a.IndexOf(" ");
+        if (sp > 0) { sub = a.Substring(0, sp); rest = a.Substring(sp + 1).Trim(); }
+        if (sub.ToLower() == "converter") {
+            string path = ZanCAD.ExpandPath(rest);
+            if (rest != "" && DwgBridge.Find(path) == "") { ed.Say(I18n.F("File not found: {0}", path)); return; }
+            settings.DwgConverter = rest == "" ? "" : path;
+            settings.Save();
+        }
+        string found = DwgBridge.Find(settings.DwgConverter);
+        if (found == "") { ed.Say(I18n.T("ODA File Converter not found. DWG files cannot be opened until it is installed.")); ShowDwgHelp(); }
+        else { ed.Say(I18n.F("ODA File Converter: {0}", found)); }
+    }
+}

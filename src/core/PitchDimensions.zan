@@ -1,0 +1,114 @@
+using System;
+
+// The persistent cell order starts with the four corners. Walk grid coordinates
+// instead of sorting entity IDs, which can change as rows are inserted.
+public class PitchDimensions {
+    static bool Exists(List<DimBase> dims, DimEnt span) {
+        for (int i = 0; i < dims.Count; i = i+1) {
+            if (!(dims[i] is DimEnt)) { continue; }
+            DimEnt d = (DimEnt)dims[i];
+            bool forward = d.RefId1 == span.RefId1 && d.RefId2 == span.RefId2 && d.A.Same(span.A) && d.B.Same(span.B);
+            bool reverse = d.RefId1 == span.RefId2 && d.RefId2 == span.RefId1 && d.A.Same(span.B) && d.B.Same(span.A);
+            if (!(forward || reverse) || d.RefParam1 != span.RefParam1 || d.RefParam2 != span.RefParam2) { continue; }
+            if (d.Aligned || Math.Abs(Math.Sin(Geo.Rad(d.Angle-span.Angle))) < 1e-10) { return true; }
+        }
+        return false;
+    }
+    static bool Axis(Document doc, PlateLink link, DesignPlan plan, List<DimBase> dims, BBox box, bool horizontal, bool baseline) {
+        PlateGrid grid = link.Grid;
+        int n = horizontal ? grid.Columns : grid.Rows;
+        int stride = horizontal ? 1 : grid.Columns;
+        int param = grid.Axis == 0 ? 0 : DimBase.SlotCenter;
+        double unit = doc.Dim.TextH*Math.Max(doc.Dim.Scale,1.0);
+        double offset = Math.Max(5.0*unit,Math.Min(box.Width(),box.Height())*0.08);
+        double step = unit*3.0;
+        List<DimEnt> spans = new List<DimEnt>();
+        for (int i = 1; i < n; i = i+1) {
+            int left = grid.Cells.IndexOf(baseline ? 0 : (i-1)*stride);
+            int right = grid.Cells.IndexOf(i*stride);
+            if (left < 1 || right < 1 || left >= link.Ids.Count || right >= link.Ids.Count) { return false; }
+            int id1 = link.Ids[left]; int id2 = link.Ids[right];
+            P2 a = DimBase.ResolveRef(doc,id1,param); P2 b = DimBase.ResolveRef(doc,id2,param);
+            if (a == null || b == null || a.Same(b)) { return false; }
+            double gap = offset + (baseline ? (i-1)*step : 0.0);
+            DimEnt d = new DimEnt(a,b,new P2(box.MinX-gap,box.MinY-gap),doc.Dim.TextH);
+            d.Layer = doc.CurrentLayer; d.Aligned = false; d.Angle = horizontal ? 0.0 : 90.0;
+            d.RefId1 = id1; d.RefId2 = id2; d.RefParam1 = param; d.RefParam2 = param;
+            d.ApplyStyle(doc.Dim);
+            if (!PitchDimensions.Exists(dims,d)) { spans.Add(d); }
+        }
+        if (spans.Count == 0) { return true; }
+        // Give short pitches enough room for text and arrowheads. Keep each
+        // value centered between its anchors and rotate through up to four rows.
+        int lanes = 1;
+        if (!baseline && spans.Count > 1) {
+            for (int i = 0; i < spans.Count; i = i+1) {
+                DimEnt d = spans[i];
+                double needed = TextEnt.MeasureApprox(d.Label(),d.H)+d.Arr*2.0+d.H;
+                while (lanes < 4 && lanes < spans.Count && d.Measure()*lanes < needed) { lanes = lanes+1; }
+            }
+        }
+        if (lanes > 1) {
+            for (int i = 0; i < spans.Count; i = i+1) {
+                double shift = step*(i%lanes);
+                if (shift == 0.0) { continue; }
+                DimEnt d = spans[i];
+                d.Loc = d.Loc.Add(horizontal ? 0.0 : -shift,horizontal ? -shift : 0.0);
+                plan.StaggeredDimensions = plan.StaggeredDimensions+1;
+            }
+        }
+        // Move the entire row as a unit. Shared extension lines within a chain
+        // are intentional and must not be scored as collisions with each other.
+        int best = 0; int lowest = 100000; int crowded = 0;
+        for (int j = 0; j < 8; j = j+1) {
+            int score = 0; int count = 0;
+            for (int i = 0; i < spans.Count; i = i+1) {
+                DimEnt d = (DimEnt)spans[i].Clone();
+                d.Loc = d.Loc.Add(horizontal ? 0.0 : -j*step,horizontal ? -j*step : 0.0);
+                int cost = DimensionEdit.Penalty(doc,plan,d);
+                if (!baseline) {
+                    double label = TextEnt.MeasureApprox(d.Label(),d.H);
+                    // Adjacent extension lines can still cross a wide label even
+                    // after staggering. Flag these spans for manual review.
+                    if (d.Measure()*lanes < label+d.Arr*2.0+d.H || d.Measure() < label+d.H*0.7) { cost = cost+2; }
+                }
+                if (cost > 0) { count = count+1; }
+                score = score+cost;
+            }
+            if (score < lowest) { best = j; lowest = score; crowded = count; }
+            if (score == 0) { break; }
+        }
+        if (best != 0) { plan.MovedDimensions = plan.MovedDimensions+spans.Count; }
+        plan.CrowdedDimensions = plan.CrowdedDimensions+crowded;
+        for (int i = 0; i < spans.Count; i = i+1) {
+            DimEnt d = spans[i];
+            d.Loc = d.Loc.Add(horizontal ? 0.0 : -best*step,horizontal ? -best*step : 0.0);
+            plan.Preview.Add(d); plan.Bounds.AddBox(d.Bounds());
+        }
+        return true;
+    }
+    public static DesignPlan Create(Document doc, SelectionDesign edit, bool baseline, out string reason) {
+        reason = "Select a linked plate on the current editable layer.";
+        if (edit == null || edit.Link == null || edit.Dimension != null || !edit.Current(doc) || edit.Constrained()) { return null; }
+        PlateLink link = edit.Link;
+        Entity outline = doc.FindById(link.Ids[0]);
+        if (outline == null || !(outline is PolyEnt) || !PlateGrid.Valid(link.Grid.Rows,link.Grid.Columns)) { return null; }
+        if (doc.Dim.LinearFactor != 1.0 || doc.Dim.TextH <= 0.0 || doc.Dim.TolMode == DimBase.TolLimits) {
+            reason = "Use a 1:1 dimension style with positive text height and nominal values."; return null;
+        }
+        BBox box = outline.Bounds();
+        DesignPlan plan = new DesignPlan(doc); plan.Edit = edit; plan.AddDimensions = true; plan.PitchDimensions = true;
+        plan.Bounds.AddBox(box);
+        List<DimBase> dims = doc.DimensionsFor(link.Ids);
+        if (!PitchDimensions.Axis(doc,link,plan,dims,box,true,baseline)) { return null; }
+        int nx = plan.Preview.Count;
+        if (!PitchDimensions.Axis(doc,link,plan,dims,box,false,baseline)) { return null; }
+        int ny = plan.Preview.Count-nx;
+        if (nx+ny == 0) { reason = "All requested center distances are already dimensioned."; return null; }
+        plan.Summary = I18n.T(baseline ? "Pitch baseline" : "Pitch chain") + "  ·  X × " + Convert.ToString(nx) + "  ·  Y × " + Convert.ToString(ny);
+        if (plan.StaggeredDimensions > 0) { plan.Summary = I18n.T("Staggered") + " " + Convert.ToString(plan.StaggeredDimensions) + "  ·  " + plan.Summary; }
+        if (plan.MovedDimensions > 0) { plan.Summary = I18n.T("Repositioned") + " " + Convert.ToString(plan.MovedDimensions) + "  ·  " + plan.Summary; }
+        if (plan.CrowdedDimensions > 0) { plan.Summary = I18n.T("Check overlaps") + " " + Convert.ToString(plan.CrowdedDimensions) + "  ·  " + plan.Summary; }
+        reason = ""; return plan;
+    }
+}

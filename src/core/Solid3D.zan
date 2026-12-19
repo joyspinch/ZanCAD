@@ -1,0 +1,495 @@
+using System;
+using Zan.Json;
+
+// 3D 实体图元（第一等公民 Entity 子类）：支持参数化基本体、2D 拉伸/旋转体、CSG 布尔实体与 STL/OBJ 网格。
+// 无缝兼容现有 2D 体系（选区、变换、撤销、.zcad 持久化、DXF 3DFACE 导出、SVG/PDF 顶视投影、属性检查器）。
+public class Solid3DEnt : Entity {
+    public string SolidKind;   // "box" / "cylinder" / "cone" / "sphere" / "torus" / "extrude" / "revolve" / "csg" / "mesh"
+    public string Label;       // 可选工程名称（如 "Bracket", "Flange"）
+    public string MaterialName; // 工程材质名（Default / Steel / Aluminum / Copper / Brass / Titanium / ABS / Acrylic）
+    public TriMesh3D Mesh;
+    public int EdgeColor;      // 0 = 自动暗色锐边，否则 0xAARRGGBB
+    public bool Grounded;      // 装配固定接地件（6-DOF 配合求解器不移动接地件）
+    public List<FeatureOp3D> Features; // 参数化特征历史链（支持无损改参重算、草图拉伸/旋转重算与非破坏性回滚）
+    public List<int> SketchEntIds;     // 关联源 2D 草图实体 ID（REGEN3D 可从修改后的 2D 草图刷新轮廓）
+
+    public Solid3DEnt(string solidKind, TriMesh3D mesh) {
+        SolidKind = (solidKind != null && solidKind != "") ? solidKind : "mesh";
+        Label = "";
+        MaterialName = "Default";
+        Mesh = mesh != null ? mesh : new TriMesh3D();
+        EdgeColor = 0;
+        Grounded = false;
+        Features = new List<FeatureOp3D>();
+        SketchEntIds = new List<int>();
+        Layer = "0";
+        Color = 0;
+    }
+
+    public static Solid3DEnt MakeBox(double cx, double cy, double cz, double sx, double sy, double sz) {
+        Solid3DEnt s = new Solid3DEnt("box", TriMesh3D.BuildBox(cx, cy, cz, sx, sy, sz));
+        s.RecordFeature(FeatureOp3D.MakeBox(cx, cy, cz, sx, sy, sz));
+        return s;
+    }
+
+    public static Solid3DEnt MakeCylinder(double cx, double cy, double cz, double radius, double height, int segs) {
+        Solid3DEnt s = new Solid3DEnt("cylinder", TriMesh3D.BuildCylinder(cx, cy, cz, radius, height, segs));
+        s.RecordFeature(FeatureOp3D.MakeCylinder(cx, cy, cz, radius, height, segs));
+        return s;
+    }
+
+    public static Solid3DEnt MakeCone(double cx, double cy, double cz, double rBot, double rTop, double height, int segs) {
+        Solid3DEnt s = new Solid3DEnt("cone", TriMesh3D.BuildCone(cx, cy, cz, rBot, rTop, height, segs));
+        s.RecordFeature(FeatureOp3D.MakeCone(cx, cy, cz, rBot, rTop, height, segs));
+        return s;
+    }
+
+    public static Solid3DEnt MakeSphere(double cx, double cy, double cz, double radius, int uSegs, int vSegs) {
+        Solid3DEnt s = new Solid3DEnt("sphere", TriMesh3D.BuildSphere(cx, cy, cz, radius, uSegs, vSegs));
+        s.RecordFeature(FeatureOp3D.MakeSphere(cx, cy, cz, radius, uSegs, vSegs));
+        return s;
+    }
+
+    public static Solid3DEnt MakeTorus(double cx, double cy, double cz, double majorR, double minorR, int uSegs, int vSegs) {
+        Solid3DEnt s = new Solid3DEnt("torus", TriMesh3D.BuildTorus(cx, cy, cz, majorR, minorR, uSegs, vSegs));
+        s.RecordFeature(FeatureOp3D.MakeTorus(cx, cy, cz, majorR, minorR, uSegs, vSegs));
+        return s;
+    }
+
+    public static Solid3DEnt MakeExtrude(List<List<P2>> loops, double height, double zBase, double taperDeg) {
+        Solid3DEnt s = new Solid3DEnt("extrude", TriMesh3D.BuildExtrude(loops, height, zBase, taperDeg));
+        s.RecordFeature(FeatureOp3D.MakeExtrude(loops, height, zBase, taperDeg));
+        return s;
+    }
+
+    public static Solid3DEnt MakeRevolve(List<P2> profile, bool aroundX, double angleDeg, int segs) {
+        Solid3DEnt s = new Solid3DEnt("revolve", TriMesh3D.BuildRevolve(profile, aroundX, angleDeg, segs));
+        s.RecordFeature(FeatureOp3D.MakeRevolve(profile, aroundX, angleDeg, segs));
+        return s;
+    }
+
+    public override string Kind() { return "solid3d"; }
+
+    public BBox3 Bounds3() {
+        return Mesh != null ? Mesh.Bounds3() : new BBox3();
+    }
+
+    public double Volume() {
+        return Mesh != null ? Math.Abs(Mesh.SignedVolume()) : 0.0;
+    }
+
+    public double SurfaceArea() {
+        return Mesh != null ? Mesh.SurfaceArea() : 0.0;
+    }
+
+    public P3 Centroid() {
+        return Mesh != null ? Mesh.Centroid() : new P3(0.0, 0.0, 0.0);
+    }
+
+    public double RayPick(Ray3 ray, List<SectionPlane3D> clips, out int hitFaceId) {
+        hitFaceId = -1;
+        if (Mesh == null) { return -1.0; }
+        return Mesh.RayPick(ray, clips, out hitFaceId);
+    }
+
+    public void Transform3D(Mat4D mat) {
+        if (Mesh != null && mat != null) {
+            Mesh.Transform(mat);
+            GeometryChanged();
+        }
+    }
+
+    public void SetMaterial(string matName, bool applyColor) {
+        Material3D m = Material3D.Resolve(matName);
+        MaterialName = m.Name;
+        if (applyColor) { Color = m.ColorArgb; }
+        GeometryChanged();
+    }
+
+    public double MassGrams() {
+        return Material3D.MassGrams(Volume(), MaterialName);
+    }
+
+    public void RecordFeature(FeatureOp3D f) {
+        if (f == null) { return; }
+        if (Features == null) { Features = new List<FeatureOp3D>(); }
+        Features.Add(f);
+    }
+
+    public bool CanRebuildParametric() {
+        return Features != null && Features.Count > 0 && Features[0].IsBase();
+    }
+
+    public string FeatureChainText() {
+        if (Features == null || Features.Count == 0) { return SolidKind + " (direct)"; }
+        string s = "";
+        for (int i = 0; i < Features.Count; i = i + 1) {
+            if (i > 0) { s = s + " -> "; }
+            s = s + Features[i].Summary();
+        }
+        return s;
+    }
+
+    // 无损参数化重算：从第 0 条基底特征开始，按序重放所有未抑制的修饰特征。
+    public bool RebuildFromFeatures() {
+        if (!CanRebuildParametric()) { return false; }
+        FeatureOp3D b = Features[0];
+        TriMesh3D cur = null;
+        if (b.Op == "box") { cur = TriMesh3D.BuildBox(b.P0, b.P1, b.P2, b.P3, b.P4, b.P5); }
+        else if (b.Op == "cylinder") { cur = TriMesh3D.BuildCylinder(b.P0, b.P1, b.P2, b.P3, b.P4, b.I0 > 2 ? b.I0 : 28); }
+        else if (b.Op == "cone") { cur = TriMesh3D.BuildCone(b.P0, b.P1, b.P2, b.P3, b.P4, b.P5, b.I0 > 2 ? b.I0 : 28); }
+        else if (b.Op == "sphere") { cur = TriMesh3D.BuildSphere(b.P0, b.P1, b.P2, b.P3, b.I0 > 3 ? b.I0 : 24, b.I1 > 2 ? b.I1 : 16); }
+        else if (b.Op == "torus") { cur = TriMesh3D.BuildTorus(b.P0, b.P1, b.P2, b.P3, b.P4, b.I0 > 3 ? b.I0 : 28, b.I1 > 2 ? b.I1 : 16); }
+        else if (b.Op == "extrude") {
+            List<List<P2>> loops = FeatureOp3D.DecodeLoops2D(b.Note);
+            if (loops.Count > 0) { cur = TriMesh3D.BuildExtrude(loops, b.P0, b.P1, b.P2); }
+        } else if (b.Op == "revolve") {
+            List<List<P2>> loops = FeatureOp3D.DecodeLoops2D(b.Note);
+            if (loops.Count > 0 && loops[0].Count >= 2) { cur = TriMesh3D.BuildRevolve(loops[0], b.I0 != 0, b.P0, b.I1 > 6 ? b.I1 : 36); }
+        }
+        if (cur == null || cur.TriCount() == 0) { return false; }
+
+        string lastKind = b.Op;
+        for (int i = 1; i < Features.Count; i = i + 1) {
+            FeatureOp3D f = Features[i];
+            if (f.Suppressed) { continue; }
+            if (f.Op == "shell") {
+                TriMesh3D next = Features3D.BuildShell(cur, f.P0, f.I0);
+                if (next.TriCount() > 0) { cur = next; lastKind = "shell"; }
+            } else if (f.Op == "fillet3d") {
+                TriMesh3D next = Features3D.BuildChamferOrFillet(cur, f.P0, f.I0 >= 2 ? f.I0 : 4);
+                if (next.TriCount() > 0) { cur = next; lastKind = "fillet3d"; }
+            } else if (f.Op == "chamfer3d") {
+                TriMesh3D next = Features3D.BuildChamferOrFillet(cur, f.P0, 1);
+                if (next.TriCount() > 0) { cur = next; lastKind = "chamfer3d"; }
+            } else if (f.Op == "presspull") {
+                TriMesh3D next = Features3D.PressPullFace(cur, f.I0, f.P0);
+                if (next.TriCount() > 0) { cur = next; }
+            } else if (f.Op == "move3d") {
+                cur.Transform(Mat4D.Translate(f.P0, f.P1, f.P2));
+            } else if (f.Op == "rotate3d") {
+                P3 cen = cur.Bounds3().Center();
+                Mat4D r = f.I0 == 0 ? Mat4D.RotateX(f.P0) : (f.I0 == 1 ? Mat4D.RotateY(f.P0) : Mat4D.RotateZ(f.P0));
+                cur.Transform(Mat4D.Translate(cen.X, cen.Y, cen.Z).Mul(r.Mul(Mat4D.Translate(-cen.X, -cen.Y, -cen.Z))));
+            } else if (f.Op == "scale3d" && f.P0 > 1e-4) {
+                cur.Transform(Mat4D.ScaleAbout(cur.Bounds3().Center(), f.P0, f.P0, f.P0));
+            } else if (f.Op == "hole3d") {
+                WorkPlane3D wp = WorkPlane3D.DecodeFrame(f.Note, cur, f.I1 != 0);
+                List<P2> prof = WorkPlaneSketch3D.MakeCircleProfile(f.P2, f.P3, f.P0, f.I0 > 6 ? f.I0 : 24);
+                TriMesh3D next = WorkPlaneSketch3D.CutOnWorkPlane(cur, wp, prof, f.P1);
+                if (next.TriCount() > 0) { cur = next; lastKind = "hole3d"; }
+            } else if (f.Op == "cut3d") {
+                WorkPlane3D wp = WorkPlane3D.DecodeFrame(f.Note, cur, f.I1 != 0);
+                List<P2> prof = WorkPlaneSketch3D.MakeRectProfile(f.P3, f.P4, f.P0, f.P1);
+                TriMesh3D next = WorkPlaneSketch3D.CutOnWorkPlane(cur, wp, prof, f.P2);
+                if (next.TriCount() > 0) { cur = next; lastKind = "cut3d"; }
+            } else if (f.Op == "boss3d") {
+                WorkPlane3D wp = WorkPlane3D.DecodeFrame(f.Note, cur, f.I1 != 0);
+                List<P2> prof = f.I0 == 1
+                    ? WorkPlaneSketch3D.MakeRectProfile(f.P3, f.P4, f.P1, f.P2)
+                    : WorkPlaneSketch3D.MakeCircleProfile(f.P3, f.P4, f.P1, 24);
+                TriMesh3D next = WorkPlaneSketch3D.BossOnWorkPlane(cur, wp, prof, f.P0, true);
+                if (next.TriCount() > 0) { cur = next; lastKind = "boss3d"; }
+            } else if (f.Op == "mirror3d") {
+                Mat4D mir = Pattern3D.MirrorMatrix(new P3(f.P0, f.P1, f.P2), new P3(f.P3, f.P4, f.P5));
+                cur.Transform(mir);
+                Features3D.EnsurePositiveVolume(cur);
+            } else if (f.Op == "draft3d") {
+                TriMesh3D next = DraftRib3D.ApplyDraft(cur, f.P0, f.I0);
+                if (next.TriCount() > 0) { cur = next; lastKind = "draft3d"; }
+            } else if (f.Op == "rib3d") {
+                WorkPlane3D wp = WorkPlane3D.DecodeFrame(f.Note, cur, f.I1 != 0);
+                TriMesh3D next = DraftRib3D.BuildRibOnWorkPlane(cur, wp, f.P0, f.P1, f.P2, f.I0);
+                if (next.TriCount() > 0) { cur = next; lastKind = "rib3d"; }
+            } else if (f.Op == "edgefillet3d") {
+                int segs = f.P1 > 1.5 ? (int)Math.Round(f.P1) : 3;
+                TriMesh3D next = DirectEdit3D.BuildSelectiveBevel(cur, f.I0, f.I1, f.P0, segs);
+                if (next.TriCount() > 0) { cur = next; lastKind = "edgefillet3d"; }
+            } else if (f.Op == "edgechamfer3d") {
+                TriMesh3D next = DirectEdit3D.BuildSelectiveBevel(cur, f.I0, f.I1, f.P0, 1);
+                if (next.TriCount() > 0) { cur = next; lastKind = "edgechamfer3d"; }
+            } else if (f.Op == "offsetface3d") {
+                TriMesh3D next = DirectEdit3D.OffsetFace(cur, f.I0, f.I1, f.P0);
+                if (next.TriCount() > 0) { cur = next; lastKind = "offsetface3d"; }
+            }
+        }
+        Mesh = cur;
+        SolidKind = lastKind;
+        GeometryChanged();
+        return true;
+    }
+
+    public bool EditFeatureParam(int idx, double newVal) {
+        if (!CanRebuildParametric()) { return false; }
+        if (idx < 0 || idx >= Features.Count) { return false; }
+        FeatureOp3D backup = Features[idx].Copy();
+        if (!Features[idx].SetPrimaryParam(newVal)) { return false; }
+        if (!RebuildFromFeatures()) {
+            Features[idx] = backup;
+            return false;
+        }
+        return true;
+    }
+
+    public bool RollbackLastFeature() {
+        if (!CanRebuildParametric() || Features.Count <= 1) { return false; }
+        Features.RemoveAt(Features.Count - 1);
+        return RebuildFromFeatures();
+    }
+
+    // 非破坏性回滚条：把 activeCount 之后的特征置为 Suppressed（可随时 RollForward 恢复），保留完整特征树。
+    public bool SetRollbackCount(int activeCount) {
+        if (!CanRebuildParametric() || activeCount < 1 || activeCount > Features.Count) { return false; }
+        for (int i = 1; i < Features.Count; i = i + 1) {
+            Features[i].Suppressed = i >= activeCount;
+        }
+        return RebuildFromFeatures();
+    }
+
+    // 从关联 2D 草图刷新基底轮廓并重建整个特征树。
+    public bool RegenFromSketches(Document doc) {
+        if (doc == null || !CanRebuildParametric() || SketchEntIds == null || SketchEntIds.Count == 0) { return false; }
+        FeatureOp3D b = Features[0];
+        if (b.Op == "extrude") {
+            List<List<P2>> loops = new List<List<P2>>();
+            for (int i = 0; i < SketchEntIds.Count; i = i + 1) {
+                Entity se = doc.FindById(SketchEntIds[i]);
+                if (se != null) { Editor3D.CollectClosedLoops(se, loops); }
+            }
+            if (loops.Count == 0) { return false; }
+            b.Note = FeatureOp3D.EncodeLoops2D(loops);
+            return RebuildFromFeatures();
+        }
+        if (b.Op == "revolve") {
+            Entity se = doc.FindById(SketchEntIds[0]);
+            if (se == null) { return false; }
+            List<List<P2>> polys = new List<List<P2>>();
+            se.Outline(polys, 0.2);
+            if (polys.Count == 0 || polys[0].Count < 2) { return false; }
+            List<List<P2>> wrap = new List<List<P2>>();
+            wrap.Add(polys[0]);
+            b.Note = FeatureOp3D.EncodeLoops2D(wrap);
+            return RebuildFromFeatures();
+        }
+        return false;
+    }
+
+    public override Entity Clone() {
+        Solid3DEnt c = new Solid3DEnt(SolidKind, Mesh != null ? Mesh.Copy() : new TriMesh3D());
+        c.Label = Label;
+        c.MaterialName = MaterialName;
+        c.EdgeColor = EdgeColor;
+        c.Grounded = Grounded;
+        if (Features != null) {
+            for (int i = 0; i < Features.Count; i = i + 1) {
+                c.Features.Add(Features[i].Copy());
+            }
+        }
+        if (SketchEntIds != null) {
+            for (int i = 0; i < SketchEntIds.Count; i = i + 1) { c.SketchEntIds.Add(SketchEntIds[i]); }
+        }
+        CopyBaseTo(c);
+        return c;
+    }
+
+    protected override void DoTransform(Xform t) {
+        if (Mesh != null) {
+            Mesh.Transform(Mat4D.FromXform2D(t));
+        }
+    }
+
+    public override void ComputeBounds(BBox b) {
+        if (Mesh == null) { return; }
+        BBox3 bb = Mesh.Bounds3();
+        if (!bb.Empty) {
+            b.AddXY(bb.MinX, bb.MinY);
+            b.AddXY(bb.MaxX, bb.MaxY);
+        }
+    }
+
+    // 2D 顶视/平面图投影：输出 3D 拓扑锐边的 XY 投影（若无锐边则回退三角边）。
+    public override void Outline(List<List<P2>> outp, double tol) {
+        if (Mesh == null) { return; }
+        if (Mesh.EdgeA.Count > 0) {
+            for (int i = 0; i < Mesh.EdgeA.Count; i = i + 1) {
+                P2 a = Mesh.EdgeA[i].ToP2();
+                P2 b = Mesh.EdgeB[i].ToP2();
+                if (a.Same(b)) { continue; }
+                List<P2> seg = new List<P2>();
+                seg.Add(a); seg.Add(b);
+                outp.Add(seg);
+            }
+            return;
+        }
+        int nt = Mesh.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P2 a = Mesh.Verts[Mesh.Tris[k]].ToP2();
+            P2 b = Mesh.Verts[Mesh.Tris[k + 1]].ToP2();
+            P2 c = Mesh.Verts[Mesh.Tris[k + 2]].ToP2();
+            List<P2> loop = new List<P2>();
+            loop.Add(a); loop.Add(b); loop.Add(c); loop.Add(a);
+            outp.Add(loop);
+        }
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        if (Mesh == null) { return; }
+        BBox3 bb = Mesh.Bounds3();
+        if (!bb.Empty) {
+            outp.Add(new SnapPoint(bb.Center().ToP2(), SnapKind.Center));
+        }
+        // 限制捕捉点数，避免高面数网格拖慢 2D 捕捉
+        int limit = Mesh.EdgeA.Count < 64 ? Mesh.EdgeA.Count : 64;
+        for (int i = 0; i < limit; i = i + 1) {
+            P2 a = Mesh.EdgeA[i].ToP2();
+            P2 b = Mesh.EdgeB[i].ToP2();
+            outp.Add(new SnapPoint(a, SnapKind.End));
+            outp.Add(new SnapPoint(b, SnapKind.End));
+            if (!a.Same(b)) {
+                outp.Add(new SnapPoint(new P2((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5), SnapKind.Mid));
+            }
+        }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Solid Type|" + SolidKind);
+        if (Label != "") { outp.Add("Label|" + Label); }
+        outp.Add("Material|" + MaterialName + " (" + Geo.FmtPrec(Material3D.DensityOf(MaterialName), 2) + " g/cm³)");
+        BBox3 bb = Bounds3();
+        if (!bb.Empty) {
+            outp.Add("Size (X×Y×Z)|" + Geo.Fmt(bb.SizeX()) + " × " + Geo.Fmt(bb.SizeY()) + " × " + Geo.Fmt(bb.SizeZ()));
+            outp.Add("Z Range|" + Geo.Fmt(bb.MinZ) + " .. " + Geo.Fmt(bb.MaxZ));
+        }
+        outp.Add("Volume|" + Geo.Fmt(Volume()));
+        outp.Add("Mass (g)|" + Geo.FmtPrec(MassGrams(), 2));
+        outp.Add("Surface Area|" + Geo.Fmt(SurfaceArea()));
+        P3 c = Centroid();
+        outp.Add("Centroid|" + c.ToText());
+        outp.Add("Features|" + FeatureChainText());
+        outp.Add("Triangles|" + Convert.ToString(Mesh != null ? Mesh.TriCount() : 0));
+        outp.Add("Edges|" + Convert.ToString(Mesh != null ? Mesh.EdgeCount() : 0));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.PutStr("skind", SolidKind);
+        if (Label != "") { o.PutStr("label", Label); }
+        if (MaterialName != "" && MaterialName != "Default") { o.PutStr("mat", MaterialName); }
+        if (EdgeColor != 0) { o.PutInt("ecolor", EdgeColor); }
+        if (Grounded) { o.PutBool("grounded", true); }
+        if (SketchEntIds != null && SketchEntIds.Count > 0) {
+            JsonValue sa = JsonValue.NewArray();
+            for (int i = 0; i < SketchEntIds.Count; i = i + 1) { sa.AppendInt(SketchEntIds[i]); }
+            o.Put("sketchIds", sa);
+        }
+        if (Features != null && Features.Count > 0) {
+            JsonValue fa = JsonValue.NewArray();
+            for (int i = 0; i < Features.Count; i = i + 1) {
+                fa.Append(Features[i].ToJson());
+            }
+            o.Put("feats", fa);
+        }
+        if (Mesh == null) { return; }
+        JsonValue vs = JsonValue.NewArray();
+        for (int i = 0; i < Mesh.Verts.Count; i = i + 1) {
+            P3 p = Mesh.Verts[i];
+            vs.AppendDouble(p.X); vs.AppendDouble(p.Y); vs.AppendDouble(p.Z);
+        }
+        o.Put("vs", vs);
+        JsonValue ns = JsonValue.NewArray();
+        for (int i = 0; i < Mesh.Normals.Count; i = i + 1) {
+            P3 n = Mesh.Normals[i];
+            ns.AppendDouble(n.X); ns.AppendDouble(n.Y); ns.AppendDouble(n.Z);
+        }
+        o.Put("ns", ns);
+        if (Mesh.HasVertexColors()) {
+            JsonValue rgb=JsonValue.NewArray();
+            for (int i=0;i<Mesh.VertexColors.Count;i=i+1) { rgb.AppendInt(Mesh.VertexColors[i] & 0xFFFFFF); }
+            o.Put("rgb",rgb);
+        }
+        JsonValue ts = JsonValue.NewArray();
+        for (int i = 0; i < Mesh.Tris.Count; i = i + 1) { ts.AppendInt(Mesh.Tris[i]); }
+        o.Put("ts", ts);
+        JsonValue fs = JsonValue.NewArray();
+        for (int i = 0; i < Mesh.FaceIds.Count; i = i + 1) { fs.AppendInt(Mesh.FaceIds[i]); }
+        o.Put("fs", fs);
+        JsonValue es = JsonValue.NewArray();
+        for (int i = 0; i < Mesh.EdgeA.Count; i = i + 1) {
+            P3 a = Mesh.EdgeA[i]; P3 b = Mesh.EdgeB[i];
+            es.AppendDouble(a.X); es.AppendDouble(a.Y); es.AppendDouble(a.Z);
+            es.AppendDouble(b.X); es.AppendDouble(b.Y); es.AppendDouble(b.Z);
+        }
+        o.Put("es", es);
+    }
+
+    public static Solid3DEnt FromJson(JsonValue o) {
+        TriMesh3D m = new TriMesh3D();
+        JsonValue vs = o.Get("vs");
+        JsonValue ns = o.Get("ns");
+        if (vs != null && vs.IsArray()) {
+            int nv = vs.Count() / 3;
+            bool hasN = ns != null && ns.IsArray() && ns.Count() >= nv * 3;
+            for (int i = 0; i < nv; i = i + 1) {
+                int k = i * 3;
+                double vx = vs.At(k).AsDouble(0.0);
+                double vy = vs.At(k + 1).AsDouble(0.0);
+                double vz = vs.At(k + 2).AsDouble(0.0);
+                double nx = hasN ? ns.At(k).AsDouble(0.0) : 0.0;
+                double ny = hasN ? ns.At(k + 1).AsDouble(0.0) : 0.0;
+                double nz = hasN ? ns.At(k + 2).AsDouble(1.0) : 1.0;
+                m.AddVertex(new P3(vx, vy, vz), new P3(nx, ny, nz));
+            }
+        }
+        JsonValue rgb=o.Get("rgb");
+        if (rgb!=null && rgb.IsArray() && rgb.Count()==m.Verts.Count) {
+            for (int i=0;i<rgb.Count();i=i+1) { m.VertexColors.Add(unchecked((int)0xFF000000) | rgb.At(i).AsInt(0)); }
+        }
+        JsonValue ts = o.Get("ts");
+        JsonValue fs = o.Get("fs");
+        if (ts != null && ts.IsArray()) {
+            int nt = ts.Count() / 3;
+            bool hasF = fs != null && fs.IsArray() && fs.Count() >= nt;
+            for (int ti = 0; ti < nt; ti = ti + 1) {
+                int k = ti * 3;
+                int i0 = ts.At(k).AsInt(0);
+                int i1 = ts.At(k + 1).AsInt(0);
+                int i2 = ts.At(k + 2).AsInt(0);
+                int fid = hasF ? fs.At(ti).AsInt(ti) : ti;
+                if (i0 >= 0 && i0 < m.Verts.Count && i1 >= 0 && i1 < m.Verts.Count && i2 >= 0 && i2 < m.Verts.Count) {
+                    m.AddTri(i0, i1, i2, fid);
+                }
+            }
+        }
+        JsonValue es = o.Get("es");
+        if (es != null && es.IsArray() && es.Count() >= 6) {
+            int ne = es.Count() / 6;
+            for (int i = 0; i < ne; i = i + 1) {
+                int k = i * 6;
+                m.AddEdge(
+                    new P3(es.At(k).AsDouble(0.0), es.At(k + 1).AsDouble(0.0), es.At(k + 2).AsDouble(0.0)),
+                    new P3(es.At(k + 3).AsDouble(0.0), es.At(k + 4).AsDouble(0.0), es.At(k + 5).AsDouble(0.0)));
+            }
+        } else if (m.TriCount() > 0) {
+            m.ExtractCreaseEdges(25.0);
+        }
+        Solid3DEnt e = new Solid3DEnt(o.Str("skind", "mesh"), m);
+        e.ReadBase(o);
+        e.Label = o.Str("label", "");
+        e.MaterialName = Material3D.Resolve(o.Str("mat", "Default")).Name;
+        e.EdgeColor = (int)o.Long("ecolor", 0);
+        e.Grounded = o.Bool("grounded", false);
+        JsonValue sa = o.Get("sketchIds");
+        if (sa != null && sa.IsArray()) {
+            for (int i = 0; i < sa.Count(); i = i + 1) { e.SketchEntIds.Add(sa.At(i).AsInt(0)); }
+        }
+        JsonValue fa = o.Get("feats");
+        if (fa != null && fa.IsArray()) {
+            for (int i = 0; i < fa.Count(); i = i + 1) {
+                FeatureOp3D f = FeatureOp3D.FromJson(fa.At(i));
+                if (f != null && f.Op != "") { e.Features.Add(f); }
+            }
+        }
+        return e;
+    }
+}

@@ -1,0 +1,186 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+partial class ZanCAD {
+    DesignSteps steps;
+    int stepIndex;
+    BatchStyle batch;
+    List<CadLayer> destinations = new List<CadLayer>();
+    List<SelectBox> styleInputs = new List<SelectBox>();
+    bool fillingStyles;
+
+    void InitStyles() {
+        List<string> ids = "BatchLayer BatchColor BatchPattern BatchWeight".Split(' ');
+        for (int i = 0; i < ids.Count; i = i+1) {
+            SelectBox box = Get<SelectBox>(ids[i]);
+            if (box == null) { return; }
+            styleInputs.Add(box);
+            box.Change.Add(() => { RefreshStyles(); });
+        }
+    }
+    bool showingOriginal;
+    PreviewCheck riskCheck;
+    int riskIndex;
+    void InitRiskLimit() {
+        Input field = Get<Input>("RiskLimit");
+        if (field == null) { return; }
+        field.SetText("0.5");
+        field.On.KeyDown.Add(() => { AssistantInputKey(); });
+        field.Change.Add(() => {
+            if (riskCheck != null) { CheckAssistant(); if (riskCheck != null) { ScanPreview(); AssistantControls(); } }
+        });
+        field.Submit.Add(() => { OnAssist("risklocate"); });
+    }
+    void ScanPreview() {
+        riskIndex = 0; riskCheck = null;
+        if (pendingPlan == null) { return; }
+        Input field = Get<Input>("RiskLimit"); double limit = 0.0;
+        if (field == null || !double.TryParse(field.GetText().Trim(),out limit) || !(limit >= 0.0 && limit <= 1000.0)) {
+            riskCheck = new PreviewCheck(); riskCheck.Limit = -1.0; return;
+        }
+        riskCheck = PreviewCheck.Scan(doc,pendingPlan,limit);
+    }
+    void RiskControls() {
+        bool active = riskCheck != null;
+        int n = active ? riskCheck.Risks.Count : 0;
+        Ctl("RiskRow").SetProp("style",active ? "display:flex;" : "display:none;");
+        Ctl("RiskLocate").SetProp("style",n > 0 ? "display:flex;" : "display:none;");
+        Ctl("RiskNext").SetProp("style",n > 1 ? "display:flex;" : "display:none;");
+        if (!active) { return; }
+        string status = I18n.T("No risks found for supported shapes on this layer.");
+        if (riskCheck.Limit < 0.0) {
+            status = I18n.T("Enter a clearance from 0 to 1000.");
+            Ctl("PlanApply").SetProp("style","display:none;");
+        } else if (n > 0) {
+            status = I18n.T("Review") + " " + Convert.ToString(riskIndex+1) + "/" + Convert.ToString(n)
+                + (riskCheck.Truncated ? "+" : "") + "  ·  " + riskCheck.Risks[riskIndex].Message(riskCheck.Limit);
+        }
+        SetText("RiskInfo",status);
+        Ctl("RiskInfo").SetProp("tip",status + "  ·  " + I18n.T("Checks circles, slots and standard rectangular outlines. Review before applying."));
+    }
+    void LocateRisk(bool next) {
+        if (riskCheck == null || riskCheck.Risks.Count == 0) { return; }
+        if (next) { riskIndex = (riskIndex+1) % riskCheck.Risks.Count; }
+        PreviewRisk risk = riskCheck.Risks[riskIndex];
+        if (steps != null) { stepIndex = risk.First.Step-1; }
+        AssistantControls(); PreviewArea(risk.Area()); FocusCanvas();
+    }
+    void StepControls() {
+        RiskControls();
+        bool canCompare = batch != null && batch.Changed.Count > 0;
+        Ctl("BatchCompare").SetProp("style",canCompare ? "display:flex;" : "display:none;");
+        SetText("BatchCompare",I18n.T(showingOriginal ? "Show preview" : "Show original"));
+        if (showingOriginal) { Ctl("PlanApply").SetProp("style","display:none;"); }
+        bool available = !roundMode && batch == null && steps == null && pendingPlan == null && editSelection == null
+            && !assistantBusy && review == null && unlinkTarget == null && styleInputs.Count == 4;
+        Ctl("BatchStart").SetProp("style",available ? "display:flex;" : "display:none;");
+        Ctl("BatchFields").SetProp("style",batch != null ? "display:flex;" : "display:none;");
+        Ctl("StepFields").SetProp("style",steps != null ? "display:flex;" : "display:none;");
+        if (steps != null) {
+            string label = I18n.T("Step") + " " + Convert.ToString(stepIndex+1) + "/" + Convert.ToString(steps.Plans.Count)
+                + "  ·  " + I18n.T(steps.Included[stepIndex] ? "Included" : "Excluded") + "  ·  " + steps.Plans[stepIndex].Summary;
+            SetText("StepInfo",label); Ctl("StepInfo").SetProp("tip",label);
+            SetText("StepToggle",I18n.T(steps.Included[stepIndex] ? "Exclude step" : "Include step"));
+        }
+    }
+    void ReviewSteps(string text, bool model) {
+        string error = "";
+        steps = DesignSteps.Read(doc,text,model,out error);
+        if (steps == null) { AssistantMessage(error); return; }
+        if (!AssistantReady()) { steps = null; AssistantMessage(I18n.T("Finish the command and switch to 2D model space.")); return; }
+        planRevision = ed.Revision; stepIndex = 0;
+        UpdateSteps(true);
+    }
+    void UpdateSteps(bool fit) {
+        pendingPlan = steps.Compose(doc); ScanPreview();
+        if (pendingPlan == null) {
+            view.AssistantOverlay = new List<Entity>();
+            AssistantMessage(I18n.T("Include at least one step to apply."));
+        } else {
+            view.AssistantOverlay = pendingPlan.Preview;
+            AssistantMessage(pendingPlan.Summary + "  ·  " + I18n.T("Layer") + " " + doc.CurrentLayer);
+            if (fit) { PreviewArea(pendingPlan.Bounds); }
+        }
+        AssistantControls(); view.Invalidate(); FocusCanvas();
+    }
+    void StepAction(string action) {
+        if (steps == null) { return; }
+        int n = steps.Plans.Count;
+        if (action == "stepnext" || action == "stepprev") {
+            stepIndex = (stepIndex + n + (action == "stepnext" ? 1 : -1)) % n;
+            AssistantControls(); FocusCanvas(); return;
+        } else if (action == "steptoggle") { steps.Included[stepIndex] = !steps.Included[stepIndex]; }
+        else if (action == "stepall" || action == "steponly") {
+            for (int i = 0; i < n; i = i+1) { steps.Included[i] = action == "stepall" || i == stepIndex; }
+        }
+        UpdateSteps(false);
+    }
+    void StyleChoices(int index, List<string> labels, string original) {
+        string options = I18n.T("Keep") + " · " + original.Replace("|","｜");
+        for (int i = 0; i < labels.Count; i = i+1) { options = options + "|" + labels[i]; }
+        styleInputs[index].SetOptionsText(options); styleInputs[index].SetIndex(0);
+    }
+    void BeginStyles() {
+        if (styleInputs.Count != 4 || assistantBusy || editSelection != null || pendingPlan != null || steps != null) { return; }
+        ResetAssistant(false,true);
+        batch = BatchStyle.Begin(doc);
+        if (batch == null) { AssistantMessage(I18n.T("Select objects on visible, editable layers first.")); return; }
+        planRevision = ed.Revision; fillingStyles = true;
+        List<string> labels = new List<string>();
+        for (int i = 0; i < doc.Layers.Count; i = i+1) {
+            CadLayer l = doc.Layers[i];
+            if (BatchStyle.Writable(l) && !l.Name.Contains("|") && l.Name.Trim() != "") { destinations.Add(l); labels.Add(l.Name); }
+        }
+        List<string> colors = ColorOptions(0); colors.RemoveAt(colors.Count-1);
+        Entity first = batch.First(); string mixed = I18n.T("Mixed values");
+        string color = first.Color == Entity.ColorByBlock ? "ByBlock" : ColorLabelOf(first.Color);
+        string weight = first.LineWeight == -2 ? "ByBlock" : (first.LineWeight == -3 ? I18n.T("Default") : LineWeightLabelOf(first.LineWeight));
+        StyleChoices(0,labels,batch.MixedLayer ? mixed : first.Layer);
+        StyleChoices(1,colors,batch.MixedColor ? mixed : color);
+        StyleChoices(2,LineTypeOptions(),batch.MixedPattern ? mixed : LineTypeLabelOf(first.LineType));
+        StyleChoices(3,LineWeightOptions(),batch.MixedWeight ? mixed : weight);
+        fillingStyles = false; RefreshStyles(); FocusCanvas();
+    }
+    void RefreshStyles() {
+        if (batch == null || fillingStyles) { return; }
+        CheckAssistant();
+        if (batch == null) { return; }
+        int index = styleInputs[0].Selected();
+        CadLayer destination = index > 0 ? destinations[index-1] : null;
+        string error = batch.Preview(doc,destination,styleInputs[1].Selected(),styleInputs[2].Selected(),styleInputs[3].Selected());
+        showingOriginal = false;
+        view.AssistantOverlay = new List<Entity>();
+        view.PreviewStyles(batch.Changed.Count > 0 ? batch : null,false);
+        string summary = I18n.T("Style preview") + " " + Convert.ToString(batch.Changed.Count) + "/" + Convert.ToString(doc.SelectionCount())
+            + "  ·  " + I18n.T("Layer") + " " + Convert.ToString(batch.Layers) + "  ·  " + I18n.T("Color") + " " + Convert.ToString(batch.Colors)
+            + "  ·  " + I18n.T("Linetype") + " " + Convert.ToString(batch.Patterns) + "  ·  " + I18n.T("Lineweight") + " " + Convert.ToString(batch.Weights);
+        AssistantMessage(error == "" ? summary : I18n.T(error)); AssistantControls(); view.Invalidate();
+    }
+    void BatchAction(string action) {
+        if (action == "batch") { BeginStyles(); return; }
+        if (batch == null) { return; }
+        if (action == "batchcompare" && batch.Changed.Count > 0) {
+            showingOriginal = !showingOriginal; view.PreviewStyles(batch,showingOriginal);
+            if (showingOriginal) { AssistantMessage(I18n.T("Original appearance. Return to preview to apply.")); AssistantControls(); }
+            else { RefreshStyles(); }
+            FocusCanvas(); return;
+        }
+        if (action == "apply" && showingOriginal) { return; }
+        if (action == "apply") {
+            bool ok = planRevision == ed.Revision && batch.Apply(doc);
+            ResetAssistant(false,false);
+            if (ok) { ed.Touch(); appliedRevision = ed.Revision; ed.Say(I18n.T("Applied. Undo with Ctrl+Z.")); }
+            AssistantMessage(I18n.T(ok ? "Applied. Undo with Ctrl+Z." : "Drawing changed. Run the preview again."));
+            FocusCanvas(); return;
+        }
+        fillingStyles = true;
+        if (action == "batchreset") { for (int i = 0; i < 4; i = i+1) { styleInputs[i].SetIndex(0); } }
+        if (action == "batchlayer") { for (int i = 1; i < 4; i = i+1) { styleInputs[i].SetIndex(1); } }
+        if (action == "batchcenter") {
+            styleInputs[1].SetIndex(6); styleInputs[2].SetIndex(LineTypes.Names().IndexOf("Center")+2);
+            styleInputs[3].SetIndex(LineTypes.Weights().IndexOf(25)+2);
+        }
+        fillingStyles = false; RefreshStyles(); FocusCanvas();
+    }
+}

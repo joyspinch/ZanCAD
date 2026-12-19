@@ -1,0 +1,80 @@
+using System;
+
+// Keep the best partial groups after each finding. A skipped finding remains
+// a valid branch. Ties preserve source order for reproducible previews.
+public class HoleAdvisor {
+    List<HoleMove> picks = new List<HoleMove>();
+    int fixedCount;
+    double travel;
+    public const int Fewest = 0;
+    public const int Shortest = 1;
+    public const int Single = 2;
+    HoleAdvisor Extend(HoleMove move) {
+        int gain = move.Gain;
+        for (int i = 0; i < picks.Count; i = i+1) {
+            int common = move.Shared(picks[i]);
+            if (common < 0) { return null; }
+            gain = gain-common;
+        }
+        if (gain <= 0) { return null; }
+        HoleAdvisor next = new HoleAdvisor();
+        for (int i = 0; i < picks.Count; i = i+1) { next.picks.Add(picks[i]); }
+        next.picks.Add(move); next.fixedCount = fixedCount+gain; next.travel = travel+move.Travel();
+        return next;
+    }
+    bool Better(HoleAdvisor other, int mode) {
+        if (mode == HoleAdvisor.Single && Math.Abs(travel-other.travel) > 1e-9) { return travel < other.travel; }
+        if (fixedCount != other.fixedCount) { return fixedCount > other.fixedCount; }
+        if (mode == HoleAdvisor.Fewest && picks.Count != other.picks.Count) { return picks.Count < other.picks.Count; }
+        if (Math.Abs(travel-other.travel) > 1e-9) { return travel < other.travel; }
+        return picks.Count < other.picks.Count;
+    }
+    void Rank(List<HoleAdvisor> best, int mode) {
+        int n = best.Count;
+        if (n < 32) { best.Add(this); }
+        else {
+            n = n-1;
+            if (!Better(best[n],mode)) { return; }
+        }
+        while (n > 0 && Better(best[n-1],mode)) { best[n] = best[n-1]; n = n-1; }
+        best[n] = this;
+    }
+    public static DesignPlan Recommend(Document doc, DesignReview report, int mode, out List<DesignPlan> choices, out string reason) {
+        choices = new List<DesignPlan>(); reason = "Drawing changed. Run the preview again.";
+        if (mode < 0 || mode > HoleAdvisor.Single) { return null; }
+        List<HoleMove> pool = HoleMove.Candidates(doc,report,out reason);
+        if (pool == null) { return null; }
+        HoleAdvisor empty = new HoleAdvisor();
+        List<HoleAdvisor> best = new List<HoleAdvisor>();
+        if (mode != HoleAdvisor.Single) { best.Add(empty); }
+        int start = 0;
+        while (start < pool.Count) {
+            int stop = start+1;
+            while (stop < pool.Count && pool[stop].Finding() == pool[start].Finding()) { stop = stop+1; }
+            List<HoleAdvisor> next = new List<HoleAdvisor>();
+            for (int j = 0; j < best.Count; j = j+1) { best[j].Rank(next,mode); }
+            for (int k = start; k < stop; k = k+1) {
+                if (mode == HoleAdvisor.Single) {
+                    HoleAdvisor single = empty.Extend(pool[k]);
+                    if (single != null) { single.Rank(next,mode); }
+                } else {
+                    for (int j = 0; j < best.Count; j = j+1) {
+                        HoleAdvisor candidate = best[j].Extend(pool[k]);
+                        if (candidate != null) { candidate.Rank(next,mode); }
+                    }
+                }
+            }
+            best = next; start = stop;
+        }
+        if (best.Count == 0) { reason = "No safe suggestion. Check nested holes and protected geometry."; return null; }
+        HoleAdvisor winner = best[0];
+        List<DesignPlan> selected = new List<DesignPlan>();
+        for (int i = 0; i < winner.picks.Count; i = i+1) { selected.Add(DesignPlan.FromMove(doc,winner.picks[i])); }
+        // Only a freshly validated group can leave the search, and its measured
+        // impact must agree with the incremental score, including hidden rows.
+        DesignPlan group = DesignPlan.GroupMoves(doc,selected,out reason);
+        if (group == null) { return null; }
+        if (group.FindingsBefore()-group.FindingsAfter() != winner.fixedCount) { reason = "Drawing changed. Run the preview again."; return null; }
+        choices = selected; return group;
+    }
+}

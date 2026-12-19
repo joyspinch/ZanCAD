@@ -1,0 +1,24 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 220
+clickid EditSelection
+wait 220
+dump tree driver.json
+clickid AssistPrompt
+keydown 65 1
+keyup 65 1
+type 16
+wait 220
+clickid LocalPlan
+wait 220
+dump tree preview.json
+clickid PlanApply
+wait 220
+dump tree applied.json
+clickid AssistClose
+wait 220
+clickid SaveButton
+wait 900
+quit

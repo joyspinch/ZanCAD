@@ -1,0 +1,917 @@
+using System;
+using Zan.Json;
+using System.Text;
+
+// Phase 3 商业级参数化特征历史、工程材质库、3D 面工作平面 (UCS) 与装配体干涉/对齐分析核心。
+
+public class FeatureOp3D {
+    public string Op;      // 基底: box/cylinder/cone/sphere/torus; 修饰: shell/fillet3d/chamfer3d/presspull/move3d/rotate3d/scale3d
+    public double P0;
+    public double P1;
+    public double P2;
+    public double P3;
+    public double P4;
+    public double P5;
+    public int I0;
+    public int I1;
+    public bool Suppressed;
+    public string Note;
+
+    public FeatureOp3D(string op) {
+        Op = op != null ? op : "";
+        P0 = 0.0; P1 = 0.0; P2 = 0.0; P3 = 0.0; P4 = 0.0; P5 = 0.0;
+        I0 = 0; I1 = 0;
+        Suppressed = false;
+        Note = "";
+    }
+
+    public static FeatureOp3D MakeBox(double cx, double cy, double cz, double sx, double sy, double sz) {
+        FeatureOp3D f = new FeatureOp3D("box");
+        f.P0 = cx; f.P1 = cy; f.P2 = cz; f.P3 = sx; f.P4 = sy; f.P5 = sz;
+        return f;
+    }
+
+    public static FeatureOp3D MakeCylinder(double cx, double cy, double cz, double r, double h, int segs) {
+        FeatureOp3D f = new FeatureOp3D("cylinder");
+        f.P0 = cx; f.P1 = cy; f.P2 = cz; f.P3 = r; f.P4 = h; f.I0 = segs;
+        return f;
+    }
+
+    public static FeatureOp3D MakeCone(double cx, double cy, double cz, double rBot, double rTop, double h, int segs) {
+        FeatureOp3D f = new FeatureOp3D("cone");
+        f.P0 = cx; f.P1 = cy; f.P2 = cz; f.P3 = rBot; f.P4 = rTop; f.P5 = h; f.I0 = segs;
+        return f;
+    }
+
+    public static FeatureOp3D MakeSphere(double cx, double cy, double cz, double r, int uSegs, int vSegs) {
+        FeatureOp3D f = new FeatureOp3D("sphere");
+        f.P0 = cx; f.P1 = cy; f.P2 = cz; f.P3 = r; f.I0 = uSegs; f.I1 = vSegs;
+        return f;
+    }
+
+    public static FeatureOp3D MakeTorus(double cx, double cy, double cz, double majR, double minR, int uSegs, int vSegs) {
+        FeatureOp3D f = new FeatureOp3D("torus");
+        f.P0 = cx; f.P1 = cy; f.P2 = cz; f.P3 = majR; f.P4 = minR; f.I0 = uSegs; f.I1 = vSegs;
+        return f;
+    }
+
+    public static FeatureOp3D MakeExtrude(List<List<P2>> loops, double height, double zBase, double taperDeg) {
+        FeatureOp3D f = new FeatureOp3D("extrude");
+        f.P0 = height; f.P1 = zBase; f.P2 = taperDeg;
+        f.Note = FeatureOp3D.EncodeLoops2D(loops);
+        return f;
+    }
+
+    public static FeatureOp3D MakeRevolve(List<P2> profile, bool aroundX, double angleDeg, int segs) {
+        FeatureOp3D f = new FeatureOp3D("revolve");
+        f.P0 = angleDeg;
+        f.I0 = aroundX ? 1 : 0;
+        f.I1 = segs > 6 ? segs : 36;
+        List<List<P2>> wrap = new List<List<P2>>();
+        if (profile != null) { wrap.Add(profile); }
+        f.Note = FeatureOp3D.EncodeLoops2D(wrap);
+        return f;
+    }
+
+    public static string EncodeLoops2D(List<List<P2>> loops) {
+        if (loops == null || loops.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int li = 0; li < loops.Count; li = li + 1) {
+            if (li > 0) { sb.Append("|"); }
+            List<P2> lp = loops[li];
+            for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                if (pi > 0) { sb.Append(";"); }
+                sb.Append(Geo.Num(lp[pi].X));
+                sb.Append(",");
+                sb.Append(Geo.Num(lp[pi].Y));
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static List<List<P2>> DecodeLoops2D(string note) {
+        List<List<P2>> res = new List<List<P2>>();
+        if (note == null || note == "") { return res; }
+        List<string> lStrs = note.Split('|');
+        for (int li = 0; li < lStrs.Count; li = li + 1) {
+            List<string> pStrs = lStrs[li].Split(';');
+            List<P2> lp = new List<P2>();
+            for (int pi = 0; pi < pStrs.Count; pi = pi + 1) {
+                int cm = pStrs[pi].IndexOf(",");
+                if (cm <= 0) { continue; }
+                double x = 0.0; double y = 0.0;
+                if (double.TryParse(pStrs[pi].Substring(0, cm), out x) && double.TryParse(pStrs[pi].Substring(cm + 1), out y)) {
+                    lp.Add(new P2(x, y));
+                }
+            }
+            if (lp.Count >= 2) { res.Add(lp); }
+        }
+        return res;
+    }
+
+    public static FeatureOp3D MakeShell(double thickness, int openFaceId) {
+        FeatureOp3D f = new FeatureOp3D("shell");
+        f.P0 = thickness; f.I0 = openFaceId;
+        return f;
+    }
+
+    public static FeatureOp3D MakeFillet(double radius, int segs) {
+        FeatureOp3D f = new FeatureOp3D("fillet3d");
+        f.P0 = radius; f.I0 = segs;
+        return f;
+    }
+
+    public static FeatureOp3D MakeChamfer(double dist) {
+        FeatureOp3D f = new FeatureOp3D("chamfer3d");
+        f.P0 = dist; f.I0 = 1;
+        return f;
+    }
+
+    public static FeatureOp3D MakePressPull(int faceId, double dist) {
+        FeatureOp3D f = new FeatureOp3D("presspull");
+        f.P0 = dist; f.I0 = faceId;
+        return f;
+    }
+
+    public static FeatureOp3D MakeMove(double dx, double dy, double dz) {
+        FeatureOp3D f = new FeatureOp3D("move3d");
+        f.P0 = dx; f.P1 = dy; f.P2 = dz;
+        return f;
+    }
+
+    public static FeatureOp3D MakeRotate(int axis, double deg) {
+        FeatureOp3D f = new FeatureOp3D("rotate3d");
+        f.P0 = deg; f.I0 = axis; // 0=X, 1=Y, 2=Z
+        return f;
+    }
+
+    public static FeatureOp3D MakeScale(double factor) {
+        FeatureOp3D f = new FeatureOp3D("scale3d");
+        f.P0 = factor;
+        return f;
+    }
+
+    public static FeatureOp3D MakeHole(double radius, double depth, double lx, double ly, int segs, WorkPlane3D wp, bool snapFace) {
+        FeatureOp3D f = new FeatureOp3D("hole3d");
+        f.P0 = radius; f.P1 = depth; f.P2 = lx; f.P3 = ly;
+        f.I0 = segs > 6 ? segs : 24;
+        f.I1 = snapFace ? 1 : 0;
+        f.Note = WorkPlane3D.EncodeFrame(wp);
+        return f;
+    }
+
+    public static FeatureOp3D MakeCut(double w, double h, double depth, double lx, double ly, WorkPlane3D wp, bool snapFace) {
+        FeatureOp3D f = new FeatureOp3D("cut3d");
+        f.P0 = w; f.P1 = h; f.P2 = depth; f.P3 = lx; f.P4 = ly;
+        f.I1 = snapFace ? 1 : 0;
+        f.Note = WorkPlane3D.EncodeFrame(wp);
+        return f;
+    }
+
+    public static FeatureOp3D MakeBoss(bool isRect, double pA, double pB, double height, double lx, double ly, WorkPlane3D wp, bool snapFace) {
+        FeatureOp3D f = new FeatureOp3D("boss3d");
+        f.I0 = isRect ? 1 : 0;
+        f.I1 = snapFace ? 1 : 0;
+        f.P0 = height; f.P1 = pA; f.P2 = pB; f.P3 = lx; f.P4 = ly;
+        f.Note = WorkPlane3D.EncodeFrame(wp);
+        return f;
+    }
+
+    public static FeatureOp3D MakeMirror(P3 orig, P3 norm) {
+        FeatureOp3D f = new FeatureOp3D("mirror3d");
+        P3 n = norm != null ? norm.Norm() : new P3(1.0, 0.0, 0.0);
+        P3 o = orig != null ? orig : new P3(0.0, 0.0, 0.0);
+        f.P0 = o.X; f.P1 = o.Y; f.P2 = o.Z;
+        f.P3 = n.X; f.P4 = n.Y; f.P5 = n.Z;
+        return f;
+    }
+
+    public static FeatureOp3D MakeDraft(double angleDeg, int pullAxis) {
+        FeatureOp3D f = new FeatureOp3D("draft3d");
+        f.P0 = angleDeg;
+        f.I0 = (pullAxis >= 0 && pullAxis <= 2) ? pullAxis : 2;
+        return f;
+    }
+
+    public static FeatureOp3D MakeRib(double thickness, double height, double span, int dirAxis, WorkPlane3D wp, bool snapFace) {
+        FeatureOp3D f = new FeatureOp3D("rib3d");
+        f.P0 = thickness; f.P1 = height; f.P2 = span;
+        f.I0 = dirAxis == 1 ? 1 : 0;
+        f.I1 = snapFace ? 1 : 0;
+        f.Note = WorkPlane3D.EncodeFrame(wp);
+        return f;
+    }
+
+    public static FeatureOp3D MakeEdgeFillet(double radius, int targetMode, int faceId, int segs) {
+        FeatureOp3D f = new FeatureOp3D("edgefillet3d");
+        f.P0 = radius;
+        f.P1 = segs > 1 ? (double)segs : 3.0;
+        f.I0 = targetMode;
+        f.I1 = faceId;
+        return f;
+    }
+
+    public static FeatureOp3D MakeEdgeChamfer(double dist, int targetMode, int faceId) {
+        FeatureOp3D f = new FeatureOp3D("edgechamfer3d");
+        f.P0 = dist;
+        f.I0 = targetMode;
+        f.I1 = faceId;
+        return f;
+    }
+
+    public static FeatureOp3D MakeOffsetFace(double dist, int targetMode, int faceId) {
+        FeatureOp3D f = new FeatureOp3D("offsetface3d");
+        f.P0 = dist;
+        f.I0 = targetMode;
+        f.I1 = faceId;
+        return f;
+    }
+
+    public bool IsBase() {
+        return Op == "box" || Op == "cylinder" || Op == "cone" || Op == "sphere" || Op == "torus"
+            || Op == "extrude" || Op == "revolve";
+    }
+
+    public string PrimaryParamLabel() {
+        if (Op == "box") { return "Base Height"; }
+        if (Op == "cylinder") { return "Cyl Height"; }
+        if (Op == "cone") { return "Cone Height"; }
+        if (Op == "sphere") { return "Sphere Radius"; }
+        if (Op == "torus") { return "Major Radius"; }
+        if (Op == "extrude") { return "Extrude Height"; }
+        if (Op == "revolve") { return "Revolve Angle"; }
+        if (Op == "shell") { return "Shell Wall"; }
+        if (Op == "fillet3d") { return "Fillet Radius"; }
+        if (Op == "chamfer3d") { return "Chamfer Dist"; }
+        if (Op == "presspull") { return "PressPull Dist"; }
+        if (Op == "move3d") { return "Move Z"; }
+        if (Op == "rotate3d") { return "Rotate Deg"; }
+        if (Op == "scale3d") { return "Scale Factor"; }
+        if (Op == "hole3d") { return "Hole Radius"; }
+        if (Op == "cut3d") { return "Slot Width"; }
+        if (Op == "boss3d") { return "Boss Height"; }
+        if (Op == "mirror3d") { return "Mirror Offset"; }
+        if (Op == "draft3d") { return "Draft Angle"; }
+        if (Op == "rib3d") { return "Rib Thickness"; }
+        if (Op == "edgefillet3d") { return "Edge Fillet R"; }
+        if (Op == "edgechamfer3d") { return "Edge Chamfer D"; }
+        if (Op == "offsetface3d") { return "Face Offset"; }
+        return "Param";
+    }
+
+    public double PrimaryParamValue() {
+        if (Op == "box") { return P5; }
+        if (Op == "cylinder") { return P4; }
+        if (Op == "cone") { return P5; }
+        if (Op == "sphere" || Op == "torus") { return P3; }
+        if (Op == "move3d") { return P2; }
+        if (Op == "mirror3d") { return P0 * P3 + P1 * P4 + P2 * P5; }
+        return P0;
+    }
+
+    public bool SetPrimaryParam(double val) {
+        if (Op == "box") {
+            if (val <= 0.1) { return false; }
+            double oldH = P5;
+            P5 = val;
+            P2 = P2 + (val - oldH) * 0.5; // 保持底面不动、顶面随高度变化
+            return true;
+        }
+        if (Op == "cylinder") { if (val <= 0.1) { return false; } P4 = val; return true; }
+        if (Op == "cone") { if (val <= 0.1) { return false; } P5 = val; return true; }
+        if (Op == "sphere" || Op == "torus") { if (val <= 0.1) { return false; } P3 = val; return true; }
+        if (Op == "extrude") { if (Math.Abs(val) < 0.05) { return false; } P0 = val; return true; }
+        if (Op == "revolve") { if (Math.Abs(val) < 1.0 || Math.Abs(val) > 360.0) { return false; } P0 = val; return true; }
+        if (Op == "shell" || Op == "fillet3d" || Op == "chamfer3d" || Op == "edgefillet3d" || Op == "edgechamfer3d") { if (val <= 0.05) { return false; } P0 = val; return true; }
+        if (Op == "hole3d" || Op == "cut3d" || Op == "boss3d" || Op == "rib3d") { if (val <= 0.1) { return false; } P0 = val; return true; }
+        if (Op == "draft3d") { if (Math.Abs(val) > 45.0) { return false; } P0 = val; return true; }
+        if (Op == "presspull" || Op == "rotate3d" || Op == "offsetface3d") { P0 = val; return true; }
+        if (Op == "scale3d") { if (val <= 0.01) { return false; } P0 = val; return true; }
+        if (Op == "move3d") { P2 = val; return true; }
+        if (Op == "mirror3d") { P0 = P3 * val; P1 = P4 * val; P2 = P5 * val; return true; }
+        return false;
+    }
+
+    public string Summary() {
+        string pref = Suppressed ? "[off] " : "";
+        if (Op == "box") { return pref + "Box(" + Geo.FmtPrec(P3, 1) + "×" + Geo.FmtPrec(P4, 1) + "×" + Geo.FmtPrec(P5, 1) + ")"; }
+        if (Op == "cylinder") { return pref + "Cyl(R" + Geo.FmtPrec(P3, 1) + ",H" + Geo.FmtPrec(P4, 1) + ")"; }
+        if (Op == "cone") { return pref + "Cone(R" + Geo.FmtPrec(P3, 1) + ",H" + Geo.FmtPrec(P5, 1) + ")"; }
+        if (Op == "sphere") { return pref + "Sphere(R" + Geo.FmtPrec(P3, 1) + ")"; }
+        if (Op == "torus") { return pref + "Torus(R" + Geo.FmtPrec(P3, 1) + ")"; }
+        if (Op == "extrude") { return pref + "Extrude(H=" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "revolve") { return pref + "Revolve(" + Geo.FmtPrec(P0, 1) + "°)"; }
+        if (Op == "shell") { return pref + "Shell(t=" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "fillet3d") { return pref + "Fillet(R=" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "chamfer3d") { return pref + "Chamfer(D=" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "presspull") { return pref + "Pull(" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "move3d") { return pref + "Move(" + Geo.FmtPrec(P0, 1) + "," + Geo.FmtPrec(P1, 1) + "," + Geo.FmtPrec(P2, 1) + ")"; }
+        if (Op == "rotate3d") { return pref + "Rot(" + Geo.FmtPrec(P0, 1) + "°)"; }
+        if (Op == "scale3d") { return pref + "Scale(" + Geo.FmtPrec(P0, 2) + ")"; }
+        if (Op == "hole3d") { return pref + "Hole(R" + Geo.FmtPrec(P0, 1) + ",D" + Geo.FmtPrec(P1, 1) + ")"; }
+        if (Op == "cut3d") { return pref + "Cut(" + Geo.FmtPrec(P0, 1) + "×" + Geo.FmtPrec(P1, 1) + ")"; }
+        if (Op == "boss3d") { return pref + "Boss(H" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "mirror3d") { return pref + "Mirror"; }
+        if (Op == "draft3d") { return pref + "Draft(" + Geo.FmtPrec(P0, 1) + "°)"; }
+        if (Op == "rib3d") { return pref + "Rib(t" + Geo.FmtPrec(P0, 1) + ",H" + Geo.FmtPrec(P1, 1) + ")"; }
+        if (Op == "edgefillet3d") { return pref + "EdgeFillet(R" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "edgechamfer3d") { return pref + "EdgeChamfer(D" + Geo.FmtPrec(P0, 1) + ")"; }
+        if (Op == "offsetface3d") { return pref + "OffsetFace(" + Geo.FmtPrec(P0, 1) + ")"; }
+        return pref + Op;
+    }
+
+    public FeatureOp3D Copy() {
+        FeatureOp3D c = new FeatureOp3D(Op);
+        c.P0 = P0; c.P1 = P1; c.P2 = P2; c.P3 = P3; c.P4 = P4; c.P5 = P5;
+        c.I0 = I0; c.I1 = I1;
+        c.Suppressed = Suppressed;
+        c.Note = Note;
+        return c;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("op", Op);
+        o.PutDouble("p0", P0); o.PutDouble("p1", P1); o.PutDouble("p2", P2);
+        o.PutDouble("p3", P3); o.PutDouble("p4", P4); o.PutDouble("p5", P5);
+        o.PutInt("i0", I0); o.PutInt("i1", I1);
+        if (Suppressed) { o.PutBool("sup", true); }
+        if (Note != "") { o.PutStr("note", Note); }
+        return o;
+    }
+
+    public static FeatureOp3D FromJson(JsonValue o) {
+        if (o == null || !o.IsObject()) { return null; }
+        FeatureOp3D f = new FeatureOp3D(o.Str("op", ""));
+        f.P0 = o.Double("p0", 0.0); f.P1 = o.Double("p1", 0.0); f.P2 = o.Double("p2", 0.0);
+        f.P3 = o.Double("p3", 0.0); f.P4 = o.Double("p4", 0.0); f.P5 = o.Double("p5", 0.0);
+        f.I0 = (int)o.Long("i0", 0); f.I1 = (int)o.Long("i1", 0);
+        f.Suppressed = o.Bool("sup", false);
+        f.Note = o.Str("note", "");
+        return f;
+    }
+}
+
+// 工业工程材质库（物理密度 g/cm³ + 商业级默认金属/高分子着色）
+public class Material3D {
+    public string Name;
+    public double Density; // g/cm³
+    public int ColorArgb;
+
+    public Material3D(string name, double density, int colorArgb) {
+        Name = name;
+        Density = density;
+        ColorArgb = colorArgb;
+    }
+
+    public static List<string> Names() {
+        List<string> ns = new List<string>();
+        ns.Add("Default");
+        ns.Add("Steel");
+        ns.Add("Aluminum");
+        ns.Add("Copper");
+        ns.Add("Brass");
+        ns.Add("Titanium");
+        ns.Add("ABS");
+        ns.Add("Acrylic");
+        return ns;
+    }
+
+    public static Material3D Resolve(string name) {
+        string k = name != null ? name.Trim().ToLower() : "";
+        if (k == "steel" || k == "碳钢" || k == "不锈钢" || k == "钢") {
+            return new Material3D("Steel", 7.85, unchecked((int)0xFF6B839B));
+        }
+        if (k == "aluminum" || k == "aluminium" || k == "alu" || k == "铝合金" || k == "铝") {
+            return new Material3D("Aluminum", 2.70, unchecked((int)0xFFA5B5C5));
+        }
+        if (k == "copper" || k == "紫铜" || k == "铜") {
+            return new Material3D("Copper", 8.96, unchecked((int)0xFFC2714A));
+        }
+        if (k == "brass" || k == "黄铜") {
+            return new Material3D("Brass", 8.50, unchecked((int)0xFFD0A64C));
+        }
+        if (k == "titanium" || k == "ti" || k == "钛合金" || k == "钛") {
+            return new Material3D("Titanium", 4.50, unchecked((int)0xFF7B8591));
+        }
+        if (k == "abs" || k == "plastic" || k == "工程塑料") {
+            return new Material3D("ABS", 1.05, unchecked((int)0xFF47505E));
+        }
+        if (k == "acrylic" || k == "pmma" || k == "亚克力") {
+            return new Material3D("Acrylic", 1.18, unchecked((int)0xFF4FA9C6));
+        }
+        return new Material3D("Default", 1.00, unchecked((int)0xFF7B9AB5));
+    }
+
+    public static double DensityOf(string name) {
+        return Resolve(name).Density;
+    }
+
+    // 输入体积按 CAD 毫米立方 (mm³)，1 cm³ = 1000 mm³，返回质量（克 g）。
+    public static double MassGrams(double volumeMm3, string matName) {
+        return Math.Abs(volumeMm3) * 0.001 * DensityOf(matName);
+    }
+}
+
+// 3D 面贴合工作平面 / 用户坐标系（UCS on Face）
+public class WorkPlane3D {
+    public bool Active;
+    public P3 Origin;
+    public P3 XAxis;
+    public P3 YAxis;
+    public P3 ZAxis;
+    public string Label;
+
+    public WorkPlane3D() {
+        ResetWorld();
+    }
+
+    public void ResetWorld() {
+        Active = false;
+        Origin = new P3(0.0, 0.0, 0.0);
+        XAxis = new P3(1.0, 0.0, 0.0);
+        YAxis = new P3(0.0, 1.0, 0.0);
+        ZAxis = new P3(0.0, 0.0, 1.0);
+        Label = "World XY";
+    }
+
+    public WorkPlane3D Copy() {
+        WorkPlane3D c = new WorkPlane3D();
+        c.Active = Active;
+        c.Origin = Origin.Copy();
+        c.XAxis = XAxis.Copy();
+        c.YAxis = YAxis.Copy();
+        c.ZAxis = ZAxis.Copy();
+        c.Label = Label;
+        return c;
+    }
+
+    public P3 LocalToWorld(double lx, double ly, double lz) {
+        return Origin.Add(XAxis.Scale(lx)).Add(YAxis.Scale(ly)).Add(ZAxis.Scale(lz));
+    }
+
+    public P3 WorldToLocal(P3 p) {
+        P3 d = p.Sub(Origin);
+        return new P3(d.Dot(XAxis), d.Dot(YAxis), d.Dot(ZAxis));
+    }
+
+    public static string EncodeFrame(WorkPlane3D wp) {
+        if (wp == null) { return ""; }
+        return Geo.FmtPrec(wp.Origin.X, 4) + "," + Geo.FmtPrec(wp.Origin.Y, 4) + "," + Geo.FmtPrec(wp.Origin.Z, 4)
+            + "|" + Geo.FmtPrec(wp.XAxis.X, 6) + "," + Geo.FmtPrec(wp.XAxis.Y, 6) + "," + Geo.FmtPrec(wp.XAxis.Z, 6)
+            + "|" + Geo.FmtPrec(wp.ZAxis.X, 6) + "," + Geo.FmtPrec(wp.ZAxis.Y, 6) + "," + Geo.FmtPrec(wp.ZAxis.Z, 6);
+    }
+
+    public static WorkPlane3D DecodeFrame(string enc, TriMesh3D snapMesh, bool snapFace) {
+        WorkPlane3D wp = new WorkPlane3D();
+        bool parsed = false;
+        if (enc != null && enc != "") {
+            List<string> segs = enc.Split('|');
+            if (segs.Count >= 3) {
+                List<string> o = segs[0].Split(',');
+                List<string> x = segs[1].Split(',');
+                List<string> z = segs[2].Split(',');
+                if (o.Count >= 3 && x.Count >= 3 && z.Count >= 3) {
+                    double ox = 0.0; double oy = 0.0; double oz = 0.0;
+                    double xx = 1.0; double xy = 0.0; double xz = 0.0;
+                    double zx = 0.0; double zy = 0.0; double zz = 1.0;
+                    double.TryParse(o[0], out ox); double.TryParse(o[1], out oy); double.TryParse(o[2], out oz);
+                    double.TryParse(x[0], out xx); double.TryParse(x[1], out xy); double.TryParse(x[2], out xz);
+                    double.TryParse(z[0], out zx); double.TryParse(z[1], out zy); double.TryParse(z[2], out zz);
+                    wp.Origin = new P3(ox, oy, oz);
+                    wp.ZAxis = new P3(zx, zy, zz).Norm();
+                    wp.XAxis = new P3(xx, xy, xz).Norm();
+                    wp.YAxis = wp.ZAxis.Cross(wp.XAxis).Norm();
+                    wp.XAxis = wp.YAxis.Cross(wp.ZAxis).Norm();
+                    wp.Active = true;
+                    parsed = true;
+                }
+            }
+        }
+        if (snapMesh != null && snapMesh.TriCount() > 0) {
+            BBox3 bb = snapMesh.Bounds3();
+            if (!parsed) {
+                wp.Origin = new P3((bb.MinX + bb.MaxX) * 0.5, (bb.MinY + bb.MaxY) * 0.5, bb.MaxZ);
+                wp.XAxis = new P3(1.0, 0.0, 0.0);
+                wp.YAxis = new P3(0.0, 1.0, 0.0);
+                wp.ZAxis = new P3(0.0, 0.0, 1.0);
+                wp.Active = true;
+            } else if (snapFace && !bb.Empty) {
+                // 贴面参数化联动：当底层基体尺寸改变时，沿工作平面法向自动吸附到最新外端面
+                double maxProj = -1e300;
+                for (int i = 0; i < snapMesh.Verts.Count; i = i + 1) {
+                    double pr = snapMesh.Verts[i].Dot(wp.ZAxis);
+                    if (pr > maxProj) { maxProj = pr; }
+                }
+                double curProj = wp.Origin.Dot(wp.ZAxis);
+                wp.Origin = wp.Origin.Add(wp.ZAxis.Scale(maxProj - curProj));
+            }
+        }
+        return wp;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutBool("active", Active);
+        o.PutStr("label", Label);
+        o.PutStr("frame", WorkPlane3D.EncodeFrame(this));
+        return o;
+    }
+
+    public static WorkPlane3D FromJson(JsonValue o) {
+        WorkPlane3D wp = new WorkPlane3D();
+        if (o == null || !o.IsObject()) { return wp; }
+        bool act = o.Bool("active", false);
+        string fr = o.Str("frame", "");
+        if (fr != "") {
+            wp = WorkPlane3D.DecodeFrame(fr, null, false);
+        }
+        wp.Active = act;
+        wp.Label = o.Str("label", act ? "WorkPlane" : "World XY");
+        return wp;
+    }
+
+    public bool AlignToSolidFace(Solid3DEnt solid, int faceId) {
+        if (solid == null || solid.Mesh == null || solid.Mesh.TriCount() == 0) { return false; }
+        TriMesh3D m = solid.Mesh;
+        if (faceId < 0) { faceId = Features3D.PickTopFaceId(m); }
+        double totArea = 0.0;
+        P3 sumN = new P3(0.0, 0.0, 0.0);
+        P3 sumC = new P3(0.0, 0.0, 0.0);
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int fid = ti < m.FaceIds.Count ? m.FaceIds[ti] : ti;
+            if (fid != faceId) { continue; }
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]];
+            P3 b = m.Verts[m.Tris[k + 1]];
+            P3 c = m.Verts[m.Tris[k + 2]];
+            P3 cr = b.Sub(a).Cross(c.Sub(a));
+            double area = cr.Len() * 0.5;
+            if (area < 1e-10) { continue; }
+            totArea = totArea + area;
+            sumN = sumN.Add(cr.Scale(0.5));
+            P3 tc = new P3((a.X + b.X + c.X) / 3.0, (a.Y + b.Y + c.Y) / 3.0, (a.Z + b.Z + c.Z) / 3.0);
+            sumC = sumC.Add(tc.Scale(area));
+        }
+        if (totArea < 1e-9 || sumN.LenSq() < 1e-12) { return false; }
+        Origin = sumC.Scale(1.0 / totArea);
+        ZAxis = sumN.Norm();
+        P3 refUp = Math.Abs(ZAxis.Z) < 0.9 ? new P3(0.0, 0.0, 1.0) : new P3(0.0, 1.0, 0.0);
+        XAxis = refUp.Cross(ZAxis).Norm();
+        YAxis = ZAxis.Cross(XAxis).Norm();
+        Active = true;
+        string sname = solid.Label != "" ? solid.Label : solid.SolidKind;
+        Label = sname + " Face #" + Convert.ToString(faceId);
+        return true;
+    }
+
+    // 计算正对当前工作平面（沿 -ZAxis 俯视）的轨道方位角与仰角。
+    public void ComputeLookAtAngles(out double azDeg, out double elDeg) {
+        // 相机视线从 target 指向 eye 的方向为 ZAxis = (cp*sy, -cp*cy, sp)
+        double z = ZAxis.Z;
+        if (z > 0.999) { z = 0.999; }
+        if (z < -0.999) { z = -0.999; }
+        elDeg = Math.Asin(z) * 180.0 / Math.PI;
+        if (elDeg > 89.0) { elDeg = 89.0; }
+        if (elDeg < -89.0) { elDeg = -89.0; }
+        double horiz = Math.Sqrt(ZAxis.X * ZAxis.X + ZAxis.Y * ZAxis.Y);
+        if (horiz < 1e-6) {
+            azDeg = 0.0;
+        } else {
+            azDeg = Math.Atan2(ZAxis.X, -ZAxis.Y) * 180.0 / Math.PI;
+        }
+    }
+}
+
+public class InterferencePair {
+    public int SolidAId;
+    public int SolidBId;
+    public string NameA;
+    public string NameB;
+    public int HitTriPairs;
+    public P3 Center;
+
+    public InterferencePair(int idA, int idB, string nameA, string nameB, int hits, P3 cen) {
+        SolidAId = idA; SolidBId = idB;
+        NameA = nameA; NameB = nameB;
+        HitTriPairs = hits;
+        Center = cen;
+    }
+}
+
+public class InterferenceReport {
+    public List<InterferencePair> Pairs;
+    public List<P3> ClashTris; // 每 3 个点构成 1 个干涉高亮三角形
+
+    public InterferenceReport() {
+        Pairs = new List<InterferencePair>();
+        ClashTris = new List<P3>();
+    }
+
+    public bool HasClash() { return Pairs.Count > 0; }
+}
+
+public class MassProps3D {
+    public double VolumeMm3;
+    public double AreaMm2;
+    public double Density;
+    public double MassGrams;
+    public P3 Centroid;
+    public double Ixx;
+    public double Iyy;
+    public double Izz;
+
+    public MassProps3D() {
+        Centroid = new P3(0.0, 0.0, 0.0);
+    }
+}
+
+// 装配体分析：精确 3D 干涉碰撞检查（AABB 粗筛 + 严格三角形相交 + 内部包含判定）、装配贴合约束与质量/惯性矩评估。
+public class Assembly3D {
+    public static MassProps3D ComputeMassProps(Solid3DEnt s) {
+        MassProps3D r = new MassProps3D();
+        if (s == null || s.Mesh == null || s.Mesh.TriCount() == 0) { return r; }
+        r.VolumeMm3 = s.Volume();
+        r.AreaMm2 = s.SurfaceArea();
+        r.Density = Material3D.DensityOf(s.MaterialName);
+        r.MassGrams = Material3D.MassGrams(r.VolumeMm3, s.MaterialName);
+        r.Centroid = s.Centroid();
+        // 基于质心参考系下的有符号四面体近似主轴转动惯量 (g·mm²)
+        TriMesh3D m = s.Mesh;
+        P3 c = r.Centroid;
+        double rho = r.Density * 0.001; // g/mm³
+        double ixx = 0.0; double iyy = 0.0; double izz = 0.0;
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]].Sub(c);
+            P3 b = m.Verts[m.Tris[k + 1]].Sub(c);
+            P3 d = m.Verts[m.Tris[k + 2]].Sub(c);
+            double sv = a.Dot(b.Cross(d)) / 6.0;
+            double dm = sv * rho;
+            // 四面体顶点为 (0, a, b, d) 的质心与二阶矩积分
+            double sx2 = (a.X * a.X + b.X * b.X + d.X * d.X + a.X * b.X + b.X * d.X + d.X * a.X) / 10.0;
+            double sy2 = (a.Y * a.Y + b.Y * b.Y + d.Y * d.Y + a.Y * b.Y + b.Y * d.Y + d.Y * a.Y) / 10.0;
+            double sz2 = (a.Z * a.Z + b.Z * b.Z + d.Z * d.Z + a.Z * b.Z + b.Z * d.Z + d.Z * a.Z) / 10.0;
+            ixx = ixx + dm * (sy2 + sz2);
+            iyy = iyy + dm * (sx2 + sz2);
+            izz = izz + dm * (sx2 + sy2);
+        }
+        r.Ixx = Math.Abs(ixx);
+        r.Iyy = Math.Abs(iyy);
+        r.Izz = Math.Abs(izz);
+        return r;
+    }
+
+    public static InterferenceReport CheckInterference(List<Solid3DEnt> solids) {
+        InterferenceReport rep = new InterferenceReport();
+        if (solids == null || solids.Count < 2) { return rep; }
+        List<BBox3> boxes = new List<BBox3>();
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            boxes.Add(solids[i].Bounds3());
+        }
+        double touchEps = 1e-3;
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            Solid3DEnt sa = solids[i];
+            BBox3 ba = boxes[i];
+            if (sa.Mesh == null || ba.Empty) { continue; }
+            for (int j = i + 1; j < solids.Count; j = j + 1) {
+                Solid3DEnt sb = solids[j];
+                BBox3 bb = boxes[j];
+                if (sb.Mesh == null || bb.Empty) { continue; }
+                // 严格重叠（排除仅表面贴合接触）
+                if (ba.MaxX <= bb.MinX + touchEps || bb.MaxX <= ba.MinX + touchEps
+                    || ba.MaxY <= bb.MinY + touchEps || bb.MaxY <= ba.MinY + touchEps
+                    || ba.MaxZ <= bb.MinZ + touchEps || bb.MaxZ <= ba.MinZ + touchEps) {
+                    continue;
+                }
+                int hits = 0;
+                P3 sumHit = new P3(0.0, 0.0, 0.0);
+                TriMesh3D ma = sa.Mesh;
+                TriMesh3D mb = sb.Mesh;
+                int nta = ma.Tris.Count / 3;
+                int ntb = mb.Tris.Count / 3;
+                // 预先收集落入重叠 AABB 内的三角形索引，加速复杂装配体检测
+                BBox3 ov = new BBox3();
+                ov.Empty = false;
+                ov.MinX = Math.Max(ba.MinX, bb.MinX) - 1e-3;
+                ov.MinY = Math.Max(ba.MinY, bb.MinY) - 1e-3;
+                ov.MinZ = Math.Max(ba.MinZ, bb.MinZ) - 1e-3;
+                ov.MaxX = Math.Min(ba.MaxX, bb.MaxX) + 1e-3;
+                ov.MaxY = Math.Min(ba.MaxY, bb.MaxY) + 1e-3;
+                ov.MaxZ = Math.Min(ba.MaxZ, bb.MaxZ) + 1e-3;
+
+                List<int> candA = FilterTrisInBox(ma, ov);
+                List<int> candB = FilterTrisInBox(mb, ov);
+                Dictionary<int, bool> markedA = new Dictionary<int, bool>();
+                Dictionary<int, bool> markedB = new Dictionary<int, bool>();
+
+                for (int ia = 0; ia < candA.Count; ia = ia + 1) {
+                    int ta = candA[ia];
+                    int ka = ta * 3;
+                    P3 a0 = ma.Verts[ma.Tris[ka]];
+                    P3 a1 = ma.Verts[ma.Tris[ka + 1]];
+                    P3 a2 = ma.Verts[ma.Tris[ka + 2]];
+                    for (int ib = 0; ib < candB.Count; ib = ib + 1) {
+                        int tb = candB[ib];
+                        int kb = tb * 3;
+                        P3 b0 = mb.Verts[mb.Tris[kb]];
+                        P3 b1 = mb.Verts[mb.Tris[kb + 1]];
+                        P3 b2 = mb.Verts[mb.Tris[kb + 2]];
+                        P3 hitPt = null;
+                        if (TriTriPierceStrict(a0, a1, a2, b0, b1, b2, out hitPt)) {
+                            hits = hits + 1;
+                            sumHit = sumHit.Add(hitPt);
+                            if (!markedA.ContainsKey(ta)) {
+                                markedA[ta] = true;
+                                rep.ClashTris.Add(a0); rep.ClashTris.Add(a1); rep.ClashTris.Add(a2);
+                            }
+                            if (!markedB.ContainsKey(tb)) {
+                                markedB[tb] = true;
+                                rep.ClashTris.Add(b0); rep.ClashTris.Add(b1); rep.ClashTris.Add(b2);
+                            }
+                        }
+                    }
+                }
+                // 若无跨面穿刺（如完全嵌套或等高齐面滑移重叠），检测重叠 AABB 中心及实体质心是否同在两实体内部
+                if (hits == 0) {
+                    P3 ovC = ov.Center();
+                    P3 ca = sa.Centroid();
+                    P3 cb = sb.Centroid();
+                    if (PointInsideMesh(ovC, ma) && PointInsideMesh(ovC, mb)) {
+                        hits = 1;
+                        sumHit = ovC;
+                        AddCandTrisToClash(ma, candA, rep.ClashTris);
+                        AddCandTrisToClash(mb, candB, rep.ClashTris);
+                    } else if (PointInsideMesh(ca, mb)) {
+                        hits = 1;
+                        sumHit = ca;
+                        AddAllTrisToClash(ma, rep.ClashTris);
+                    } else if (PointInsideMesh(cb, ma)) {
+                        hits = 1;
+                        sumHit = cb;
+                        AddAllTrisToClash(mb, rep.ClashTris);
+                    }
+                }
+                if (hits > 0) {
+                    string na = sa.Label != "" ? sa.Label : (sa.SolidKind + "#" + Convert.ToString(sa.Id));
+                    string nb = sb.Label != "" ? sb.Label : (sb.SolidKind + "#" + Convert.ToString(sb.Id));
+                    rep.Pairs.Add(new InterferencePair(sa.Id, sb.Id, na, nb, hits, sumHit.Scale(1.0 / (double)hits)));
+                }
+            }
+        }
+        return rep;
+    }
+
+    static List<int> FilterTrisInBox(TriMesh3D m, BBox3 ov) {
+        List<int> res = new List<int>();
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]];
+            P3 b = m.Verts[m.Tris[k + 1]];
+            P3 c = m.Verts[m.Tris[k + 2]];
+            double minx = Math.Min(a.X, Math.Min(b.X, c.X));
+            double maxx = Math.Max(a.X, Math.Max(b.X, c.X));
+            if (maxx < ov.MinX || minx > ov.MaxX) { continue; }
+            double miny = Math.Min(a.Y, Math.Min(b.Y, c.Y));
+            double maxy = Math.Max(a.Y, Math.Max(b.Y, c.Y));
+            if (maxy < ov.MinY || miny > ov.MaxY) { continue; }
+            double minz = Math.Min(a.Z, Math.Min(b.Z, c.Z));
+            double maxz = Math.Max(a.Z, Math.Max(b.Z, c.Z));
+            if (maxz < ov.MinZ || minz > ov.MaxZ) { continue; }
+            res.Add(ti);
+        }
+        return res;
+    }
+
+    static void AddCandTrisToClash(TriMesh3D m, List<int> cands, List<P3> outTris) {
+        int cap = cands.Count < 256 ? cands.Count : 256;
+        for (int i = 0; i < cap; i = i + 1) {
+            int k = cands[i] * 3;
+            outTris.Add(m.Verts[m.Tris[k]]);
+            outTris.Add(m.Verts[m.Tris[k + 1]]);
+            outTris.Add(m.Verts[m.Tris[k + 2]]);
+        }
+    }
+
+    static void AddAllTrisToClash(TriMesh3D m, List<P3> outTris) {
+        int nt = m.Tris.Count / 3;
+        int cap = nt < 256 ? nt : 256;
+        for (int ti = 0; ti < cap; ti = ti + 1) {
+            int k = ti * 3;
+            outTris.Add(m.Verts[m.Tris[k]]);
+            outTris.Add(m.Verts[m.Tris[k + 1]]);
+            outTris.Add(m.Verts[m.Tris[k + 2]]);
+        }
+    }
+
+    // 严格穿透判定：任意一条边严格穿过对方三角形所在平面且交点落在三角形内（允许过边界，完全排除共面贴合接触）。
+    static bool TriTriPierceStrict(P3 a0, P3 a1, P3 a2, P3 b0, P3 b1, P3 b2, out P3 hitPt) {
+        hitPt = null;
+        if (SegPiercesTriStrict(a0, a1, b0, b1, b2, out hitPt)) { return true; }
+        if (SegPiercesTriStrict(a1, a2, b0, b1, b2, out hitPt)) { return true; }
+        if (SegPiercesTriStrict(a2, a0, b0, b1, b2, out hitPt)) { return true; }
+        if (SegPiercesTriStrict(b0, b1, a0, a1, a2, out hitPt)) { return true; }
+        if (SegPiercesTriStrict(b1, b2, a0, a1, a2, out hitPt)) { return true; }
+        if (SegPiercesTriStrict(b2, b0, a0, a1, a2, out hitPt)) { return true; }
+        return false;
+    }
+
+    static bool SegPiercesTriStrict(P3 p0, P3 p1, P3 v0, P3 v1, P3 v2, out P3 hitPt) {
+        hitPt = null;
+        P3 dir = p1.Sub(p0);
+        double len = dir.Len();
+        if (len < 1e-7) { return false; }
+        P3 e1 = v1.Sub(v0);
+        P3 e2 = v2.Sub(v0);
+        P3 tn = e1.Cross(e2);
+        double tnLen = tn.Len();
+        if (tnLen < 1e-10) { return false; }
+        P3 n = tn.Scale(1.0 / tnLen);
+        // 线段两端点必须严格位于三角形平面两侧（距离 > 1e-3），杜绝表面贴合误报
+        double d0 = p0.Sub(v0).Dot(n);
+        double d1 = p1.Sub(v0).Dot(n);
+        if (d0 * d1 >= -1e-6) { return false; }
+        if (Math.Abs(d0) < 1e-3 || Math.Abs(d1) < 1e-3) { return false; }
+
+        P3 h = dir.Cross(e2);
+        double det = e1.Dot(h);
+        if (Math.Abs(det) < 1e-10) { return false; }
+        double inv = 1.0 / det;
+        P3 s = p0.Sub(v0);
+        double u = s.Dot(h) * inv;
+        double bEps = 1e-5;
+        if (u < -bEps || u > 1.0 + bEps) { return false; }
+        P3 q = s.Cross(e1);
+        double v = dir.Dot(q) * inv;
+        if (v < -bEps || u + v > 1.0 + bEps) { return false; }
+        double t = e2.Dot(q) * inv;
+        if (t > 1e-3 && t < 1.0 - 1e-3) {
+            hitPt = p0.Add(dir.Scale(t));
+            return true;
+        }
+        return false;
+    }
+
+    public static bool PointInsideMesh(P3 pt, TriMesh3D m) {
+        if (m == null || m.TriCount() == 0) { return false; }
+        BBox3 bb = m.Bounds3();
+        if (pt.X < bb.MinX || pt.X > bb.MaxX || pt.Y < bb.MinY || pt.Y > bb.MaxY || pt.Z < bb.MinZ || pt.Z > bb.MaxZ) {
+            return false;
+        }
+        // 使用无理数偏移方向射线避免击中顶点/共面边
+        Ray3 ray = new Ray3(pt, new P3(0.731241, 0.517983, 0.443912));
+        int hits = 0;
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            double t = ray.IntersectTriangle(m.Verts[m.Tris[k]], m.Verts[m.Tris[k + 1]], m.Verts[m.Tris[k + 2]]);
+            if (t > 1e-5) { hits = hits + 1; }
+        }
+        return (hits % 2) == 1;
+    }
+
+    // 装配约束快速对齐：返回并应用平移增量，同时记录参数化 Move 特征。
+    public static P3 MateAlign(Solid3DEnt moving, Solid3DEnt target, string mode) {
+        if (moving == null) { return new P3(0.0, 0.0, 0.0); }
+        BBox3 bm = moving.Bounds3();
+        if (bm.Empty) { return new P3(0.0, 0.0, 0.0); }
+        string m = mode != null ? mode.Trim().ToLower() : "top";
+        double dx = 0.0; double dy = 0.0; double dz = 0.0;
+        if (m == "ground" || m == "floor" || target == null) {
+            dz = -bm.MinZ;
+        } else {
+            BBox3 bt = target.Bounds3();
+            P3 cm = bm.Center();
+            P3 ct = bt.Center();
+            if (m == "top" || m == "mate" || m == "stack") {
+                dx = ct.X - cm.X;
+                dy = ct.Y - cm.Y;
+                dz = bt.MaxZ - bm.MinZ;
+            } else if (m == "bottom" || m == "flush") {
+                dx = ct.X - cm.X;
+                dy = ct.Y - cm.Y;
+                dz = bt.MinZ - bm.MinZ;
+            } else if (m == "center" || m == "concentric") {
+                dx = ct.X - cm.X;
+                dy = ct.Y - cm.Y;
+                dz = ct.Z - cm.Z;
+            } else if (m == "side" || m == "right") {
+                dx = bt.MaxX - bm.MinX;
+                dy = ct.Y - cm.Y;
+                dz = bt.MinZ - bm.MinZ;
+            } else if (m == "left") {
+                dx = bt.MinX - bm.MaxX;
+                dy = ct.Y - cm.Y;
+                dz = bt.MinZ - bm.MinZ;
+            }
+        }
+        if (Math.Abs(dx) > 1e-7 || Math.Abs(dy) > 1e-7 || Math.Abs(dz) > 1e-7) {
+            moving.Transform3D(Mat4D.Translate(dx, dy, dz));
+            moving.RecordFeature(FeatureOp3D.MakeMove(dx, dy, dz));
+        }
+        return new P3(dx, dy, dz);
+    }
+}

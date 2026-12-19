@@ -1,0 +1,811 @@
+using System;
+
+// 二维点 / 向量（世界坐标，单位任意，Y 轴向上）。
+// Zan 的值结构体没有运算符，这里用小类 + 显式方法，语义清楚、不踩结构体值传递的坑。
+public class P2 {
+    public double X;
+    public double Y;
+
+    public P2(double x, double y) {
+        X = x;
+        Y = y;
+    }
+
+    public P2 Copy() { return new P2(X, Y); }
+    public P2 Add(double dx, double dy) { return new P2(X + dx, Y + dy); }
+    public double DistTo(P2 o) { return Geo.Dist(X, Y, o.X, o.Y); }
+    public bool Same(P2 o) { return Math.Abs(X - o.X) < 1e-9 && Math.Abs(Y - o.Y) < 1e-9; }
+    public string ToText() { return Geo.Fmt(X) + ", " + Geo.Fmt(Y); }
+}
+
+// 轴对齐包围盒；空盒用 Empty 标记。
+public class BBox {
+    public double MinX;
+    public double MinY;
+    public double MaxX;
+    public double MaxY;
+    public bool Empty;
+
+    public BBox() {
+        Empty = true;
+        MinX = 0.0;
+        MinY = 0.0;
+        MaxX = 0.0;
+        MaxY = 0.0;
+    }
+
+    public void AddXY(double x, double y) {
+        if (Empty) {
+            MinX = x; MaxX = x; MinY = y; MaxY = y;
+            Empty = false;
+            return;
+        }
+        if (x < MinX) { MinX = x; }
+        if (x > MaxX) { MaxX = x; }
+        if (y < MinY) { MinY = y; }
+        if (y > MaxY) { MaxY = y; }
+    }
+
+    public void AddPoint(P2 p) { AddXY(p.X, p.Y); }
+
+    public BBox Copy() {
+        BBox b = new BBox();
+        b.MinX = MinX; b.MinY = MinY; b.MaxX = MaxX; b.MaxY = MaxY; b.Empty = Empty;
+        return b;
+    }
+
+    // 四周各扩 d。
+    public BBox Inflate(double d) {
+        if (Empty) { return Copy(); }
+        return BBox.FromCorners(MinX - d, MinY - d, MaxX + d, MaxY + d);
+    }
+
+    public void AddBox(BBox b) {
+        if (b.Empty) { return; }
+        AddXY(b.MinX, b.MinY);
+        AddXY(b.MaxX, b.MaxY);
+    }
+
+    public double Width() { return MaxX - MinX; }
+    public double Height() { return MaxY - MinY; }
+
+    public bool Contains(double x, double y) {
+        return !Empty && x >= MinX && x <= MaxX && y >= MinY && y <= MaxY;
+    }
+
+    public bool InsideOf(BBox outer) {
+        if (Empty || outer.Empty) { return false; }
+        return MinX >= outer.MinX && MaxX <= outer.MaxX && MinY >= outer.MinY && MaxY <= outer.MaxY;
+    }
+
+    public bool Overlaps(BBox o) {
+        if (Empty || o.Empty) { return false; }
+        return !(o.MinX > MaxX || o.MaxX < MinX || o.MinY > MaxY || o.MaxY < MinY);
+    }
+
+    public static BBox FromCorners(double x0, double y0, double x1, double y1) {
+        BBox b = new BBox();
+        b.AddXY(x0, y0);
+        b.AddXY(x1, y1);
+        return b;
+    }
+}
+
+// 几何工具函数。
+public class Geo {
+    public static double Dist(double x0, double y0, double x1, double y1) {
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    // 点到线段的最短距离。
+    public static double DistToSegment(double px, double py, double ax, double ay, double bx, double by) {
+        double vx = bx - ax;
+        double vy = by - ay;
+        double len2 = vx * vx + vy * vy;
+        if (len2 < 1e-18) { return Geo.Dist(px, py, ax, ay); }
+        double t = ((px - ax) * vx + (py - ay) * vy) / len2;
+        if (t < 0.0) { t = 0.0; }
+        if (t > 1.0) { t = 1.0; }
+        return Geo.Dist(px, py, ax + vx * t, ay + vy * t);
+    }
+
+    public static double Deg(double rad) { return rad * 180.0 / Math.PI; }
+    public static double Rad(double deg) { return deg * Math.PI / 180.0; }
+
+    // 角度归一到 [0, 360)。
+    public static double NormDeg(double a) {
+        double r = a - Math.Floor(a / 360.0) * 360.0;
+        if (r >= 360.0) { r = r - 360.0; }
+        return r;
+    }
+
+    // 从 a0 逆时针转到 a1 的角度跨度（0, 360]。
+    public static double SweepCCW(double a0, double a1) {
+        double s = Geo.NormDeg(a1 - a0);
+        if (s < 1e-9) { s = 360.0; }
+        return s;
+    }
+
+    // 角度 a 是否落在从 a0 逆时针到 a1 的弧内。
+    public static bool AngleInArc(double a, double a0, double a1) {
+        double sweep = Geo.SweepCCW(a0, a1);
+        double rel = Geo.NormDeg(a - a0);
+        return rel <= sweep + 1e-9;
+    }
+
+    // 三点求外接圆；三点共线返回 null。
+    public static P2 Circumcenter(P2 a, P2 b, P2 c) {
+        double d = 2.0 * (a.X * (b.Y - c.Y) + b.X * (c.Y - a.Y) + c.X * (a.Y - b.Y));
+        if (Math.Abs(d) < 1e-12) { return null; }
+        double a2 = a.X * a.X + a.Y * a.Y;
+        double b2 = b.X * b.X + b.Y * b.Y;
+        double c2 = c.X * c.X + c.Y * c.Y;
+        double ux = (a2 * (b.Y - c.Y) + b2 * (c.Y - a.Y) + c2 * (a.Y - b.Y)) / d;
+        double uy = (a2 * (c.X - b.X) + b2 * (a.X - c.X) + c2 * (b.X - a.X)) / d;
+        return new P2(ux, uy);
+    }
+
+    // 三点的转向：>0 逆时针，<0 顺时针。
+    public static double Cross(P2 a, P2 b, P2 c) {
+        return (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+    }
+
+    // 多边形面积（鞋带公式，取绝对值）。
+    public static double PolygonArea(List<P2> pts) {
+        if (pts.Count < 3) { return 0.0; }
+        double s = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            P2 p = pts[i];
+            P2 q = pts[(i + 1) % pts.Count];
+            s = s + p.X * q.Y - q.X * p.Y;
+        }
+        return Math.Abs(s) / 2.0;
+    }
+
+    // 数值显示：四舍五入到 4 位小数，去掉科学计数法里的极小值。
+    public static string Fmt(double v) {
+        return Geo.FmtPrec(v, 4);
+    }
+
+    public static string FmtPrec(double v, int digits) {
+        double m = 1.0;
+        for (int i = 0; i < digits; i = i + 1) { m = m * 10.0; }
+        double r = Math.Round(v * m) / m;
+        if (Math.Abs(r) < 0.5 / m) { r = 0.0; }
+        return Convert.ToString(r);
+    }
+
+    // 数值写入文件（SVG/DXF）：保留 6 位小数，避免 1E-07 这类科学计数法。
+    public static string Num(double v) {
+        double r = Math.Round(v * 1000000.0) / 1000000.0;
+        if (Math.Abs(r) < 0.0000005) { return "0"; }
+        string s = Convert.ToString(r);
+        if (s.Contains("E") || s.Contains("e")) { return Geo.FixedNum(r); }
+        return s;
+    }
+
+    // 科学计数法兜底：手工展开为定点小数。
+    static string FixedNum(double v) {
+        bool neg = v < 0.0;
+        double a = Math.Abs(v);
+        long whole = (long)Math.Floor(a);
+        long frac = (long)Math.Round((a - (double)whole) * 1000000.0);
+        if (frac >= 1000000) { whole = whole + 1; frac = frac - 1000000; }
+        string fs = Convert.ToString(frac);
+        while (fs.Length < 6) { fs = "0" + fs; }
+        while (fs.Length > 0 && fs.EndsWith("0")) { fs = fs.Substring(0, fs.Length - 1); }
+        string s = Convert.ToString(whole);
+        if (fs.Length > 0) { s = s + "." + fs; }
+        if (neg) { s = "-" + s; }
+        return s;
+    }
+
+    // 线段 (x0,y0)-(x1,y1) 用 Liang–Barsky 裁剪到矩形；返回 null 表示完全在外。
+    // 返回 double[4] = 裁剪后的端点。
+    public static double[] ClipSegment(double x0, double y0, double x1, double y1,
+                                       double minX, double minY, double maxX, double maxY) {
+        double t0 = 0.0;
+        double t1 = 1.0;
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double[] p = new double[4];
+        double[] q = new double[4];
+        p[0] = -dx; q[0] = x0 - minX;
+        p[1] = dx;  q[1] = maxX - x0;
+        p[2] = -dy; q[2] = y0 - minY;
+        p[3] = dy;  q[3] = maxY - y0;
+        for (int i = 0; i < 4; i = i + 1) {
+            if (Math.Abs(p[i]) < 1e-12) {
+                if (q[i] < 0.0) { return null; }
+            } else {
+                double r = q[i] / p[i];
+                if (p[i] < 0.0) {
+                    if (r > t1) { return null; }
+                    if (r > t0) { t0 = r; }
+                } else {
+                    if (r < t0) { return null; }
+                    if (r < t1) { t1 = r; }
+                }
+            }
+        }
+        double[] outp = new double[4];
+        outp[0] = x0 + t0 * dx;
+        outp[1] = y0 + t0 * dy;
+        outp[2] = x0 + t1 * dx;
+        outp[3] = y0 + t1 * dy;
+        return outp;
+    }
+
+    static bool OnSegmentCollinear(double ax, double ay, double bx, double by, double px, double py) {
+        double minX = ax < bx ? ax : bx;
+        double maxX = ax > bx ? ax : bx;
+        double minY = ay < by ? ay : by;
+        double maxY = ay > by ? ay : by;
+        return px >= minX - 1e-9 && px <= maxX + 1e-9 && py >= minY - 1e-9 && py <= maxY + 1e-9;
+    }
+
+    // 两条线段是否相交（含端点接触与共线重叠）。
+    public static bool SegmentsIntersect(double ax, double ay, double bx, double by,
+                                         double cx, double cy, double dx, double dy) {
+        double d1 = Geo.Orient(cx, cy, dx, dy, ax, ay);
+        double d2 = Geo.Orient(cx, cy, dx, dy, bx, by);
+        double d3 = Geo.Orient(ax, ay, bx, by, cx, cy);
+        double d4 = Geo.Orient(ax, ay, bx, by, dx, dy);
+        double eps = 1e-9;
+        if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+            && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) { return true; }
+        if (Math.Abs(d1) <= eps && Geo.OnSegmentCollinear(cx, cy, dx, dy, ax, ay)) { return true; }
+        if (Math.Abs(d2) <= eps && Geo.OnSegmentCollinear(cx, cy, dx, dy, bx, by)) { return true; }
+        if (Math.Abs(d3) <= eps && Geo.OnSegmentCollinear(ax, ay, bx, by, cx, cy)) { return true; }
+        if (Math.Abs(d4) <= eps && Geo.OnSegmentCollinear(ax, ay, bx, by, dx, dy)) { return true; }
+        return false;
+    }
+
+    static double Orient(double ax, double ay, double bx, double by, double cx, double cy) {
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    }
+
+    // 线段与矩形是否有交（任一端点在内，或与四条边相交）。
+    public static bool SegmentHitsBox(double ax, double ay, double bx, double by, BBox r) {
+        if (r.Contains(ax, ay) || r.Contains(bx, by)) { return true; }
+        return Geo.ClipSegment(ax, ay, bx, by, r.MinX, r.MinY, r.MaxX, r.MaxY) != null;
+    }
+
+    static double CrossXY(double ax, double ay, double bx, double by, double cx, double cy) {
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    }
+
+    static double SignedArea2XY(List<double> xs, List<double> ys) {
+        int n = xs.Count;
+        if (n < 3) { return 0.0; }
+        double s = 0.0;
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            s = s + xs[i] * ys[j] - xs[j] * ys[i];
+        }
+        return s;
+    }
+
+    static bool PointInPolyXY(double px, double py, List<double> xs, List<double> ys) {
+        bool inside = false;
+        int n = xs.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            double ay = ys[i];
+            double by = ys[j];
+            if ((ay > py) != (by > py)) {
+                double x = xs[i] + (xs[j] - xs[i]) * (py - ay) / (by - ay);
+                if (px < x) { inside = !inside; }
+            }
+        }
+        return inside;
+    }
+
+    static void ReverseLoopXY(List<double> xs, List<double> ys) {
+        int i = 0;
+        int j = xs.Count - 1;
+        while (i < j) {
+            double tx = xs[i]; xs[i] = xs[j]; xs[j] = tx;
+            double ty = ys[i]; ys[i] = ys[j]; ys[j] = ty;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+
+    static bool SameXY(double ax, double ay, double bx, double by) {
+        return Math.Abs(ax - bx) < 1e-9 && Math.Abs(ay - by) < 1e-9;
+    }
+
+    static bool PointInTriCCW(double px, double py,
+                              double ax, double ay, double bx, double by, double cx, double cy) {
+        if (Geo.SameXY(px, py, ax, ay) || Geo.SameXY(px, py, bx, by) || Geo.SameXY(px, py, cx, cy)) {
+            return false;
+        }
+        double c1 = Geo.CrossXY(ax, ay, bx, by, px, py);
+        if (c1 < -1e-11) { return false; }
+        double c2 = Geo.CrossXY(bx, by, cx, cy, px, py);
+        if (c2 < -1e-11) { return false; }
+        double c3 = Geo.CrossXY(cx, cy, ax, ay, px, py);
+        return c3 >= -1e-11;
+    }
+
+    static bool EarClipSimple(List<double> vx, List<double> vy, List<double> outTris) {
+        int n = vx.Count;
+        if (n < 3) { return true; }
+        if (n == 3) {
+            if (Geo.CrossXY(vx[0], vy[0], vx[1], vy[1], vx[2], vy[2]) > 1e-12) {
+                outTris.Add(vx[0]); outTris.Add(vy[0]);
+                outTris.Add(vx[1]); outTris.Add(vy[1]);
+                outTris.Add(vx[2]); outTris.Add(vy[2]);
+            }
+            return true;
+        }
+        List<int> prev = new List<int>();
+        List<int> next = new List<int>();
+        List<bool> alive = new List<bool>();
+        for (int i = 0; i < n; i = i + 1) {
+            prev.Add((i + n - 1) % n);
+            next.Add((i + 1) % n);
+            alive.Add(true);
+        }
+        int rem = n;
+        int cur = 0;
+        int noProgress = 0;
+        bool allowCollinear = false;
+        while (rem > 2) {
+            if (!alive[cur]) { cur = next[cur]; continue; }
+            int p = prev[cur];
+            int q = next[cur];
+            double ax = vx[p]; double ay = vy[p];
+            double bx = vx[cur]; double by = vy[cur];
+            double cx = vx[q]; double cy = vy[q];
+            double cr = Geo.CrossXY(ax, ay, bx, by, cx, cy);
+            bool ear = false;
+            if (cr > 1e-12) {
+                ear = true;
+                int k = next[q];
+                while (k != p) {
+                    if (Geo.PointInTriCCW(vx[k], vy[k], ax, ay, bx, by, cx, cy)) {
+                        ear = false;
+                        break;
+                    }
+                    k = next[k];
+                }
+            } else if (allowCollinear && Math.Abs(cr) <= 1e-12) {
+                ear = true;
+            }
+            if (ear) {
+                if (cr > 1e-12) {
+                    outTris.Add(ax); outTris.Add(ay);
+                    outTris.Add(bx); outTris.Add(by);
+                    outTris.Add(cx); outTris.Add(cy);
+                }
+                next[p] = q;
+                prev[q] = p;
+                alive[cur] = false;
+                rem = rem - 1;
+                cur = q;
+                noProgress = 0;
+                allowCollinear = false;
+            } else {
+                cur = next[cur];
+                noProgress = noProgress + 1;
+                if (noProgress > rem) {
+                    if (!allowCollinear) {
+                        allowCollinear = true;
+                        noProgress = 0;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    static void MergeHoleByBridge(List<double> ox, List<double> oy, List<double> hx, List<double> hy, int hIdx) {
+        double mx = hx[hIdx];
+        double my = hy[hIdx];
+        int on = ox.Count;
+        double bestIx = 1e300;
+        int ea = -1;
+        int eb = -1;
+        for (int i = 0; i < on; i = i + 1) {
+            int j = (i + 1) % on;
+            double ax = ox[i]; double ay = oy[i];
+            double bx = ox[j]; double by = oy[j];
+            if ((ay <= my && by >= my) || (by <= my && ay >= my)) {
+                if (Math.Abs(by - ay) < 1e-12) {
+                    if (ax >= mx - 1e-12 && ax < bestIx) { bestIx = ax; ea = i; eb = j; }
+                    if (bx >= mx - 1e-12 && bx < bestIx) { bestIx = bx; ea = i; eb = j; }
+                } else {
+                    double ix = ax + (bx - ax) * (my - ay) / (by - ay);
+                    if (ix >= mx - 1e-12 && ix < bestIx) {
+                        bestIx = ix;
+                        ea = i;
+                        eb = j;
+                    }
+                }
+            }
+        }
+        int pIdx = -1;
+        if (ea < 0) {
+            double bestD = 1e300;
+            for (int i = 0; i < on; i = i + 1) {
+                double d = Geo.Dist(mx, my, ox[i], oy[i]);
+                if (d < bestD) { bestD = d; pIdx = i; }
+            }
+        } else {
+            double ax = ox[ea]; double ay = oy[ea];
+            double bx = ox[eb]; double by = oy[eb];
+            if (Geo.SameXY(bestIx, my, ax, ay)) { pIdx = ea; }
+            else if (Geo.SameXY(bestIx, my, bx, by)) { pIdx = eb; }
+            else { pIdx = ax >= bx ? ea : eb; }
+            double px = ox[pIdx];
+            double py = oy[pIdx];
+            // 若三角形 (M, I, P) 内存在其他外环顶点，按 David Eberly 算法选与 +X 夹角最小者作为真实可见顶点
+            double bestSin = 1e300;
+            double bestDist = 1e300;
+            int visIdx = pIdx;
+            double tx0 = mx; double ty0 = my;
+            double tx1 = bestIx; double ty1 = my;
+            double tx2 = px; double ty2 = py;
+            if (Geo.CrossXY(tx0, ty0, tx1, ty1, tx2, ty2) < 0.0) {
+                double sx = tx1; double sy = ty1;
+                tx1 = tx2; ty1 = ty2;
+                tx2 = sx; ty2 = sy;
+            }
+            for (int i = 0; i < on; i = i + 1) {
+                if (i == pIdx) { continue; }
+                double rx = ox[i]; double ry = oy[i];
+                if (Geo.SameXY(rx, ry, mx, my) || Geo.SameXY(rx, ry, px, py)) { continue; }
+                if (Geo.PointInTriCCW(rx, ry, tx0, ty0, tx1, ty1, tx2, ty2)) {
+                    double d = Geo.Dist(mx, my, rx, ry);
+                    if (d < 1e-12) { continue; }
+                    double sinVal = Math.Abs(ry - my) / d;
+                    if (sinVal < bestSin - 1e-12 || (Math.Abs(sinVal - bestSin) <= 1e-12 && d < bestDist)) {
+                        bestSin = sinVal;
+                        bestDist = d;
+                        visIdx = i;
+                    }
+                }
+            }
+            pIdx = visIdx;
+        }
+        int hn = hx.Count;
+        List<double> nx = new List<double>();
+        List<double> ny = new List<double>();
+        for (int i = 0; i <= pIdx; i = i + 1) { nx.Add(ox[i]); ny.Add(oy[i]); }
+        for (int k = 0; k <= hn; k = k + 1) {
+            int idx = (hIdx + k) % hn;
+            nx.Add(hx[idx]); ny.Add(hy[idx]);
+        }
+        for (int i = pIdx; i < on; i = i + 1) { nx.Add(ox[i]); ny.Add(oy[i]); }
+        ox.Clear(); oy.Clear();
+        for (int i = 0; i < nx.Count; i = i + 1) { ox.Add(nx[i]); oy.Add(ny[i]); }
+    }
+
+    // 奇偶规则带孔多边形三角剖分：返回交错顶点 [x0,y0, x1,y1, x2,y2, ...]。
+    // 对自相交/退化环安全返回空列表以便调用方回退扫描线。
+    public static List<double> TriangulateLoops(List<List<P2>> loops) {
+        List<double> outTris = new List<double>();
+        if (loops == null || loops.Count == 0) { return outTris; }
+
+        List<List<double>> lxs = new List<List<double>>();
+        List<List<double>> lys = new List<List<double>>();
+        List<double> areas = new List<double>();
+        List<BBox> boxes = new List<BBox>();
+        for (int i = 0; i < loops.Count; i = i + 1) {
+            List<P2> src = loops[i];
+            if (src == null || src.Count < 3) { continue; }
+            List<double> xs = new List<double>();
+            List<double> ys = new List<double>();
+            for (int k = 0; k < src.Count; k = k + 1) {
+                P2 p = src[k];
+                if (xs.Count == 0 || !Geo.SameXY(xs[xs.Count - 1], ys[ys.Count - 1], p.X, p.Y)) {
+                    xs.Add(p.X);
+                    ys.Add(p.Y);
+                }
+            }
+            if (xs.Count >= 2 && Geo.SameXY(xs[0], ys[0], xs[xs.Count - 1], ys[ys.Count - 1])) {
+                xs.RemoveAt(xs.Count - 1);
+                ys.RemoveAt(ys.Count - 1);
+            }
+            if (xs.Count < 3) { continue; }
+            double a2 = Geo.SignedArea2XY(xs, ys);
+            if (Math.Abs(a2) <= 1e-12) { continue; }
+            BBox b = new BBox();
+            for (int k = 0; k < xs.Count; k = k + 1) { b.AddXY(xs[k], ys[k]); }
+            lxs.Add(xs);
+            lys.Add(ys);
+            areas.Add(Math.Abs(a2));
+            boxes.Add(b);
+        }
+
+        int m = lxs.Count;
+        if (m == 0) { return outTris; }
+
+        List<int> depths = new List<int>();
+        List<int> parents = new List<int>();
+        for (int i = 0; i < m; i = i + 1) {
+            int d = 0;
+            double px = lxs[i][0];
+            double py = lys[i][0];
+            for (int j = 0; j < m; j = j + 1) {
+                if (j == i || areas[j] <= areas[i]) { continue; }
+                if (!boxes[j].Contains(px, py)) { continue; }
+                if (Geo.PointInPolyXY(px, py, lxs[j], lys[j])) { d = d + 1; }
+            }
+            depths.Add(d);
+            parents.Add(-1);
+        }
+
+        for (int i = 0; i < m; i = i + 1) {
+            if (depths[i] % 2 == 0) { continue; }
+            double px = lxs[i][0];
+            double py = lys[i][0];
+            int bestPar = -1;
+            double bestArea = 1e300;
+            for (int j = 0; j < m; j = j + 1) {
+                if (j == i || depths[j] != depths[i] - 1 || areas[j] <= areas[i]) { continue; }
+                if (!boxes[j].Contains(px, py)) { continue; }
+                if (Geo.PointInPolyXY(px, py, lxs[j], lys[j]) && areas[j] < bestArea) {
+                    bestArea = areas[j];
+                    bestPar = j;
+                }
+            }
+            parents[i] = bestPar;
+        }
+
+        for (int i = 0; i < m; i = i + 1) {
+            if (depths[i] % 2 != 0) { continue; }
+            List<double> ox = new List<double>();
+            List<double> oy = new List<double>();
+            for (int k = 0; k < lxs[i].Count; k = k + 1) { ox.Add(lxs[i][k]); oy.Add(lys[i][k]); }
+            if (Geo.SignedArea2XY(ox, oy) < 0.0) { Geo.ReverseLoopXY(ox, oy); }
+
+            List<int> holeIds = new List<int>();
+            List<int> holeMaxVert = new List<int>();
+            List<double> holeMaxX = new List<double>();
+            for (int j = 0; j < m; j = j + 1) {
+                if (parents[j] != i) { continue; }
+                if (Geo.SignedArea2XY(lxs[j], lys[j]) > 0.0) { Geo.ReverseLoopXY(lxs[j], lys[j]); }
+                int mxIdx = 0;
+                double mxVal = lxs[j][0];
+                for (int k = 1; k < lxs[j].Count; k = k + 1) {
+                    if (lxs[j][k] > mxVal) { mxVal = lxs[j][k]; mxIdx = k; }
+                }
+                holeIds.Add(j);
+                holeMaxVert.Add(mxIdx);
+                holeMaxX.Add(mxVal);
+            }
+            // 按孔最右顶点 X 降序插入，保证桥接线段不穿越尚未桥接的孔
+            for (int a = 1; a < holeIds.Count; a = a + 1) {
+                int hid = holeIds[a];
+                int hmv = holeMaxVert[a];
+                double hmx = holeMaxX[a];
+                int b = a - 1;
+                while (b >= 0 && holeMaxX[b] < hmx) {
+                    holeIds[b + 1] = holeIds[b];
+                    holeMaxVert[b + 1] = holeMaxVert[b];
+                    holeMaxX[b + 1] = holeMaxX[b];
+                    b = b - 1;
+                }
+                holeIds[b + 1] = hid;
+                holeMaxVert[b + 1] = hmv;
+                holeMaxX[b + 1] = hmx;
+            }
+            for (int hi = 0; hi < holeIds.Count; hi = hi + 1) {
+                int hid = holeIds[hi];
+                Geo.MergeHoleByBridge(ox, oy, lxs[hid], lys[hid], holeMaxVert[hi]);
+            }
+            if (!Geo.EarClipSimple(ox, oy, outTris)) {
+                outTris.Clear();
+                return outTris;
+            }
+        }
+        return outTris;
+    }
+
+    // 点是否在简单多边形内（含边界容差，支持任意凹凸多边形）。
+    public static bool PointInPoly(P2 p, List<P2> poly) {
+        if (p == null || poly == null || poly.Count < 3) { return false; }
+        int n = poly.Count;
+        bool inside = false;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 a = poly[i];
+            P2 b = poly[(i + 1) % n];
+            if (Geo.DistToSegment(p.X, p.Y, a.X, a.Y, b.X, b.Y) <= 1e-7) { return true; }
+            if ((a.Y > p.Y) != (b.Y > p.Y)) {
+                double x = a.X + (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y);
+                if (p.X < x) { inside = !inside; }
+            }
+        }
+        return inside;
+    }
+
+    // 线段 (a,b) 对任意简单多边形裁剪（invert=false 保留内部，invert=true 保留外部）。
+    // 结果成对追加到 outStarts / outEnds。
+    public static void ClipSegmentToPoly(P2 a, P2 b, List<P2> poly, bool invert,
+                                         List<P2> outStarts, List<P2> outEnds) {
+        if (a == null || b == null || poly == null || poly.Count < 3) { return; }
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        if (dx * dx + dy * dy < 1e-18) {
+            bool inside = Geo.PointInPoly(a, poly);
+            if (inside != invert) {
+                outStarts.Add(a.Copy());
+                outEnds.Add(b.Copy());
+            }
+            return;
+        }
+        List<double> ts = new List<double>();
+        ts.Add(0.0);
+        ts.Add(1.0);
+        int n = poly.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 c = poly[i];
+            P2 d = poly[(i + 1) % n];
+            double ex = d.X - c.X;
+            double ey = d.Y - c.Y;
+            double denom = dx * ey - dy * ex;
+            if (Math.Abs(denom) < 1e-12) {
+                // 共线边：把边端点投影到 ab 上以切分区间
+                double len2 = dx * dx + dy * dy;
+                double t1 = ((c.X - a.X) * dx + (c.Y - a.Y) * dy) / len2;
+                double t2 = ((d.X - a.X) * dx + (d.Y - a.Y) * dy) / len2;
+                if (t1 > 1e-9 && t1 < 1.0 - 1e-9) { ts.Add(t1); }
+                if (t2 > 1e-9 && t2 < 1.0 - 1e-9) { ts.Add(t2); }
+                continue;
+            }
+            double qpx = c.X - a.X;
+            double qpy = c.Y - a.Y;
+            double t = (qpx * ey - qpy * ex) / denom;
+            double u = (qpx * dy - qpy * dx) / denom;
+            if (t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9) {
+                ts.Add(t);
+            }
+        }
+        // 插入排序
+        for (int i = 1; i < ts.Count; i = i + 1) {
+            double v = ts[i];
+            int j = i - 1;
+            while (j >= 0 && ts[j] > v) {
+                ts[j + 1] = ts[j];
+                j = j - 1;
+            }
+            ts[j + 1] = v;
+        }
+        // 去重并按中点内外判定合并连续保留区间
+        double segT0 = -1.0;
+        double segT1 = -1.0;
+        for (int i = 0; i + 1 < ts.Count; i = i + 1) {
+            double t0 = ts[i];
+            double t1 = ts[i + 1];
+            if (t1 - t0 < 1e-9) { continue; }
+            double tm = (t0 + t1) * 0.5;
+            P2 mid = new P2(a.X + dx * tm, a.Y + dy * tm);
+            bool inside = Geo.PointInPoly(mid, poly);
+            bool keep = invert ? !inside : inside;
+            if (keep) {
+                if (segT0 < 0.0) {
+                    segT0 = t0;
+                    segT1 = t1;
+                } else if (Math.Abs(t0 - segT1) < 1e-7) {
+                    segT1 = t1;
+                } else {
+                    outStarts.Add(new P2(a.X + dx * segT0, a.Y + dy * segT0));
+                    outEnds.Add(new P2(a.X + dx * segT1, a.Y + dy * segT1));
+                    segT0 = t0;
+                    segT1 = t1;
+                }
+            }
+        }
+        if (segT0 >= 0.0) {
+            outStarts.Add(new P2(a.X + dx * segT0, a.Y + dy * segT0));
+            outEnds.Add(new P2(a.X + dx * segT1, a.Y + dy * segT1));
+        }
+    }
+
+    // 折线对任意简单多边形裁剪，连续可见段自动拼接为同一子折线。
+    public static void ClipPolylineToPoly(List<P2> pts, List<P2> poly, bool invert, List<List<P2>> outRuns) {
+        if (pts == null || pts.Count < 2 || poly == null || poly.Count < 3) { return; }
+        List<P2> cur = null;
+        List<P2> s0 = new List<P2>();
+        List<P2> s1 = new List<P2>();
+        for (int i = 0; i + 1 < pts.Count; i = i + 1) {
+            s0.Clear();
+            s1.Clear();
+            Geo.ClipSegmentToPoly(pts[i], pts[i + 1], poly, invert, s0, s1);
+            for (int k = 0; k < s0.Count; k = k + 1) {
+                P2 a = s0[k];
+                P2 b = s1[k];
+                if (cur != null && cur.Count > 0 && cur[cur.Count - 1].DistTo(a) < 1e-6) {
+                    cur.Add(b);
+                } else {
+                    cur = new List<P2>();
+                    cur.Add(a);
+                    cur.Add(b);
+                    outRuns.Add(cur);
+                }
+            }
+        }
+    }
+
+    // 判定多边形是否为凸多边形（至少 3 个非共线顶点）。
+    public static bool IsConvexPoly(List<P2> poly) {
+        if (poly == null || poly.Count < 3) { return false; }
+        int n = poly.Count;
+        double sign = 0.0;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 a = poly[i];
+            P2 b = poly[(i + 1) % n];
+            P2 c = poly[(i + 2) % n];
+            double cr = (b.X - a.X) * (c.Y - b.Y) - (b.Y - a.Y) * (c.X - b.X);
+            if (Math.Abs(cr) <= 1e-12) { continue; }
+            if (sign == 0.0) { sign = cr > 0.0 ? 1.0 : -1.0; }
+            else if (cr * sign < 0.0) { return false; }
+        }
+        return sign != 0.0;
+    }
+
+    // Sutherland-Hodgman：将任意简单多边形 subject 裁剪到凸多边形 clip 内（自动统一 clip 为逆时针）。
+    public static List<P2> ClipPolyToConvex(List<P2> subject, List<P2> clip) {
+        List<P2> outp = new List<P2>();
+        if (subject == null || subject.Count < 3 || clip == null || clip.Count < 3) { return outp; }
+        // 统一裁剪框为 CCW，使每条边左侧为内部
+        double area2 = 0.0;
+        for (int i = 0; i < clip.Count; i = i + 1) {
+            P2 a = clip[i];
+            P2 b = clip[(i + 1) % clip.Count];
+            area2 = area2 + (a.X * b.Y - b.X * a.Y);
+        }
+        if (Math.Abs(area2) < 1e-12) { return outp; }
+        List<P2> ccwClip = new List<P2>();
+        if (area2 > 0.0) {
+            for (int i = 0; i < clip.Count; i = i + 1) { ccwClip.Add(clip[i]); }
+        } else {
+            for (int i = clip.Count - 1; i >= 0; i = i - 1) { ccwClip.Add(clip[i]); }
+        }
+        for (int i = 0; i < subject.Count; i = i + 1) { outp.Add(subject[i].Copy()); }
+        int cn = ccwClip.Count;
+        for (int ei = 0; ei < cn; ei = ei + 1) {
+            if (outp.Count < 3) { outp.Clear(); return outp; }
+            P2 ca = ccwClip[ei];
+            P2 cb = ccwClip[(ei + 1) % cn];
+            double ex = cb.X - ca.X;
+            double ey = cb.Y - ca.Y;
+            List<P2> inp = outp;
+            outp = new List<P2>();
+            int sn = inp.Count;
+            for (int si = 0; si < sn; si = si + 1) {
+                P2 s = inp[si];
+                P2 e = inp[(si + 1) % sn];
+                double ds = ex * (s.Y - ca.Y) - ey * (s.X - ca.X);
+                double de = ex * (e.Y - ca.Y) - ey * (e.X - ca.X);
+                bool sIn = ds >= -1e-9;
+                bool eIn = de >= -1e-9;
+                if (sIn && eIn) {
+                    outp.Add(e);
+                } else if (sIn && !eIn) {
+                    double denom = ds - de;
+                    if (Math.Abs(denom) > 1e-12) {
+                        double t = ds / denom;
+                        outp.Add(new P2(s.X + (e.X - s.X) * t, s.Y + (e.Y - s.Y) * t));
+                    }
+                } else if (!sIn && eIn) {
+                    double denom = ds - de;
+                    if (Math.Abs(denom) > 1e-12) {
+                        double t = ds / denom;
+                        outp.Add(new P2(s.X + (e.X - s.X) * t, s.Y + (e.Y - s.Y) * t));
+                    }
+                    outp.Add(e);
+                }
+            }
+        }
+        if (outp.Count < 3) { outp.Clear(); }
+        return outp;
+    }
+}

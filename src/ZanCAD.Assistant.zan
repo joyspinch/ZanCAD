@@ -1,0 +1,815 @@
+using System;
+using Zan.Json;
+using Zan.Ai;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+partial class ZanCAD {
+    bool assistantOpen;
+    int assistantRequest;
+    bool assistantBusy;
+    int appliedRevision = -1;
+    DesignReview review;
+    int reviewIndex = -1;
+    int reviewRevision;
+    DesignPlan pendingPlan;
+    int planRevision;
+    SelectionDesign editSelection;
+    PlateLink unlinkTarget;
+    string creationPrompt = "";
+
+    bool showParameters;
+    bool fillingParameters;
+    int boreAxis;
+    JsonValue plateTemplate;
+    int templateAxis;
+    bool listOpen;
+    int issuePage;
+    List<string> plateKeys = new List<string>();
+    // The focused text control can finish keyboard routing before the window shortcut runs.
+    void AssistantInputKey() {
+        App app = ui.GetApp();
+        if (app == null || app.window == null || app.window.EventKeyCode() != 27 || !assistantOpen || DialogOpen()) { return; }
+        if (batch != null || steps != null || editSelection != null || pendingPlan != null || assistantBusy || review != null || unlinkTarget != null) {
+            ResetAssistant(false,true); FocusCanvas();
+        }
+    }
+    void InitPlateFields() {
+        InitLibrary(); InitStyles(); InitRiskLimit();
+        plateKeys = "w h diameter margin corner length rows columns angle".Split(' ');
+        for (int i = 0; i < plateKeys.Count; i = i + 1) {
+            Input field = Get<Input>("Param_" + plateKeys[i]);
+            if (field == null) { continue; }
+            field.On.KeyDown.Add(() => { PlateInputKey(); });
+            field.Change.Add(() => { RefreshParameters(false); });
+            field.Submit.Add(() => { RefreshParameters(true); });
+        }
+    }
+    void ShowBoreFields() {
+        SetText("BoreType",I18n.T(boreAxis == 0 ? "Round hole" : "Slot"));
+        Ctl("BoreType").SetProp("tip",I18n.T("Cycle round, 0° and 90°. Enter other angles in degrees."));
+        SetText("ParamLabel_diameter",I18n.T(boreAxis == 0 ? "Hole Ø" : "Slot width"));
+        SetText("ParamLabel_angle",I18n.T("Slot angle") + " °");
+        Ctl("Param_angle").SetProp("style",boreAxis == 0 ? "display:none;" : "display:flex;width:72px;flex-shrink:0;");
+        Ctl("ParamLabel_angle").SetProp("style",boreAxis == 0 ? "display:none;" : "display:flex;");
+        Ctl("Param_length").SetProp("style",boreAxis == 0 ? "display:none;" : "display:flex;flex-grow:1;flex-basis:0;min-width:0;");
+        Ctl("ParamLabel_length").SetProp("style",boreAxis == 0 ? "display:none;" : "display:flex;");
+    }
+    void ToggleParameters() {
+        if (editSelection == null || editSelection.Link == null || editSelection.Dimension != null || assistantBusy) { return; }
+        if (showParameters) {
+            ResetAssistant(false,true,true); AssistantMessage(editSelection.Summary);
+            Input prompt = Get<Input>("AssistPrompt");
+            if (prompt != null) { prompt.Focus(ui.GetApp()); }
+            return;
+        }
+        if (pendingPlan != null) { return; }
+        if (review != null) { ResetAssistant(false,true,true); }
+        showParameters = true; fillingParameters = true; boreAxis = editSelection.SlotAxis;
+        for (int i = 0; i < plateKeys.Count; i = i + 1) {
+            string key = plateKeys[i]; Input field = Get<Input>("Param_" + key);
+            if (field == null) { continue; }
+            field.SetText(key == "length" && boreAxis == 0 ? "diameter*2" : editSelection.Field(key));
+            field.SetProp("tip",key + "  ·  " + I18n.T("↑↓ adjust, Shift ×10, Ctrl ×0.1") + "  ·  " + I18n.T(key == "angle" ? "Enter an angle from -360 to 360 degrees." : i < 6 ? "Number or formula, e.g. w*0.6" : "Rows and columns must be whole numbers from 2 to 16."));
+        }
+        ShowBoreFields();
+        bool corner = editSelection.Field("corner") != "";
+        Ctl("Param_corner").SetProp("style",corner ? "display:flex;flex-grow:1;flex-basis:0;min-width:0;" : "display:none;");
+        Ctl("ParamLabel_corner").SetProp("style",corner ? "display:flex;" : "display:none;");
+        fillingParameters = false; AssistantControls(); AssistantMessage(editSelection.GridSummary);
+        Input width = Get<Input>("Param_w");
+        if (width != null) { width.Focus(ui.GetApp()); }
+    }
+    JsonValue ParameterValues() {
+        JsonValue fields = JsonValue.NewObject();
+        for (int i = 0; i < plateKeys.Count; i = i + 1) {
+            string key = plateKeys[i];
+            if (((key == "length" || key == "angle") && boreAxis == 0) || (key == "corner" && editSelection.Field(key) == "")) { continue; }
+            Input field = Get<Input>("Param_" + key);
+            if (field != null) { fields.PutStr(key,field.GetText()); }
+        }
+        return fields;
+    }
+    void UseTemplate(string action) {
+        if (!showParameters || editSelection == null) { return; }
+        if (action == "remember") {
+            JsonValue values = ParameterValues(); string why = "";
+            DesignPlan test = editSelection.Parameters(doc,values,out why,boreAxis);
+            if (test == null && why != "Dimensions unchanged.") { AssistantMessage(I18n.T(why)); return; }
+            plateTemplate = values; templateAxis = boreAxis; AssistantControls();
+            AssistantMessage(I18n.T("Template remembered for this session.") + "  ·  " + (test == null ? editSelection.GridSummary : WebNotice(test)+test.GridSummary));
+            return;
+        }
+        bool load = action == "recall";
+        if (load && plateTemplate == null) { return; }
+        if (load && plateTemplate.Has("corner") != (editSelection.Field("corner") != "")) {
+            AssistantMessage(I18n.T("Choose a plate with the same corner type as the template.")); return;
+        }
+        FillParameters(load ? plateTemplate : null,load ? templateAxis : editSelection.SlotAxis,load);
+    }
+    void FillParameters(JsonValue values, int axis, bool fit) {
+        fillingParameters = true; boreAxis = axis;
+        for (int i = 0; i < plateKeys.Count; i = i+1) {
+            string key = plateKeys[i]; Input field = Get<Input>("Param_" + key);
+            if (field == null) { continue; }
+            string value = values != null ? values.Str(key,"") : editSelection.Field(key);
+            field.SetText(key == "length" && boreAxis == 0 ? "diameter*2" : value);
+        }
+        fillingParameters = false; ShowBoreFields(); RefreshParameters(fit);
+    }
+    void RefreshParameters(bool fit) {
+        if (!showParameters || fillingParameters || editSelection == null) { return; }
+        libraryConfirm = "";
+        if (libraryOpen) { ShowLibrary(); }
+        // Never leave an earlier preview applicable while the current text is invalid.
+        pendingPlan = null; view.AssistantOverlay = null; view.AssistantDiff = null; view.Invalidate();
+        JsonValue fields = ParameterValues();
+        string reason = "";
+        DesignPlan plan = editSelection.Parameters(doc,fields,out reason,boreAxis);
+        if (plan == null) {
+            AssistantMessage(reason == "Dimensions unchanged." ? editSelection.GridSummary : I18n.T(reason));
+        } else {
+            pendingPlan = plan; planRevision = ed.Revision; view.AssistantOverlay = plan.Preview; view.AssistantDiff = plan.Edit != null && !plan.AddDimensions ? plan : null;
+            string warning = WebNotice(plan);
+            AssistantMessage(warning + plan.GridSummary); Ctl("AssistResult").SetProp("tip",warning + plan.Summary);
+            if (fit) { PreviewArea(plan.Bounds); }
+        }
+        AssistantControls();
+    }
+
+    void SelectionHint() {
+        Input input = Get<Input>("AssistPrompt");
+        if (input == null) { return; }
+        SetToggleClass("EditSelection", editSelection != null, "small");
+        bool linked = editSelection != null && editSelection.Link != null;
+        SetText("PlateBinding", I18n.T(linked || unlinkTarget != null ? "Unlink plate" : "Link plate"));
+        if (editSelection != null && editSelection.Dimension != null) {
+            DimensionEdit d = editSelection.Dimension;
+            input.SetProp("hint", d.Name() + " " + Geo.Num(d.Label.Measure()) + "  ·  " + I18n.T("Enter a new value and press Enter to preview.")); return;
+        }
+        if (editSelection != null && editSelection.SlotAxis != 0) {
+            input.SetProp("hint",I18n.T("Slot size, e.g. length 36 diameter 12 angle 30")); return;
+        }
+        if (linked) {
+            input.SetProp("hint", I18n.T("Local formulas, e.g. h=w*0.6 margin=diameter*2")); return;
+        }
+        input.SetProp("hint", I18n.T(editSelection == null
+            ? "rect 120 80; circle 6 20 40; circle 6 100 40"
+            : "Change only the dimensions you need, e.g. diameter 16 margin 30"));
+    }
+    double previousScale;
+    double previousX;
+    double previousY;
+    bool restoreCamera;
+
+    void AssistantMessage(string text) {
+        SetText("AssistResult", text);
+        Ctl("AssistResult").SetProp("tip", text);
+    }
+    bool roundMode;
+    void RoundEdited() {
+        if (!roundMode) { return; }
+        pendingPlan = null; ClearAdvice(); holeChoices.Clear();
+        review = null; reviewIndex = -1; listOpen = false; issuePage = 0;
+        view.AssistantOverlay = new List<Entity>();
+        if (restoreCamera) { view.CenterX = previousX; view.CenterY = previousY; view.ViewScale = previousScale; restoreCamera = false; view.TemporaryCamera = false; }
+        SetText("RoundStats",""); Ctl("RoundStats").SetProp("tip","");
+        AssistantMessage(I18n.T("Limit changed. Press Enter to recheck.")); AssistantControls(); view.Invalidate();
+    }
+    void RunRoundCheck() {
+        ResetAssistant(false,true); roundMode = true; view.AssistantOverlay = new List<Entity>();
+        Input input = Get<Input>("RoundLimit"); double minimum = 0.0; string reason = "";
+        if (input == null || !double.TryParse(input.GetText().Trim(),out minimum)) { minimum = 0.0; }
+        review = RoundWeb.Inspect(doc,minimum,out reason); reviewRevision = ed.Revision;
+        string stats = review == null ? "" : review.Round.Minima(review);
+        SetText("RoundStats",stats); Ctl("RoundStats").SetProp("tip",review == null ? "" : stats + "  ·  " + review.Summary());
+        AssistantMessage(review == null ? I18n.T(reason) : review.Summary());
+        AssistantControls(); FocusCanvas(); view.Invalidate();
+    }
+    List<DesignPlan> holeChoices = new List<DesignPlan>();
+    int HoleChoiceAt(int finding) {
+        for (int i = 0; i < holeChoices.Count; i = i+1) {
+            if (holeChoices[i].MoveFinding() == finding) { return i; }
+        }
+        return -1;
+    }
+    void ReturnToHole() {
+        ClearAdvice();
+        pendingPlan = null; SetText("RoundStats",review.Round.Minima(review));
+        Ctl("RoundStats").SetProp("tip",review.Summary()); LocateIssue(0);
+    }
+    void HoleGroupAction(string action) {
+        int pos = HoleChoiceAt(reviewIndex);
+        if (action == "moveadd") {
+            if (pendingPlan == null || pendingPlan.MoveFinding() != reviewIndex || planRevision != ed.Revision) { return; }
+            // Keep the previous group intact if the replacement would conflict.
+            List<DesignPlan> next = new List<DesignPlan>();
+            for (int i = 0; i < holeChoices.Count; i = i+1) { next.Add(i == pos ? pendingPlan : holeChoices[i]); }
+            if (pos < 0) { next.Add(pendingPlan); }
+            string reason = "";
+            if (DesignPlan.GroupMoves(doc,next,out reason) == null) { AssistantMessage(I18n.T(reason)); return; }
+            holeChoices = next; ReturnToHole(); return;
+        }
+        if (pendingPlan != null || holeChoices.Count == 0) { return; }
+        if (action == "moveclear") { holeChoices.Clear(); ReturnToHole(); return; }
+        if (action == "moveremove") {
+            if (pos >= 0) { holeChoices.RemoveAt(pos); ReturnToHole(); }
+            return;
+        }
+        string why = "";
+        DesignPlan group = DesignPlan.GroupMoves(doc,holeChoices,out why);
+        if (group == null) { AssistantMessage(I18n.T(why)); return; }
+        pendingPlan = group; planRevision = ed.Revision;
+        ShowHoleGroup(group,true);
+    }
+    void ShowHoleGroup(DesignPlan group, bool fit) {
+        List<Entity> overlay = new List<Entity>();
+        for (int i = 0; i < group.Preview.Count; i = i+1) {
+            CircleEnt dest = (CircleEnt)group.Preview[i];
+            overlay.Add(dest); overlay.Add(new LineEnt(group.MoveOrigin(i),dest.C));
+            overlay.Add(new CircleEnt(dest.C,dest.R*0.035));
+        }
+        view.AssistantOverlay = overlay;
+        SetText("RoundStats",group.CompactSummary); Ctl("RoundStats").SetProp("tip",group.CompactSummary);
+        string prefix = adviceMode < 0 ? "" : AdviceTitle(adviceMode) + "  ·  ";
+        AssistantMessage(prefix + group.Summary); AssistantControls();
+        if (fit) { PreviewArea(group.Bounds.Inflate(group.Bounds.Height()*0.1)); } else { view.Invalidate(); }
+        FocusCanvas();
+    }
+    int blockedHole = 0;
+    void HoleMoveControls(bool issues) {
+        bool preview = pendingPlan != null && pendingPlan.IsHoleMove();
+        bool show = roundMode && issues && reviewIndex >= 0;
+        bool pair = show && review.Issues[reviewIndex].Second is CircleEnt;
+        Ctl("MoveFirst").SetProp("style",show ? "display:flex;" : "display:none;");
+        Ctl("MoveSecond").SetProp("style",pair ? "display:flex;" : "display:none;");
+        Ctl("MoveBack").SetProp("style",preview ? "display:flex;" : "display:none;");
+        bool group = preview && pendingPlan.IsHoleGroup();
+        AdviceControls(group,issues);
+        int pos = HoleChoiceAt(reviewIndex);
+        bool queued = holeChoices.Count > 0;
+        Ctl("MoveAdd").SetProp("style",preview && !group ? "display:flex;" : "display:none;");
+        Ctl("MoveRemove").SetProp("style",show && pos >= 0 ? "display:flex;" : "display:none;");
+        Ctl("MoveGroup").SetProp("style",show && queued ? "display:flex;" : "display:none;");
+        Ctl("MoveClear").SetProp("style",show && queued ? "display:flex;" : "display:none;");
+        Ctl("MoveConfirm").SetProp("style",!originalHoles && (group || (preview && !queued)) ? "display:flex;" : "display:none;");
+        SetText("MoveAdd",I18n.T(pos < 0 ? "Add to group" : "Replace move"));
+        SetText("MoveGroup",I18n.T("Preview group") + " (" + Convert.ToString(holeChoices.Count) + ")");
+        SetText("MoveConfirm",I18n.T(group ? "Confirm group" : "Confirm move"));
+        bool alternatives = preview && pendingPlan.MoveCount() > 1;
+        Ctl("MovePrev").SetProp("style",alternatives ? "display:flex;" : "display:none;");
+        Ctl("MoveNext").SetProp("style",alternatives ? "display:flex;" : "display:none;");
+        Ctl("MoveSearch").SetProp("style",show && blockedHole != 0 ? "display:flex;" : "display:none;");
+        if (show) {
+            DesignIssue item = review.Issues[reviewIndex];
+            if (blockedHole != 0) {
+                SetText("MoveSearch",I18n.T("Find positions") + " #" + Convert.ToString(blockedHole == 1 ? item.First.Id : item.Second.Id));
+            }
+            SetText("MoveFirst",I18n.T("Preview move") + " #" + Convert.ToString(item.First.Id));
+            if (pair) { SetText("MoveSecond",I18n.T("Preview move") + " #" + Convert.ToString(item.Second.Id)); }
+        }
+    }
+    void HoleMoveAction(string action) {
+        if (!roundMode || review == null || review.Issues.Count == 0) { return; }
+        if (action == "movesuggest" && pendingPlan == null) { SuggestHoles(HoleAdvisor.Fewest); return; }
+        if (reviewIndex < 0 || reviewIndex >= review.Issues.Count) { return; }
+        if (action == "movecompare" || action == "moveadopt" || action == "movestrategy" || action == "movewhy") { GroupTools(action); return; }
+        if (action == "moveadd" || action == "moveremove" || action == "movegroup" || action == "moveclear") { HoleGroupAction(action); return; }
+        if (action == "moveback" || action == "moveconfirm") {
+            if (pendingPlan == null || !pendingPlan.IsHoleMove()) { return; }
+            if (action == "moveback") { ReturnToHole(); return; }
+            if (originalHoles || (holeChoices.Count > 0 && !pendingPlan.IsHoleGroup())) { return; }
+            if (planRevision != ed.Revision || !pendingPlan.Apply(doc)) {
+                ResetAssistant(false,true); AssistantMessage(I18n.T("Drawing changed. Run the preview again.")); return;
+            }
+            string message = I18n.T(pendingPlan.IsHoleGroup() ? "Group moved. Undo with Ctrl+Z." : "Hole moved. Undo with Ctrl+Z."); ed.Say(message);
+            RunRoundCheck();
+            if (review != null) { AssistantMessage(message + "  ·  " + review.Summary()); }
+            return;
+        }
+        bool second = action == "movesecond";
+        int option = -1;
+        if (action == "moveprev" || action == "movenext") {
+            if (pendingPlan == null || pendingPlan.MoveCount() <= 1) { return; }
+            int n = pendingPlan.MoveCount(); second = pendingPlan.MovesSecond();
+            option = (pendingPlan.MoveChoice()+n+(action == "movenext" ? 1 : -1))%n;
+        } else {
+            if (pendingPlan != null) { return; }
+            if (action == "movesearch") {
+                if (blockedHole == 0) { return; }
+                second = blockedHole == 2; option = 0;
+            }
+        }
+        blockedHole = 0;
+        string reason = ""; HolePositions probe = new HolePositions();
+        DesignPlan plan = DesignPlan.MoveHole(doc,review,reviewIndex,second,out reason,option,probe);
+        if (plan == null) {
+            if (pendingPlan != null) { ResetAssistant(false,true); }
+            if (probe.Available) { blockedHole = second ? 2 : 1; }
+            AssistantMessage(I18n.T(reason)); AssistantControls(); FocusCanvas(); return;
+        }
+        pendingPlan = plan; planRevision = ed.Revision;
+        DesignIssue item = review.Issues[reviewIndex];
+        CircleEnt source = (CircleEnt)(second ? item.Second : item.First);
+        CircleEnt dest = (CircleEnt)plan.Preview[0];
+        List<Entity> overlay = new List<Entity>(); overlay.Add(dest); overlay.Add(new LineEnt(source.C,dest.C));
+        overlay.Add(new CircleEnt(dest.C,dest.R*0.035)); view.AssistantOverlay = overlay;
+        BBox area = new BBox(); area.AddBox(plan.Bounds); area.AddBox(item.First.Bounds()); area.AddPoint(item.B);
+        if (item.Second is CircleEnt) { area.AddBox(item.Second.Bounds()); }
+        string stats = option >= 0 ? plan.MoveComparison() : I18n.T("Preview only. Checked holes and outline on active layer.");
+        SetText("RoundStats",stats); Ctl("RoundStats").SetProp("tip",stats);
+        AssistantMessage(plan.Summary); AssistantControls(); PreviewArea(area.Inflate(dest.R*0.55)); FocusCanvas();
+    }
+    bool canRemoveCopy;
+    List<int> checkedCopies = new List<int>();
+    bool multipleCopies;
+    bool copyPreview;
+    int focusedCopy = -1;
+    void CopyControls(bool issues) {
+        bool picked = checkedCopies.Count > 0;
+        bool checkable = issues && canRemoveCopy && multipleCopies;
+        Ctl("IssueRemove").SetProp("style",issues && canRemoveCopy && !picked ? "display:flex;" : "display:none;");
+        Ctl("CopyCheck").SetProp("style",checkable ? "display:flex;" : "display:none;");
+        if (checkable) {
+            bool selected = checkedCopies.IndexOf(reviewIndex) >= 0;
+            SetText("CopyCheck",I18n.T(selected ? "Uncheck copy" : "Check copy") + " #" + Convert.ToString(review.Issues[reviewIndex].Second.Id));
+            SetToggleClass("CopyCheck",selected,"small");
+        }
+        Ctl("CopyPreview").SetProp("style",issues && picked ? "display:flex;" : "display:none;");
+        SetText("CopyPreview",I18n.T("Preview checked") + " (" + Convert.ToString(checkedCopies.Count) + ")");
+        Ctl("CopyBack").SetProp("style",copyPreview ? "display:flex;" : "display:none;");
+        SetText("CopyBack",I18n.T("Edit checks"));
+        SetText("ConfirmRemoval",copyPreview ? I18n.T("Confirm removal") + " (" + Convert.ToString(checkedCopies.Count) + ")" : I18n.T("Confirm removal"));
+    }
+    void CopyAction(string action) {
+        if (review == null || assistantBusy || !multipleCopies) { return; }
+        if (action == "copyback" && copyPreview) {
+            if (focusedCopy >= 0) { reviewIndex = checkedCopies[focusedCopy]; }
+            copyPreview = false; pendingPlan = null; focusedCopy = -1; listOpen = true;
+            LocateIssue(0); return;
+        }
+        if (pendingPlan != null) { return; }
+        if (action == "copycheck" && canRemoveCopy && reviewIndex >= 0) {
+            int pos = checkedCopies.IndexOf(reviewIndex);
+            if (pos < 0) { checkedCopies.Add(reviewIndex); } else { checkedCopies.RemoveAt(pos); }
+            listOpen = true; issuePage = reviewIndex/3; AssistantControls(); FocusCanvas(); return;
+        }
+        if (action != "copypreview" || checkedCopies.Count == 0) { return; }
+        string reason = "";
+        DesignPlan plan = DesignPlan.RemoveCopies(doc,review,checkedCopies,out reason);
+        if (plan == null) { ResetAssistant(false,true); AssistantMessage(I18n.T(reason)); return; }
+        copyPreview = true; issuePage = 0; focusedCopy = -1; PreviewDesign(plan);
+    }
+    void AssistantControls() {
+        RefreshCmdChipBar();
+        SelectionHint();
+        SetText("PlanApply", I18n.T(editSelection == null ? "Apply" : "Apply changes"));
+        bool measurement = editSelection != null && editSelection.Dimension != null;
+        bool canLink = unlinkTarget != null || (editSelection != null && editSelection.IsPlate() && !measurement);
+        bool dimensions = !measurement && editSelection != null && editSelection.Link != null && pendingPlan == null && !assistantBusy;
+        bool web = dimensions && !showParameters;
+        Ctl("WebLabel").SetProp("style",web ? "display:flex;" : "display:none;");
+        Ctl("WebLimit").SetProp("style",web ? "display:flex;width:74px;flex-shrink:0;" : "display:none;");
+        Ctl("WebInspect").SetProp("style",web ? "display:flex;" : "display:none;");
+        Ctl("RoundRow").SetProp("style",roundMode ? "display:flex;" : "display:none;");
+        Ctl("RoundCheck").SetProp("style",editSelection == null && !assistantBusy && pendingPlan == null ? "display:flex;" : "display:none;");
+        Ctl("AssistCommands").SetProp("style",roundMode || showParameters || batch != null ? "display:none;" : "display:flex;");
+        Ctl("PlateFields").SetProp("style",showParameters ? "display:flex;" : "display:none;");
+        Ctl("PlateParameters").SetProp("style",showParameters || dimensions ? "display:flex;" : "display:none;");
+        SetText("PlateParameters",I18n.T(showParameters ? "Back to text" : "Parameters and grid"));
+        Ctl("PlateDimensions").SetProp("style", !showParameters && dimensions ? "display:flex;" : "display:none;");
+        SetText("PlateDimensions",I18n.T("Add dimensions"));
+        Ctl("PitchChain").SetProp("style",web ? "display:flex;" : "display:none;");
+        Ctl("PitchBaseline").SetProp("style",web ? "display:flex;" : "display:none;");
+        SetText("PitchChain",I18n.T("Pitch chain"));
+        SetText("PitchBaseline",I18n.T("Pitch baseline"));
+        Ctl("PitchChain").SetProp("tip",I18n.T("Preview distances between adjacent centers along the bottom row and left column."));
+        Ctl("PitchBaseline").SetProp("tip",I18n.T("Preview distances from the lower left center along both axes."));
+        Ctl("ModelPlan").SetProp("style", showParameters || measurement ? "display:none;" : "display:flex;");
+        Ctl("PlateBinding").SetProp("style", !showParameters && canLink && pendingPlan == null && !assistantBusy ? "display:flex;" : "display:none;");
+        Ctl("LibraryToggle").SetProp("style",showParameters ? "display:flex;" : "display:none;");
+        SetToggleClass("LibraryToggle",libraryOpen,"small");
+        Ctl("LibraryRow").SetProp("style",libraryOpen && showParameters ? "display:flex;" : "display:none;");
+        Ctl("TemplateSave").SetProp("style",showParameters && !libraryOpen ? "display:flex;" : "display:none;");
+        Ctl("TemplateLoad").SetProp("style",showParameters && !libraryOpen && plateTemplate != null ? "display:flex;" : "display:none;");
+        Ctl("ParamReset").SetProp("style",showParameters ? "display:flex;" : "display:none;");
+        Ctl("TemplateSave").SetProp("tip",I18n.T("Remember the fields and formulas for this session. Replaces the previous template."));
+        bool issues = review != null && review.Issues.Count > 0 && pendingPlan == null;
+        Ctl("IssueListToggle").SetProp("style",issues ? "display:flex;" : "display:none;");
+        SetToggleClass("IssueListToggle",listOpen,"small");
+        Ctl("IssueList").SetProp("style",copyPreview || (issues && listOpen) ? "display:flex;" : "display:none;");
+        if (copyPreview || (issues && listOpen)) { ShowFindings(); }
+        Ctl("IssuePrev").SetProp("style", issues && review.Issues.Count > 1 ? "display:flex;" : "display:none;");
+        Ctl("IssueNext").SetProp("style", issues ? "display:flex;" : "display:none;");
+        Ctl("IssueBridge").SetProp("style", issues && checkedCopies.Count == 0 && reviewIndex >= 0 && DesignPlan.Bridge(doc, review, reviewIndex) != null ? "display:flex;" : "display:none;");
+        Ctl("ContactInspect").SetProp("style",editSelection == null && !assistantBusy && pendingPlan == null ? "display:flex;" : "display:none;");
+        Ctl("ContactInspect").SetProp("tip",I18n.T("Check same-layer circles and closed polylines. One location per pair."));
+        CopyControls(issues); HoleMoveControls(issues);
+        bool removal = pendingPlan != null && pendingPlan.IsRemoval();
+        Ctl("ConfirmRemoval").SetProp("style",removal ? "display:flex;" : "display:none;");
+        Ctl("PlanApply").SetProp("style", (pendingPlan != null && !removal && !pendingPlan.IsHoleMove()) || (batch != null && batch.Changed.Count > 0) ? "display:flex;" : "display:none;");
+        StepControls();
+        Ctl("PlanCancel").SetProp("style", !roundMode && (batch != null || steps != null || pendingPlan != null || assistantBusy || review != null || editSelection != null || unlinkTarget != null) ? "display:flex;" : "display:none;");
+    }
+    void ResetAssistant(bool close, bool restore, bool keepEdit = false) {
+        appliedRevision = -1;
+        assistantRequest = assistantRequest + 1;
+        libraryOpen = false; libraryConfirm = "";
+        showParameters = false;
+        assistantBusy = false; view.CancelAssistant = false;
+        listOpen = false; issuePage = 0;
+        view.PreviewStyles(null,false); showingOriginal = false; riskCheck = null; riskIndex = 0;
+        batch = null; destinations.Clear(); steps = null;
+        ClearAdvice(); holeChoices.Clear(); blockedHole = 0; roundMode = false; checkedCopies.Clear(); multipleCopies = false; copyPreview = false; focusedCopy = -1;
+        canRemoveCopy = false; review = null; reviewIndex = -1; pendingPlan = null; unlinkTarget = null;
+        view.AssistantOverlay = null; view.AssistantDiff = null;
+        if (editSelection != null && !keepEdit) {
+            editSelection = null;
+            Input web = Get<Input>("WebLimit");
+            if (web != null) { web.SetText(""); }
+            Input input = Get<Input>("AssistPrompt");
+            if (input != null) { input.SetText(creationPrompt); }
+            creationPrompt = "";
+        }
+        if (restoreCamera && restore) { view.CenterX = previousX; view.CenterY = previousY; view.ViewScale = previousScale; }
+        restoreCamera = false; view.TemporaryCamera = false;
+        if (close) { assistantOpen = false; Ctl("AssistPanel").SetProp("style", "display:none;"); }
+        AssistantControls();
+        AssistantMessage(I18n.T("Local review uses the selection or visible 2D objects. Lengths are in drawing units."));
+        view.Invalidate();
+    }
+    void PreviewArea(BBox b) {
+        if (!restoreCamera) { previousScale = view.ViewScale; previousX = view.CenterX; previousY = view.CenterY; restoreCamera = true; view.TemporaryCamera = true; }
+        view.ZoomToBox(b.Inflate(Math.Max(0.0001, Math.Max(b.Width(), b.Height()) * 0.17)));
+        view.Invalidate();
+    }
+    bool AssistantReady() {
+        return ed.Tool == "select" && !ed.Picking && !ed.Mode3D && !ed.InPaperSpace && !ed.IsEditingBlock() && !view.IsDraggingGrip();
+    }
+    // Geometry depends on the prompt. A bridge depends on the inspected gap limit.
+    void AssistantEdited(bool gap) {
+        if (!assistantOpen) { return; }
+        if (gap && review != null && review.MinimumWeb > 0.0) { return; }
+        if (gap ? review == null : (review != null || (pendingPlan == null && steps == null && !assistantBusy))) { return; }
+        ResetAssistant(false, true, true);
+        AssistantMessage(I18n.T(gap ? "Gap limit changed. Inspect again." : "Request changed. Preview again."));
+    }
+    double WebValue() {
+        Input field = Get<Input>("WebLimit"); double value = 0.0;
+        if (field == null || field.GetText().Trim() == "") { return 0.0; }
+        if (double.TryParse(field.GetText().Trim(),out value) && SelectionDesign.ValidWeb(value)) { return value; }
+        return -1.0;
+    }
+    string WebNotice(DesignPlan plan) {
+        if (editSelection == null || editSelection.Link == null || plan.SmallestWeb <= 0.0) { return ""; }
+        double limit = WebValue();
+        if (limit < 0.0) { return I18n.T("Invalid minimum. Web check skipped.") + "  ·  "; }
+        return plan.WebWarning(limit);
+    }
+    void WebEdited() {
+        if (editSelection == null || !assistantOpen || showParameters || pendingPlan != null || assistantBusy) { return; }
+        if (review != null) { ResetAssistant(false,true,true); }
+        double value = WebValue();
+        if (value == 0.0) { AssistantMessage(editSelection.Summary); return; }
+        AssistantMessage(I18n.T(value < 0.0 ? "Minimum web must be between 0.000001 and 2000000." : "Press Enter to check edge and hole clearances."));
+    }
+    void CheckAssistant() {
+        if (!assistantOpen) { return; }
+        if (appliedRevision >= 0 && appliedRevision != ed.Revision) {
+            appliedRevision = -1; ResetAssistant(false,false); return;
+        }
+        if (view.CancelAssistant) { view.CancelAssistant = false; ResetAssistant(false,true); return; }
+        if ((batch != null && (planRevision != ed.Revision || !batch.Current(doc)))
+            || (steps != null && (planRevision != ed.Revision || !steps.Current(doc)))
+            || (unlinkTarget != null && unlinkTarget != SelectionDesign.PickedLink(doc))
+            || (editSelection != null && !editSelection.Current(doc))
+            || (pendingPlan != null && (planRevision != ed.Revision || !pendingPlan.Current(doc)))
+            || (review != null && (review.Scene != doc.SceneVersion || reviewRevision != ed.Revision
+                || ((multipleCopies || roundMode) && review.SelectionVersion != doc.SelectionVersion)
+                || (roundMode && !review.SelectedOnly && review.Round.Layer != doc.CurrentLayer)))) {
+            ResetAssistant(false, false);
+            AssistantMessage(I18n.T("Drawing changed. Run the preview again."));
+        }
+    }
+    void PreviewDesign(DesignPlan plan) {
+        if (plan == null || !plan.Current(doc) || !AssistantReady()) {
+            AssistantMessage(I18n.T("Invalid plan. Check dimensions, WCS and the active layer.")); return;
+        }
+        pendingPlan = plan; planRevision = ed.Revision;
+        view.AssistantOverlay = plan.Preview; view.AssistantDiff = plan.Edit != null && !plan.AddDimensions ? plan : null;
+        if (plan.Measurement != null) {
+            List<Entity> overlay = new List<Entity>();
+            for (int i = 0; i < plan.Preview.Count; i = i + 1) { overlay.Add(plan.Preview[i]); }
+            overlay.Add(plan.Measurement); view.AssistantOverlay = overlay;
+        }
+        string warning = WebNotice(plan);
+        string layer = "  ·  " + I18n.T("Layer") + " " + doc.CurrentLayer;
+        if (plan.CompactSummary == "") { AssistantMessage(warning + plan.Summary + layer); }
+        else {
+            SetText("AssistResult", warning + plan.CompactSummary + layer);
+            Ctl("AssistResult").SetProp("tip", warning + plan.Summary + layer);
+        }
+        if (editSelection == null && review == null) { ScanPreview(); }
+        AssistantControls(); PreviewArea(plan.Bounds); FocusCanvas();
+    }
+    void ShowFindings() {
+        int count = copyPreview ? checkedCopies.Count : review.Issues.Count;
+        int pages = (count+2)/3;
+        SetText("IssuePage",Convert.ToString(issuePage+1) + "/" + Convert.ToString(pages));
+        Ctl("IssuePagePrev").SetProp("style",pages > 1 ? "display:flex;" : "display:none;");
+        Ctl("IssuePageNext").SetProp("style",pages > 1 ? "display:flex;" : "display:none;");
+        for (int i = 0; i < 3; i = i+1) {
+            int index = issuePage*3+i; string id = "Finding"+Convert.ToString(i);
+            bool valid = index < count;
+            Ctl(id).SetProp("style",valid ? "display:flex;flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;" : "display:none;");
+            if (!valid) { continue; }
+            if (copyPreview) {
+                string pair = pendingPlan.RemovalLabel(index);
+                SetText(id,pair); Ctl(id).SetProp("tip",pair); SetToggleClass(id,index == focusedCopy,"small"); continue;
+            }
+            DesignIssue issue = review.Issues[index];
+            string label = Convert.ToString(index+1) + "  ·  " + I18n.T(issue.Kind) + " #" + Convert.ToString(issue.First.Id);
+            if (issue.Second != null && issue.Second != issue.First) { label = label + " / #" + Convert.ToString(issue.Second.Id); }
+            if (issue.Hit != null) { label = label + "  ·  " + issue.SegmentPair(); }
+            if (issue.Required > 0.0) { label = label + "  ·  " + issue.DistanceLabel(); }
+            if (checkedCopies.IndexOf(index) >= 0 || HoleChoiceAt(index) >= 0) { label = "✓  " + label; }
+            SetText(id,label); Ctl(id).SetProp("tip",issue.Summary()); SetToggleClass(id,index == reviewIndex,"small");
+        }
+    }
+    void LocateIssue(int direction) {
+        blockedHole = 0;
+        if (review == null || review.Issues.Count == 0 || review.Scene != doc.SceneVersion) { return; }
+        if (reviewIndex < 0) { reviewIndex = direction > 0 ? 0 : review.Issues.Count - 1; }
+        else { reviewIndex = (reviewIndex + direction + review.Issues.Count) % review.Issues.Count; }
+        issuePage = reviewIndex/3;
+        DesignIssue issue = review.Issues[reviewIndex];
+        List<Entity> overlay = new List<Entity>();
+        BBox b = new BBox(); b.AddPoint(issue.A); b.AddPoint(issue.B);
+        if (issue.Hit != null) {
+            List<Prim> parts = Kernel.PrimsOf(issue.First);
+            for (int i = 0; i < 2; i = i+1) {
+                Prim part = parts[(i == 0 ? issue.Hit.First : issue.Hit.Second)-1];
+                if (part.IsArc) { overlay.Add(new ArcEnt(part.C,part.R,part.A0,part.A0+part.Sweep)); }
+                else { overlay.Add(new LineEnt(part.A,part.B)); }
+                Kernel.AddBounds(part,b);
+            }
+        } else {
+            overlay.Add(issue.First);
+            if (issue.Second != null) { overlay.Add(issue.Second); }
+        }
+        bool whole = issue.Duplicate() || review.Contacts || issue.Kind == "Check open polyline";
+        if (review.Contacts) { b.AddBox(issue.Second.Bounds()); }
+        if (whole) { b.AddBox(issue.First.Bounds()); }
+        double marker = whole ? Math.Max(0.000001,Math.Max(b.Width(),b.Height())*0.025) : Math.Max(review.GapLimit * 0.04, issue.A.DistTo(issue.B) * 0.06);
+        if (issue.Hit != null) { marker = Math.Max(0.000001,Math.Max(b.Width(),b.Height())*0.034); }
+        if (issue.SignedWeb) {
+            marker = Math.Max(0.000001,issue.First.Bounds().Width()*0.035);
+            b.AddBox(issue.First.Bounds());
+            if (issue.Second is CircleEnt) { b.AddBox(issue.Second.Bounds()); }
+        }
+        if (review.MinimumWeb > 0.0 && issue.A.DistTo(issue.B) > 1e-9) { overlay.Add(new LineEnt(issue.A,issue.B)); }
+        overlay.Add(new CircleEnt(issue.A, marker));
+        if (issue.Hit == null && !review.Contacts && (!issue.SignedWeb || issue.Clearance != 0.0)) { overlay.Add(new CircleEnt(issue.B, marker)); }
+        view.AssistantOverlay = overlay;
+        string reason = "";
+        canRemoveCopy = issue.Duplicate() && DesignPlan.RemoveCopy(doc,review,reviewIndex,out reason) != null;
+        AssistantMessage(Convert.ToString(reviewIndex + 1) + "/" + Convert.ToString(review.Issues.Count)
+            + (review.Incomplete ? "+" : "") + "  ·  " + issue.Summary() + (reason == "" ? "" : "  ·  " + I18n.T(reason)));
+        double pad = (whole || issue.Hit != null) ? marker*5.0 : Math.Max(review.GapLimit, marker * 3.0);
+        if (review.MinimumWeb > 0.0) {
+            pad = Math.Max(marker*6.0,Math.Min(issue.First.Bounds().Width(),issue.First.Bounds().Height())*0.6);
+            Ctl("AssistResult").SetProp("tip",issue.Summary() + "  ·  " + review.Summary());
+        }
+        AssistantControls(); PreviewArea(b.Inflate(pad)); FocusCanvas();
+    }
+    void BeginDimensionEdit(SelectionDesign edit) {
+        editSelection = edit;
+        Input input = Get<Input>("AssistPrompt");
+        if (input != null) { creationPrompt = input.GetText(); input.SetText(""); input.Focus(ui.GetApp()); }
+        AssistantControls(); AssistantMessage(edit.Summary);
+    }
+    void OpenMeasurement(int id) {
+        Entity picked = doc.FindById(id);
+        if (picked == null || !(picked is DimBase) || !picked.Selected || doc.SelectionCount() != 1 || DialogOpen() || !AssistantReady()) { return; }
+        string reason = "";
+        SelectionDesign edit = SelectionDesign.Read(doc,out reason);
+        if (edit == null || edit.Dimension == null) { OpenEditDimModal(id); return; }
+        if (!assistantOpen) {
+            assistantOpen = true;
+            Ctl("AssistPanel").SetProp("style", "display:flex;flex-direction:column;");
+        }
+        ResetAssistant(false,true);
+        BeginDimensionEdit(edit);
+    }
+    void OnAssist(string action) {
+        if (DialogOpen()) { return; }
+        if (action == "toggle" || action == "close") {
+            if (assistantOpen) { ResetAssistant(true,true); FocusCanvas(); return; }
+            assistantOpen = true;
+            Ctl("AssistPanel").SetProp("style", "display:flex;flex-direction:column;");
+            ResetAssistant(false,false);
+            return;
+        }
+        if (action == "cancel") { ResetAssistant(false,true); FocusCanvas(); return; }
+        bool wasEditing = editSelection != null;
+        CheckAssistant();
+        if (wasEditing && editSelection == null) { return; }
+        if (!AssistantReady()) { AssistantMessage(I18n.T("Finish the command and switch to 2D model space.")); return; }
+        if (action == "healthcheck") { DrawingHealth(); return; }
+        if (action.StartsWith("move")) { HoleMoveAction(action); return; }
+        if (action == "roundcheck") { RunRoundCheck(); return; }
+        if (action == "risknext" || action == "risklocate") { LocateRisk(action == "risknext"); return; }
+        if (action == "apply" && riskCheck != null && riskCheck.Limit < 0.0) { return; }
+        if (action == "batch" || batch != null) { BatchAction(action); return; }
+        if (action.StartsWith("step")) { StepAction(action); return; }
+        if (action.StartsWith("lib")) { LibraryAction(action); return; }
+        if (action == "parameters") { ToggleParameters(); return; }
+        if (showParameters && action == "bore") {
+            boreAxis = (boreAxis+1) % 3;
+            Input degrees = Get<Input>("Param_angle");
+            fillingParameters = true;
+            if (degrees != null) { degrees.SetText(boreAxis == 2 ? "90" : "0"); }
+            fillingParameters = false; ShowBoreFields(); RefreshParameters(false); return;
+        }
+        if (action == "remember" || action == "recall" || action == "restore") { UseTemplate(action); return; }
+        if (action == "copycheck" || action == "copypreview" || action == "copyback") { CopyAction(action); return; }
+        if (action == "issues" || action == "pageprev" || action == "pagenext" || action.StartsWith("finding")) {
+            if (review == null || review.Issues.Count == 0 || (pendingPlan != null && !copyPreview) || assistantBusy) { return; }
+            int pages = ((copyPreview ? checkedCopies.Count : review.Issues.Count)+2)/3;
+            if (action == "issues") { listOpen = !listOpen; }
+            else if (action.StartsWith("finding")) {
+                int index = issuePage*3 + (action == "finding0" ? 0 : (action == "finding1" ? 1 : 2));
+                if (copyPreview) {
+                    if (index >= checkedCopies.Count) { return; }
+                    focusedCopy = focusedCopy == index ? -1 : index;
+                    PreviewArea(focusedCopy < 0 ? pendingPlan.Bounds : review.Issues[checkedCopies[index]].First.Bounds());
+                    AssistantControls(); FocusCanvas(); return;
+                }
+                if (index < review.Issues.Count) { reviewIndex = index-1; LocateIssue(1); }
+                return;
+            } else { issuePage = (issuePage + pages + (action == "pagenext" ? 1 : -1)) % pages; }
+            AssistantControls(); return;
+        }
+        if (showParameters && action != "apply") { return; }
+        if (action == "web") {
+            if (pendingPlan != null || assistantBusy || editSelection == null || editSelection.Link == null) { return; }
+            ResetAssistant(false,true,true);
+            review = editSelection.InspectWeb(doc,WebValue());
+            if (review == null) { AssistantMessage(I18n.T("Minimum web must be between 0.000001 and 2000000.")); return; }
+            reviewRevision = ed.Revision;
+            if (review.Issues.Count > 0) { reviewIndex = review.Worst-1; LocateIssue(1); }
+            else { AssistantMessage(review.Summary()); AssistantControls(); FocusCanvas(); }
+            return;
+        }
+        if (action == "dimensions" || action == "chain" || action == "baseline") {
+            if (pendingPlan != null || assistantBusy || editSelection == null) { return; }
+            string reason = "";
+            if (review != null) { ResetAssistant(false,true,true); }
+            DesignPlan plan = null;
+            if (action == "dimensions") { plan = DimensionEdit.Annotations(doc,editSelection,out reason); }
+            else { plan = PitchDimensions.Create(doc,editSelection,action == "baseline",out reason); }
+            if (plan == null) { AssistantMessage(I18n.T(reason)); return; }
+            PreviewDesign(plan); return;
+        }
+        if (editSelection != null && editSelection.Dimension != null && (action == "binding" || action == "model")) { return; }
+        if (action == "binding") {
+            if (pendingPlan != null || assistantBusy) { return; }
+            PlateLink existing = editSelection == null ? unlinkTarget : editSelection.Link;
+            if (existing != null) {
+                if (!SelectionDesign.Unbind(doc,existing)) { return; }
+                ResetAssistant(false,true); AssistantMessage(I18n.T("Plate unlinked. Undo with Ctrl+Z.")); FocusCanvas(); return;
+            }
+            if (editSelection == null || !editSelection.Bind(doc)) { return; }
+            string reason = "";
+            SelectionDesign updated = SelectionDesign.Read(doc,out reason);
+            if (updated == null) { ResetAssistant(false,true); AssistantMessage(I18n.T(reason)); return; }
+            editSelection = updated;
+            AssistantControls(); AssistantMessage(editSelection.Summary);
+            Input input = Get<Input>("AssistPrompt");
+            if (input != null) { input.Focus(ui.GetApp()); }
+            return;
+        }
+        if (action == "edit") {
+            ResetAssistant(false,true);
+            if (wasEditing) { FocusCanvas(); return; }
+            string reason = "";
+            editSelection = SelectionDesign.Read(doc, out reason);
+            if (editSelection == null) {
+                unlinkTarget = SelectionDesign.PickedLink(doc);
+                AssistantControls(); AssistantMessage(I18n.T(reason)); return;
+            }
+            BeginDimensionEdit(editSelection); return;
+        }
+        if (action == "remove") {
+            if (!canRemoveCopy || checkedCopies.Count > 0 || pendingPlan != null || assistantBusy) { return; }
+            string reason = "";
+            DesignPlan repair = DesignPlan.RemoveCopy(doc,review,reviewIndex,out reason);
+            if (repair == null) { canRemoveCopy = false; AssistantControls(); AssistantMessage(I18n.T(reason)); return; }
+            PreviewDesign(repair); return;
+        }
+        if (action == "apply" || action == "confirmremove") {
+            if (pendingPlan == null || pendingPlan.IsHoleMove() || pendingPlan.IsRemoval() != (action == "confirmremove")) { return; }
+            if (pendingPlan != null && planRevision == ed.Revision && pendingPlan.Apply(doc)) {
+                string message = I18n.T(pendingPlan.AddDimensions ? "Dimensions added. Double-click a value to resize." : "Applied. Undo with Ctrl+Z.");
+                if (pendingPlan.RemovalCount() == 1) { message = pendingPlan.Summary + "  ·  " + message; }
+                if (pendingPlan.RemovalCount() > 1) { message = I18n.T("Copies removed") + " " + Convert.ToString(pendingPlan.RemovalCount()) + "  ·  " + message; }
+                if (pendingPlan.PitchDimensions) { message = I18n.T("Center distances added. Edit the plate to update them."); }
+                ResetAssistant(false,false); ed.Say(message);
+                appliedRevision = ed.Revision; AssistantMessage(message); FocusCanvas();
+            } else if (pendingPlan.IsRemoval()) {
+                ResetAssistant(false,true); AssistantMessage(I18n.T("Drawing changed. Run the preview again."));
+            }
+            return;
+        }
+        if (action == "next" || action == "prev" || action == "bridge") {
+            if (pendingPlan != null || assistantBusy) { return; }
+            if (action == "bridge") { PreviewDesign(DesignPlan.Bridge(doc, review, reviewIndex)); }
+            else { LocateIssue(action == "next" ? 1 : -1); }
+            return;
+        }
+        if (assistantBusy && action == "model") { AssistantMessage(I18n.T("Waiting for a design plan…")); return; }
+        ResetAssistant(false,true,action != "review" && action != "contacts");
+        if (action == "contacts") {
+            review = Manufacturing.InspectContacts(doc); reviewRevision = ed.Revision;
+            AssistantMessage(review.Summary()); AssistantControls(); FocusCanvas(); return;
+        }
+        if (action == "review") {
+            Input gap = Get<Input>("GapLimit"); double value = 0.0;
+            if (gap != null && double.TryParse(gap.GetText(), out value)) { review = DesignReview.Inspect(doc, value); }
+            if (review == null) { AssistantMessage(I18n.T("Gap limit must be between 0.000001 and 1000.")); return; }
+            int duplicates = 0;
+            for (int i = 0; i < review.Issues.Count && duplicates < 2; i = i+1) {
+                if (review.Issues[i].Duplicate()) { duplicates = duplicates+1; }
+            }
+            multipleCopies = duplicates > 1;
+            reviewRevision = ed.Revision;
+            AssistantMessage(review.Summary()); AssistantControls(); FocusCanvas(); return;
+        }
+        Input question = Get<Input>("AssistPrompt");
+        if (question == null) { return; }
+        string prompt = question.GetText().Trim();
+        if ((action=="preview" || action=="model") && editSelection==null && pendingPlan==null && !assistantBusy
+            && (prompt=="三视图建模" || prompt=="图片建模" || prompt.ToLower()=="threeview")) {
+            OpenThreeView(); return;
+        }
+        if (action == "preview") {
+            string reason = "";
+            DesignPlan plan = null;
+            if (editSelection != null) { plan = editSelection.Local(doc, prompt, out reason); }
+            else if (prompt.Contains(";") || prompt.Contains("；")) { ReviewSteps(prompt,false); return; }
+            else { plan = DesignPlan.LocalChecked(doc, prompt, out reason); }
+            if (plan == null) { AssistantMessage(I18n.T(reason)); return; }
+            PreviewDesign(plan); return;
+        }
+        if (action != "model" || prompt == "" || prompt.Length > 1024) { AssistantMessage(I18n.T("Enter a design request (1–1024 characters).")); return; }
+        string url = Environment.GetEnvironmentVariable("ZANCAD_AI_URL");
+        string model = Environment.GetEnvironmentVariable("ZANCAD_AI_MODEL");
+        if (!ModelConfigured(url,model)) {
+            AssistantMessage(I18n.T("Set ZANCAD_AI_URL and ZANCAD_AI_MODEL. Local preview works offline.")); return;
+        }
+        List<string> labels = new List<string>(); labels.Add(I18n.T("Send request")); labels.Add(I18n.T("Cancel"));
+        List<Action> acts = new List<Action>();
+        acts.Add(() => { StartModel(url, model, prompt); }); acts.Add(() => { FocusCanvas(); });
+        ShowDialog(I18n.T(editSelection == null ? "AI preview" : "Edit selection"), I18n.T("Only the entered text will be sent to") + "\n" + url + "\n" + model, labels, acts);
+    }
+    void StartModel(string url, string model, string prompt) {
+        assistantBusy = true; assistantRequest = assistantRequest + 1;
+        AssistantMessage(I18n.T("Waiting for a design plan…")); AssistantControls();
+        RequestDesign(url, model, prompt, assistantRequest, doc.SceneVersion, ed.Revision, editSelection != null);
+    }
+    async void RequestDesign(string url, string model, string prompt, int token, int scene, int revision, bool resize, DesignPlan explanation = null) {
+        string key = Environment.GetEnvironmentVariable("ZANCAD_AI_KEY");
+        AiConfig cfg = new AiConfig(url, key == null ? "" : key, model);
+        cfg.totalTimeoutMs = 25000; cfg.readTimeoutMs = 20000; cfg.responseLimitBytes = 65536;
+        AiClient client = new AiClient(cfg);
+        string reply = "";
+        try {
+            string instruction = resize
+                ? "Return one JSON object with op \"resize\" and ONLY explicitly requested numeric dimensions. Allowed fields: w (width), h (height), corner (corner radius), diameter (hole or circle diameter, or slot width), length (slot overall length), margin (center to edge), r (standalone circle radius). Keep omitted dimensions absent. No coordinates, ids or commands. For relative changes, operations other than resizing or ambiguous requests return {}. No markdown."
+                : "Translate to exactly one JSON object with numeric dimensions in drawing units. Use one schema: {\"op\":\"circle\",\"x\":0,\"y\":0,\"r\":5}, {\"op\":\"rect\",\"x\":0,\"y\":0,\"w\":20,\"h\":10} or {\"op\":\"plate\",\"x\":0,\"y\":0,\"w\":300,\"h\":180,\"diameter\":14,\"margin\":25}. For a centered horizontal or vertical slot use op \"slot\" or \"vslot\" with numeric x, y (center), length (overall) and diameter (slot width). For rounded corners use op \"roundrect\" or \"roundplate\" with the same fields as rect or plate plus numeric \"corner\" for the corner radius. Plate means rectangular outline and four equal corner holes with center margin. Origin defaults to 0,0 (lower left, or circle center). No other defaults. For 2 to 8 independent new shapes return only {\"steps\":[...]} containing one complete object per shape in order. No nested steps, references or commands. Return {} if underspecified or unsupported. No markdown.";
+            if (explanation != null) {
+                instruction = "In language " + I18n.Current() + ", explain the projected change in hole clearance findings and remaining uncertainty in one short sentence. Only counts are known. Do not infer geometry, certify safety or give commands. Plain text only.";
+            }
+            reply = await client.Complete(instruction, prompt);
+        } catch (Exception) { reply = ""; }
+        client.Close();
+        // Explanations are display-only. Never send them through a plan parser.
+        if (explanation != null) {
+            Zan.Gui.Dispatcher.Post(() => { ReceiveExplanation(reply,token,explanation); }); return;
+        }
+        Zan.Gui.Dispatcher.Post(() => { ReceiveDesign(reply, token, scene, revision); });
+    }
+    void ReceiveDesign(string text, int token, int scene, int revision) {
+        if (!assistantOpen || token != assistantRequest || allowClose) { return; }
+        assistantBusy = false; AssistantControls();
+        if (scene != doc.SceneVersion || revision != ed.Revision) { AssistantMessage(I18n.T("Drawing changed. Run the preview again.")); return; }
+        if (text == null || text == "") { AssistantMessage(I18n.T("Model unavailable. Check connection or use local preview.")); return; }
+        string reason = "";
+        DesignPlan plan = null;
+        if (editSelection != null) { plan = editSelection.Parse(doc, text, out reason); }
+        else if (text.Contains("\"steps\"")) { ReviewSteps(text,true); return; }
+        else { plan = DesignPlan.ParseChecked(doc, text, out reason); }
+        if (plan == null) { AssistantMessage(I18n.T(reason)); return; }
+        PreviewDesign(plan);
+    }
+}

@@ -1,0 +1,13 @@
+/build/
+/dist/
+/info
+/results.log
+/tests/keys/
+*.pem
+*.key
+.env
+.env.*
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

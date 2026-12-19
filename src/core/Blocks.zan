@@ -1,0 +1,1342 @@
+using System;
+using Zan.Json;
+
+// 动态块可见性状态：指定在该状态下隐藏的块内图元索引。
+public class DynVisibilityState {
+    public string Name;
+    public List<int> HiddenIndices;
+
+    public DynVisibilityState(string name) {
+        Name = name == null ? "" : name.Trim();
+        HiddenIndices = new List<int>();
+    }
+
+    public bool IsHidden(int idx) {
+        for (int i = 0; i < HiddenIndices.Count; i = i + 1) {
+            if (HiddenIndices[i] == idx) { return true; }
+        }
+        return false;
+    }
+
+    public DynVisibilityState Copy() {
+        DynVisibilityState c = new DynVisibilityState(Name);
+        for (int i = 0; i < HiddenIndices.Count; i = i + 1) { c.HiddenIndices.Add(HiddenIndices[i]); }
+        return c;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < HiddenIndices.Count; i = i + 1) { arr.AppendInt(HiddenIndices[i]); }
+        o.Put("hidden", arr);
+    }
+
+    public static DynVisibilityState Read(JsonValue o) {
+        DynVisibilityState s = new DynVisibilityState(o.Str("name", ""));
+        JsonValue arr = o.Get("hidden");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) { s.HiddenIndices.Add(arr.At(i).AsInt(0)); }
+        }
+        return s;
+    }
+}
+
+// 动态块 Lookup 查表行：规格名 -> 参数名/值列表。
+public class DynLookupRow {
+    public string Key;
+    public List<string> Names;
+    public List<double> Values;
+
+    public DynLookupRow(string key) {
+        Key = key == null ? "" : key.Trim();
+        Names = new List<string>();
+        Values = new List<double>();
+    }
+
+    public DynLookupRow Copy() {
+        DynLookupRow r = new DynLookupRow(Key);
+        for (int i = 0; i < Names.Count; i = i + 1) {
+            r.Names.Add(Names[i]);
+            r.Values.Add(Values[i]);
+        }
+        return r;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("key", Key);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Names.Count && i < Values.Count; i = i + 1) {
+            JsonValue po = JsonValue.NewObject();
+            po.PutStr("n", Names[i]);
+            po.PutDouble("v", Values[i]);
+            arr.Append(po);
+        }
+        o.Put("set", arr);
+    }
+
+    public static DynLookupRow Read(JsonValue o) {
+        DynLookupRow r = new DynLookupRow(o.Str("key", ""));
+        JsonValue arr = o.Get("set");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue po = arr.At(i);
+                if (po != null && po.IsObject()) {
+                    r.Names.Add(po.Str("n", ""));
+                    r.Values.Add(po.Double("v", 0.0));
+                }
+            }
+        }
+        return r;
+    }
+}
+
+// 动态块参数定义：linear（线性拉伸）、flip（镜像翻转）、lookup（规格查表）。
+public class DynParam {
+    public const string KindLinear = "linear";
+    public const string KindFlip = "flip";
+    public const string KindLookup = "lookup";
+
+    public string Name;
+    public string Kind;
+    public P2 BasePt;
+    public P2 AxisPt;
+    public double DefaultVal = 0.0;
+    public double MinVal = 0.0;
+    public double MaxVal = 0.0;
+    public List<int> TargetIndices;
+    public List<DynLookupRow> LookupRows;
+
+    public DynParam(string name, string kind, P2 basePt, P2 axisPt) {
+        Name = name == null ? "" : name.Trim();
+        Kind = kind == null ? DynParam.KindLinear : kind.Trim().ToLower();
+        BasePt = basePt != null ? basePt.Copy() : new P2(0.0, 0.0);
+        AxisPt = axisPt != null ? axisPt.Copy() : new P2(1.0, 0.0);
+        DefaultVal = Kind == DynParam.KindLinear ? BasePt.DistTo(AxisPt) : 0.0;
+        TargetIndices = new List<int>();
+        LookupRows = new List<DynLookupRow>();
+    }
+
+    public DynParam Copy() {
+        DynParam p = new DynParam(Name, Kind, BasePt, AxisPt);
+        p.DefaultVal = DefaultVal;
+        p.MinVal = MinVal;
+        p.MaxVal = MaxVal;
+        for (int i = 0; i < TargetIndices.Count; i = i + 1) { p.TargetIndices.Add(TargetIndices[i]); }
+        for (int i = 0; i < LookupRows.Count; i = i + 1) { p.LookupRows.Add(LookupRows[i].Copy()); }
+        return p;
+    }
+
+    public bool TargetsEntity(int idx) {
+        if (TargetIndices.Count == 0) { return true; }
+        for (int i = 0; i < TargetIndices.Count; i = i + 1) {
+            if (TargetIndices[i] == idx) { return true; }
+        }
+        return false;
+    }
+
+    public DynLookupRow FindRow(string key) {
+        string low = key.Trim().ToLower();
+        for (int i = 0; i < LookupRows.Count; i = i + 1) {
+            if (LookupRows[i].Key.ToLower() == low) { return LookupRows[i]; }
+        }
+        return null;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutStr("kind", Kind);
+        o.Put("base", Entity.PointJson(BasePt));
+        o.Put("axis", Entity.PointJson(AxisPt));
+        o.PutDouble("def", DefaultVal);
+        if (MinVal != 0.0) { o.PutDouble("min", MinVal); }
+        if (MaxVal != 0.0) { o.PutDouble("max", MaxVal); }
+        if (TargetIndices.Count > 0) {
+            JsonValue ta = JsonValue.NewArray();
+            for (int i = 0; i < TargetIndices.Count; i = i + 1) { ta.AppendInt(TargetIndices[i]); }
+            o.Put("targets", ta);
+        }
+        if (LookupRows.Count > 0) {
+            JsonValue la = JsonValue.NewArray();
+            for (int i = 0; i < LookupRows.Count; i = i + 1) {
+                JsonValue ro = JsonValue.NewObject();
+                LookupRows[i].Write(ro);
+                la.Append(ro);
+            }
+            o.Put("rows", la);
+        }
+    }
+
+    public static DynParam Read(JsonValue o) {
+        DynParam p = new DynParam(
+            o.Str("name", "Param"), o.Str("kind", DynParam.KindLinear),
+            Entity.ReadPoint(o, "base"), Entity.ReadPoint(o, "axis")
+        );
+        p.DefaultVal = o.Double("def", p.DefaultVal);
+        p.MinVal = o.Double("min", 0.0);
+        p.MaxVal = o.Double("max", 0.0);
+        JsonValue ta = o.Get("targets");
+        if (ta != null && ta.IsArray()) {
+            for (int i = 0; i < ta.Count(); i = i + 1) { p.TargetIndices.Add(ta.At(i).AsInt(0)); }
+        }
+        JsonValue la = o.Get("rows");
+        if (la != null && la.IsArray()) {
+            for (int i = 0; i < la.Count(); i = i + 1) {
+                JsonValue ro = la.At(i);
+                if (ro != null && ro.IsObject()) { p.LookupRows.Add(DynLookupRow.Read(ro)); }
+            }
+        }
+        return p;
+    }
+}
+
+// 块定义：名称、基点、图元（世界坐标原样保存，插入时以基点为原点变换）。
+public class BlockDef {
+    public string Name;
+    public P2 Base;
+    public List<Entity> Ents;
+    public bool Anonymous;    // DXF 匿名块（*D 标注、*X 填充、*U 等）
+    public int Version = 1;   // BEDIT / XREF 更新时递增，使 InsertEnt 自动刷新缓存
+    public bool IsXref = false;
+    public string XrefName = "";
+    public List<DynParam> DynParams;
+    public List<DynVisibilityState> VisStates;
+
+    public BlockDef(string name, P2 basePt) {
+        Name = name;
+        Base = basePt.Copy();
+        Ents = new List<Entity>();
+        Anonymous = name.StartsWith("*");
+        DynParams = new List<DynParam>();
+        VisStates = new List<DynVisibilityState>();
+    }
+
+    public bool IsDynamic() { return DynParams.Count > 0 || VisStates.Count > 0; }
+
+    public DynParam FindDynParam(string name) {
+        if (name == null) { return null; }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < DynParams.Count; i = i + 1) {
+            if (DynParams[i].Name.ToLower() == low) { return DynParams[i]; }
+        }
+        return null;
+    }
+
+    public DynVisibilityState FindVisState(string name) {
+        if (name == null) { return null; }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < VisStates.Count; i = i + 1) {
+            if (VisStates[i].Name.ToLower() == low) { return VisStates[i]; }
+        }
+        return null;
+    }
+
+    public void Touch() {
+        Version = Version + 1;
+    }
+
+    public AttDefEnt FindAttDef(string tag) {
+        string low = tag.ToLower();
+        for (int i = 0; i < Ents.Count; i = i + 1) {
+            if (Ents[i] is AttDefEnt && ((AttDefEnt)Ents[i]).Tag.ToLower() == low) {
+                return (AttDefEnt)Ents[i];
+            }
+        }
+        return null;
+    }
+}
+
+// 块属性定义（ATTDEF）：放在块定义里，插入时由 InsertEnt 生成对应 ATTRIB 文字。
+public class AttDefEnt : Entity {
+    public string Tag;
+    public string Prompt;
+    public string DefaultValue;
+    public P2 P;
+    public double H;
+    public double Rot;
+    public double WidthFactor = 1.0;
+    public double Oblique = 0.0;
+    public int GenFlags = 0; // DXF 71: bit 2=Backward, bit 4=Upside-down
+    public string StyleName = "Standard";
+    public int Flags = 0; // bit 1 = Invisible, bit 2 = Constant, bit 4 = Verify, bit 8 = Preset
+
+    public AttDefEnt(string tag, string prompt, string defVal, P2 p, double h) {
+        Tag = tag == "" ? "TAG" : tag;
+        Prompt = prompt == "" ? Tag : prompt;
+        DefaultValue = defVal == null ? "" : defVal;
+        P = p.Copy();
+        H = h > 0.0 ? h : 2.5;
+        Rot = 0.0;
+        Layer = "0";
+        Color = 0;
+    }
+
+    public bool IsInvisible() { return (Flags & 1) != 0; }
+    public bool IsConstant() { return (Flags & 2) != 0; }
+
+    public TextEnt AsTextEnt(string overrideVal) {
+        string txt = overrideVal != null ? overrideVal : (DefaultValue != "" ? DefaultValue : "[" + Tag + "]");
+        TextEnt te = new TextEnt(P, H, txt);
+        te.Rot = Rot;
+        te.WidthFactor = WidthFactor;
+        te.Oblique = Oblique;
+        te.GenFlags = GenFlags;
+        te.StyleName = StyleName;
+        CopyBaseTo(te);
+        return te;
+    }
+
+    public override string Kind() { return "attdef"; }
+
+    public override Entity Clone() {
+        AttDefEnt e = new AttDefEnt(Tag, Prompt, DefaultValue, P, H);
+        e.Rot = Rot;
+        e.WidthFactor = WidthFactor;
+        e.Oblique = Oblique;
+        e.GenFlags = GenFlags;
+        e.StyleName = StyleName;
+        e.Flags = Flags;
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        TextEnt tmp = AsTextEnt(Tag);
+        tmp.Transform(t);
+        P = tmp.P.Copy();
+        H = tmp.H;
+        Rot = tmp.Rot;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        AsTextEnt(DefaultValue != "" ? DefaultValue : "[" + Tag + "]").Outline(outp, tol);
+    }
+
+    public override void ComputeBounds(BBox b) {
+        AsTextEnt(DefaultValue != "" ? DefaultValue : "[" + Tag + "]").ComputeBounds(b);
+    }
+
+    public override double Distance(P2 p, double tol) {
+        return AsTextEnt(DefaultValue != "" ? DefaultValue : "[" + Tag + "]").Distance(p, tol);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.Insert));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.PutStr("tag", Tag);
+        o.PutStr("prompt", Prompt);
+        o.PutStr("def", DefaultValue);
+        o.Put("p", Entity.PointJson(P));
+        o.PutDouble("h", H);
+        o.PutDouble("rot", Rot);
+        if (Math.Abs(WidthFactor - 1.0) > 1e-6) { o.PutDouble("wf", WidthFactor); }
+        if (Math.Abs(Oblique) > 1e-6) { o.PutDouble("obq", Oblique); }
+        if (GenFlags != 0) { o.PutInt("gen", GenFlags); }
+        if (StyleName != "Standard") { o.PutStr("style", StyleName); }
+        if (Flags != 0) { o.PutInt("flags", Flags); }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Tag|" + Tag);
+        outp.Add("Prompt|" + Prompt);
+        outp.Add("Default|" + DefaultValue);
+        outp.Add("Position|" + P.ToText());
+        outp.Add("Height|" + Geo.Fmt(H));
+    }
+
+    public static AttDefEnt FromJson(JsonValue o) {
+        AttDefEnt e = new AttDefEnt(
+            o.Str("tag", "TAG"), o.Str("prompt", ""), o.Str("def", ""),
+            Entity.ReadPoint(o, "p"), o.Double("h", 2.5)
+        );
+        e.Rot = o.Double("rot", 0.0);
+        e.WidthFactor = o.Double("wf", 1.0);
+        e.Oblique = o.Double("obq", 0.0);
+        e.GenFlags = o.Int("gen", 0);
+        e.StyleName = o.Str("style", "Standard");
+        e.Flags = o.Int("flags", 0);
+        return e;
+    }
+}
+
+public class AttribItem {
+    public string Tag;
+    public string Value;
+    public string FieldExpr = "";
+    public bool Invisible = false;
+    public TextEnt Placement = null;
+
+    public AttribItem(string tag, string val) {
+        Tag = tag;
+        Value = val;
+    }
+
+    public AttribItem Copy() {
+        AttribItem c = new AttribItem(Tag, Value);
+        c.FieldExpr = FieldExpr;
+        c.Invisible = Invisible;
+        if (Placement != null) { c.Placement = (TextEnt)Placement.Clone(); }
+        return c;
+    }
+}
+
+// 外部参照定义（XREF）：从外部 .zcad 或 .dxf 文件链接到当前文档。
+public class XrefDef {
+    public string Name;
+    public string FilePath;
+    public bool Overlay = false;
+    public bool Loaded = true;
+    public string LastError = "";
+
+    public XrefDef(string name, string path, bool overlay) {
+        Name = name;
+        FilePath = path;
+        Overlay = overlay;
+        Loaded = true;
+    }
+
+    public string ResolvePath(string docPath) {
+        if (FilePath == null || FilePath == "") { return ""; }
+        if (File.Exists(FilePath)) { return FilePath; }
+        if (docPath != null && docPath != "") {
+            string dir = System.IO.Path.GetDirectoryName(docPath);
+            if (dir != null && dir != "") {
+                string joined = dir + "/" + FilePath;
+                if (File.Exists(joined)) { return joined; }
+            }
+        }
+        return FilePath;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutStr("path", FilePath);
+        o.PutBool("overlay", Overlay);
+        o.PutBool("loaded", Loaded);
+    }
+
+    public static XrefDef Read(JsonValue o) {
+        XrefDef x = new XrefDef(o.Str("name", "XREF"), o.Str("path", ""), o.Bool("overlay", false));
+        x.Loaded = o.Bool("loaded", true);
+        return x;
+    }
+}
+
+// 块插入：世界坐标 = P + L·(局部坐标 − 基点)，L 是 2×2 线性部分（旋转 + 等比缩放 + 可选镜像）。
+// 直接存矩阵而不是"比例/角度"，嵌套插入与镜像都能精确复合。
+public class InsertEnt : Entity {
+    public BlockDef Def;
+    public P2 P;
+    public double MA;
+    public double MB;
+    public double MC;
+    public double MD;
+    public List<AttribItem> Attribs;
+    public string VisState = "";
+    public string LookupState = "";
+    public List<string> DynNames;
+    public List<double> DynVals;
+    public List<P2> ClipPoly;          // XCLIP 裁剪边界（世界坐标，>=3 点生效）
+    public bool ClipEnabled = false;
+    public bool ClipInverted = false;
+    public bool ClipShowFrame = true;
+    List<Entity> worldCache;
+    int worldVersion = -1;
+    int defVersion = -1;
+    static int depth;          // 嵌套深度保护（损坏文件里块自引用）
+
+    public InsertEnt(BlockDef def, P2 p, double scale, double rotDeg, bool mirrorX) {
+        Def = def;
+        P = p.Copy();
+        double r = Geo.Rad(rotDeg);
+        double xs = mirrorX ? -scale : scale;
+        MA = Math.Cos(r) * xs;
+        MB = -Math.Sin(r) * scale;
+        MC = Math.Sin(r) * xs;
+        MD = Math.Cos(r) * scale;
+        Attribs = new List<AttribItem>();
+        DynNames = new List<string>();
+        DynVals = new List<double>();
+        ClipPoly = new List<P2>();
+        if (def != null && def.VisStates.Count > 0) { VisState = def.VisStates[0].Name; }
+        Layer = "0";
+        Color = 0;
+        SyncAttribs();
+    }
+
+    public override string Kind() { return "insert"; }
+
+    public override Entity Clone() {
+        InsertEnt e = new InsertEnt(Def, P, 1.0, 0.0, false);
+        e.MA = MA; e.MB = MB; e.MC = MC; e.MD = MD;
+        e.VisState = VisState;
+        e.LookupState = LookupState;
+        e.DynNames = new List<string>();
+        e.DynVals = new List<double>();
+        for (int i = 0; i < DynNames.Count && i < DynVals.Count; i = i + 1) {
+            e.DynNames.Add(DynNames[i]);
+            e.DynVals.Add(DynVals[i]);
+        }
+        e.Attribs = new List<AttribItem>();
+        for (int i = 0; i < Attribs.Count; i = i + 1) {
+            e.Attribs.Add(Attribs[i].Copy());
+        }
+        e.ClipPoly = new List<P2>();
+        for (int i = 0; i < ClipPoly.Count; i = i + 1) {
+            e.ClipPoly.Add(ClipPoly[i].Copy());
+        }
+        e.ClipEnabled = ClipEnabled;
+        e.ClipInverted = ClipInverted;
+        e.ClipShowFrame = ClipShowFrame;
+        CopyBaseTo(e);
+        return e;
+    }
+
+    public bool HasClip() { return ClipPoly != null && ClipPoly.Count >= 3; }
+    public bool IsClipActive() { return ClipEnabled && HasClip(); }
+
+    public void SetClipRect(P2 a, P2 b) {
+        if (a == null || b == null) { return; }
+        double x0 = Math.Min(a.X, b.X);
+        double y0 = Math.Min(a.Y, b.Y);
+        double x1 = Math.Max(a.X, b.X);
+        double y1 = Math.Max(a.Y, b.Y);
+        if (x1 - x0 < 1e-6 || y1 - y0 < 1e-6) { return; }
+        ClipPoly = new List<P2>();
+        ClipPoly.Add(new P2(x0, y0));
+        ClipPoly.Add(new P2(x1, y0));
+        ClipPoly.Add(new P2(x1, y1));
+        ClipPoly.Add(new P2(x0, y1));
+        ClipEnabled = true;
+        InvalidateCache();
+    }
+
+    public void SetClipPoly(List<P2> pts) {
+        if (pts == null || pts.Count < 3) { return; }
+        ClipPoly = new List<P2>();
+        for (int i = 0; i < pts.Count; i = i + 1) { ClipPoly.Add(pts[i].Copy()); }
+        ClipEnabled = true;
+        InvalidateCache();
+    }
+
+    public void ClearClip() {
+        ClipPoly = new List<P2>();
+        ClipEnabled = false;
+        ClipInverted = false;
+        InvalidateCache();
+    }
+
+    public bool PointPassesClip(P2 pt) {
+        if (!IsClipActive()) { return true; }
+        bool inside = Geo.PointInPoly(pt, ClipPoly);
+        return ClipInverted ? !inside : inside;
+    }
+
+    public double GetDynVal(string name, double defVal) {
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < DynNames.Count && i < DynVals.Count; i = i + 1) {
+            if (DynNames[i].ToLower() == low) { return DynVals[i]; }
+        }
+        if (Def != null) {
+            DynParam dp = Def.FindDynParam(name);
+            if (dp != null) { return dp.DefaultVal; }
+        }
+        return defVal;
+    }
+
+    public void SetDynVal(string name, double val) {
+        if (name == null || name.Trim() == "") { return; }
+        string nm = name.Trim();
+        if (Def != null) {
+            DynParam dp = Def.FindDynParam(nm);
+            if (dp != null && dp.Kind == DynParam.KindLinear) {
+                if (dp.MinVal > 0.0 && val < dp.MinVal) { val = dp.MinVal; }
+                if (dp.MaxVal > 0.0 && val > dp.MaxVal) { val = dp.MaxVal; }
+            }
+        }
+        string low = nm.ToLower();
+        for (int i = 0; i < DynNames.Count && i < DynVals.Count; i = i + 1) {
+            if (DynNames[i].ToLower() == low) {
+                DynVals[i] = val;
+                InvalidateCache();
+                return;
+            }
+        }
+        DynNames.Add(nm);
+        DynVals.Add(val);
+        InvalidateCache();
+    }
+
+    public bool SetVisState(string state) {
+        if (Def == null || Def.VisStates.Count == 0) { return false; }
+        DynVisibilityState vs = Def.FindVisState(state);
+        if (vs == null) { return false; }
+        VisState = vs.Name;
+        InvalidateCache();
+        return true;
+    }
+
+    public bool ApplyLookup(string paramName, string key) {
+        if (Def == null) { return false; }
+        DynParam dp = Def.FindDynParam(paramName);
+        if (dp == null || dp.Kind != DynParam.KindLookup) { return false; }
+        DynLookupRow row = dp.FindRow(key);
+        if (row == null) { return false; }
+        LookupState = row.Key;
+        for (int i = 0; i < row.Names.Count && i < row.Values.Count; i = i + 1) {
+            if (row.Names[i].ToLower() == "vis" || row.Names[i].ToLower() == "visibility") { continue; }
+            SetDynVal(row.Names[i], row.Values[i]);
+        }
+        InvalidateCache();
+        return true;
+    }
+
+    public void SyncAttribs() {
+        if (Def == null) { return; }
+        for (int i = 0; i < Def.Ents.Count; i = i + 1) {
+            if (Def.Ents[i] is AttDefEnt) {
+                AttDefEnt ad = (AttDefEnt)Def.Ents[i];
+                if (FindAttribIndex(ad.Tag) < 0) {
+                    Attribs.Add(new AttribItem(ad.Tag, ad.DefaultValue));
+                }
+            }
+        }
+    }
+
+    int FindAttribIndex(string tag) {
+        string low = tag.ToLower();
+        for (int i = 0; i < Attribs.Count; i = i + 1) {
+            if (Attribs[i].Tag.ToLower() == low) { return i; }
+        }
+        return -1;
+    }
+
+    public AttribItem FindAttrib(string tag) {
+        int idx = FindAttribIndex(tag);
+        return idx >= 0 ? Attribs[idx] : null;
+    }
+
+    public string GetAttrib(string tag) {
+        int idx = FindAttribIndex(tag);
+        if (idx >= 0) { return Attribs[idx].Value; }
+        if (Def != null) {
+            AttDefEnt ad = Def.FindAttDef(tag);
+            if (ad != null) { return ad.DefaultValue; }
+        }
+        return "";
+    }
+
+    public void SetAttrib(string tag, string val) {
+        int idx = FindAttribIndex(tag);
+        if (idx >= 0) {
+            Attribs[idx].Value = val;
+            if (Attribs[idx].Placement != null) { Attribs[idx].Placement.Text = val; }
+        } else {
+            Attribs.Add(new AttribItem(tag, val));
+        }
+        GeometryChanged();
+    }
+
+    public void SetAttribFull(string tag, string val, bool invisible, TextEnt placement) {
+        int idx = FindAttribIndex(tag);
+        AttribItem item = null;
+        if (idx >= 0) {
+            item = Attribs[idx];
+            item.Value = val;
+        } else {
+            item = new AttribItem(tag, val);
+            Attribs.Add(item);
+        }
+        item.Invisible = invisible;
+        item.Placement = placement != null ? (TextEnt)placement.Clone() : null;
+        if (item.Placement != null) { item.Placement.Text = val; }
+        GeometryChanged();
+    }
+
+    public void InvalidateCache() {
+        worldCache = null;
+        worldVersion = -1;
+        defVersion = -1;
+        GeometryChanged();
+    }
+
+    public double Det() { return MA * MD - MB * MC; }
+    public bool IsMirrored() { return Det() < 0.0; }
+    public double ScaleFactor() { return Math.Sqrt(Math.Abs(Det())); }
+    public double ScaleXMag() { return Math.Sqrt(MA * MA + MC * MC); }
+    public double ScaleYMag() { return Math.Sqrt(MB * MB + MD * MD); }
+
+    // 旋转角（度）：镜像时按 DXF 约定 x 比例取负。
+    public double RotationDeg() {
+        if (IsMirrored()) { return Geo.NormDeg(Geo.Deg(Math.Atan2(-MC, -MA))); }
+        return Geo.NormDeg(Geo.Deg(Math.Atan2(MC, MA)));
+    }
+
+    // 局部（块）坐标 → 世界坐标的变换。
+    public Xform WorldXform() {
+        Xform t = new Xform();
+        t.A = MA; t.B = MB; t.C = MC; t.D = MD;
+        t.E = P.X - (MA * Def.Base.X + MB * Def.Base.Y);
+        t.F = P.Y - (MC * Def.Base.X + MD * Def.Base.Y);
+        return t;
+    }
+
+    public P2 WorldToLocal(P2 w) {
+        double det = Det();
+        if (Math.Abs(det) < 1e-12 || Def == null) { return w.Copy(); }
+        double dx = w.X - P.X;
+        double dy = w.Y - P.Y;
+        return new P2(
+            Def.Base.X + (MD * dx - MB * dy) / det,
+            Def.Base.Y + (-MC * dx + MA * dy) / det
+        );
+    }
+
+    public P2 DynGripWorld(DynParam dp) {
+        if (dp == null || Def == null) { return P.Copy(); }
+        P2 loc = dp.AxisPt;
+        if (dp.Kind == DynParam.KindLinear) {
+            double dx = dp.AxisPt.X - dp.BasePt.X;
+            double dy = dp.AxisPt.Y - dp.BasePt.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len > 1e-9) {
+                double val = GetDynVal(dp.Name, dp.DefaultVal);
+                loc = new P2(dp.BasePt.X + dx / len * val, dp.BasePt.Y + dy / len * val);
+            }
+        } else if (dp.Kind == DynParam.KindFlip) {
+            loc = new P2((dp.BasePt.X + dp.AxisPt.X) * 0.5, (dp.BasePt.Y + dp.AxisPt.Y) * 0.5);
+        }
+        return WorldXform().Apply(loc);
+    }
+
+    protected override void DoTransform(Xform t) {
+        P = t.Apply(P);
+        double a = t.A * MA + t.B * MC;
+        double b = t.A * MB + t.B * MD;
+        double c = t.C * MA + t.D * MC;
+        double d = t.C * MB + t.D * MD;
+        MA = a; MB = b; MC = c; MD = d;
+        for (int i = 0; i < Attribs.Count; i = i + 1) {
+            if (Attribs[i].Placement != null) { Attribs[i].Placement.Transform(t); }
+        }
+        for (int i = 0; i < ClipPoly.Count; i = i + 1) {
+            ClipPoly[i] = t.Apply(ClipPoly[i]);
+        }
+    }
+
+    static bool ClipKeepCurveIntact(List<List<P2>> orig, List<List<P2>> runs) {
+        if (orig.Count == 0 || orig.Count != runs.Count) { return false; }
+        for (int i = 0; i < orig.Count; i = i + 1) {
+            List<P2> o = orig[i];
+            List<P2> r = runs[i];
+            if (o.Count != r.Count || o.Count < 2) { return false; }
+            if (o[0].DistTo(r[0]) > 1e-4 || o[o.Count - 1].DistTo(r[r.Count - 1]) > 1e-4) { return false; }
+        }
+        return true;
+    }
+
+    static void ClipPolygonLoop(List<P2> loop, List<P2> clipPoly, bool invert, List<List<P2>> outLoops) {
+        if (loop == null || loop.Count < 3 || clipPoly == null || clipPoly.Count < 3) { return; }
+        if (!invert && Geo.IsConvexPoly(clipPoly)) {
+            List<P2> cl = Geo.ClipPolyToConvex(loop, clipPoly);
+            if (cl.Count >= 3) { outLoops.Add(cl); }
+            return;
+        }
+        PolyEnt a = new PolyEnt(loop, true);
+        PolyEnt b = new PolyEnt(clipPoly, true);
+        List<PolyEnt> res = Manufacturing.Boolean(a, b, invert ? Manufacturing.BoolSubtract : Manufacturing.BoolIntersect);
+        for (int i = 0; i < res.Count; i = i + 1) {
+            if (res[i].Pts.Count >= 3) { outLoops.Add(res[i].Pts); }
+        }
+    }
+
+    static bool LoopHasInteriorHole(List<PolyEnt> loops, out double splitX) {
+        splitX = 0.0;
+        if (loops.Count < 2) { return false; }
+        for (int i = 0; i < loops.Count; i = i + 1) {
+            BBox bi = loops[i].Bounds();
+            for (int j = 0; j < loops.Count; j = j + 1) {
+                if (i == j) { continue; }
+                BBox bj = loops[j].Bounds();
+                if (!bi.Overlaps(bj)) { continue; }
+                if (loops[j].Area() >= loops[i].Area() - 1e-6) { continue; }
+                P2 probe = new P2((bj.MinX + bj.MaxX) * 0.5, (bj.MinY + bj.MaxY) * 0.5);
+                if (!Manufacturing.ContourContains(loops[j], probe) && loops[j].Pts.Count > 0) {
+                    probe = loops[j].Pts[0];
+                }
+                if (Manufacturing.ContourContains(loops[i], probe)) {
+                    splitX = (bj.MinX + bj.MaxX) * 0.5;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static void ClipWorldEntity(Entity src, List<P2> poly, BBox polyBox, bool invert, List<Entity> outp, int clipDepth) {
+        if (src == null || clipDepth > 12) { return; }
+        BBox sb = src.Bounds();
+        if (!sb.Empty && !sb.Overlaps(polyBox)) {
+            if (invert) { outp.Add(src); }
+            return;
+        }
+        if (src is InsertEnt) {
+            List<Entity> sub = ((InsertEnt)src).World();
+            for (int i = 0; i < sub.Count; i = i + 1) {
+                InsertEnt.ClipWorldEntity(sub[i], poly, polyBox, invert, outp, clipDepth + 1);
+            }
+            return;
+        }
+        if (src is LineEnt) {
+            LineEnt ln = (LineEnt)src;
+            List<P2> s0 = new List<P2>();
+            List<P2> s1 = new List<P2>();
+            Geo.ClipSegmentToPoly(ln.A, ln.B, poly, invert, s0, s1);
+            for (int i = 0; i < s0.Count; i = i + 1) {
+                LineEnt nl = new LineEnt(s0[i], s1[i]);
+                src.CopyStyleTo(nl);
+                outp.Add(nl);
+            }
+            return;
+        }
+        if (src is PolyEnt || src is CircleEnt || src is ArcEnt || src is EllipseEnt || src is SplineEnt) {
+            double diag = sb.Empty ? 10.0 : Math.Sqrt((sb.MaxX - sb.MinX) * (sb.MaxX - sb.MinX) + (sb.MaxY - sb.MinY) * (sb.MaxY - sb.MinY));
+            double tol = Math.Max(0.02, Math.Min(0.4, diag * 0.002));
+            List<List<P2>> orig = new List<List<P2>>();
+            src.Outline(orig, tol);
+            List<List<P2>> runs = new List<List<P2>>();
+            for (int i = 0; i < orig.Count; i = i + 1) {
+                Geo.ClipPolylineToPoly(orig[i], poly, invert, runs);
+            }
+            if (runs.Count == 0 && !(src is PolyEnt && ((PolyEnt)src).HasVariableWidth())) { return; }
+            if (runs.Count > 0 && InsertEnt.ClipKeepCurveIntact(orig, runs)) {
+                outp.Add(src);
+                return;
+            }
+            if (src is PolyEnt && ((PolyEnt)src).HasVariableWidth()) {
+                List<List<P2>> ribbons = ((PolyEnt)src).WidthRibbonLoops(tol);
+                for (int ri = 0; ri < ribbons.Count; ri = ri + 1) {
+                    List<List<P2>> cRibs = new List<List<P2>>();
+                    InsertEnt.ClipPolygonLoop(ribbons[ri], poly, invert, cRibs);
+                    for (int ci = 0; ci < cRibs.Count; ci = ci + 1) {
+                        List<List<P2>> oneLoop = new List<List<P2>>();
+                        oneLoop.Add(cRibs[ci]);
+                        HatchEnt nh = new HatchEnt(oneLoop, "SOLID", 1.0, 0.0);
+                        src.CopyStyleTo(nh);
+                        outp.Add(nh);
+                    }
+                }
+                return;
+            }
+            double srcGw = src is PolyEnt ? ((PolyEnt)src).GlobalWidth : 0.0;
+            for (int i = 0; i < runs.Count; i = i + 1) {
+                List<P2> run = runs[i];
+                if (run.Count < 2) { continue; }
+                bool closed = run.Count >= 4 && run[0].DistTo(run[run.Count - 1]) < 1e-5;
+                List<P2> pts = new List<P2>();
+                int cnt = closed ? run.Count - 1 : run.Count;
+                for (int k = 0; k < cnt; k = k + 1) { pts.Add(run[k]); }
+                PolyEnt np = new PolyEnt(pts, closed);
+                if (srcGw > 0.0) { np.GlobalWidth = srcGw; }
+                src.CopyStyleTo(np);
+                outp.Add(np);
+            }
+            return;
+        }
+        if (src is HatchEnt) {
+            HatchEnt hh = (HatchEnt)src;
+            if (!hh.IsSolid()) {
+                List<double> segs = hh.PatternSegments();
+                List<P2> s0 = new List<P2>();
+                List<P2> s1 = new List<P2>();
+                for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                    s0.Clear(); s1.Clear();
+                    Geo.ClipSegmentToPoly(new P2(segs[k], segs[k + 1]), new P2(segs[k + 2], segs[k + 3]), poly, invert, s0, s1);
+                    for (int ci = 0; ci < s0.Count; ci = ci + 1) {
+                        LineEnt nl = new LineEnt(s0[ci], s1[ci]);
+                        src.CopyStyleTo(nl);
+                        outp.Add(nl);
+                    }
+                }
+                return;
+            }
+            List<List<P2>> eff = hh.EffectiveLoops();
+            List<List<P2>> cLoops = new List<List<P2>>();
+            for (int li = 0; li < eff.Count; li = li + 1) {
+                InsertEnt.ClipPolygonLoop(eff[li], poly, invert, cLoops);
+            }
+            if (cLoops.Count > 0) {
+                HatchEnt nh = new HatchEnt(cLoops, "SOLID", hh.Scale, hh.Angle);
+                nh.HatchStyle = hh.HatchStyle;
+                src.CopyStyleTo(nh);
+                outp.Add(nh);
+            }
+            return;
+        }
+        if (src is WipeoutEnt) {
+            WipeoutEnt wo = (WipeoutEnt)src;
+            if (wo.Pts.Count < 3) { return; }
+            if (!invert && Geo.IsConvexPoly(poly)) {
+                List<P2> cw = Geo.ClipPolyToConvex(wo.Pts, poly);
+                if (cw.Count >= 3) {
+                    WipeoutEnt nw = new WipeoutEnt(cw, wo.ShowFrame);
+                    src.CopyStyleTo(nw);
+                    outp.Add(nw);
+                }
+                return;
+            }
+            PolyEnt woPoly = new PolyEnt(wo.Pts, true);
+            PolyEnt clipP = new PolyEnt(poly, true);
+            List<PolyEnt> wRes = Manufacturing.Boolean(woPoly, clipP, invert ? Manufacturing.BoolSubtract : Manufacturing.BoolIntersect);
+            double splitX = 0.0;
+            if (invert && InsertEnt.LoopHasInteriorHole(wRes, out splitX)) {
+                BBox wb = woPoly.Bounds();
+                PolyEnt[] halves = new PolyEnt[] {
+                    PolyEnt.Rect(new P2(wb.MinX - 1.0, wb.MinY - 1.0), new P2(splitX, wb.MaxY + 1.0)),
+                    PolyEnt.Rect(new P2(splitX, wb.MinY - 1.0), new P2(wb.MaxX + 1.0, wb.MaxY + 1.0))
+                };
+                for (int hi = 0; hi < 2; hi = hi + 1) {
+                    List<PolyEnt> hPart = Manufacturing.Boolean(woPoly, halves[hi], Manufacturing.BoolIntersect);
+                    for (int pi = 0; pi < hPart.Count; pi = pi + 1) {
+                        List<PolyEnt> hSub = Manufacturing.Boolean(hPart[pi], clipP, Manufacturing.BoolSubtract);
+                        for (int si = 0; si < hSub.Count; si = si + 1) {
+                            if (hSub[si].Pts.Count >= 3) {
+                                WipeoutEnt nw = new WipeoutEnt(hSub[si].Pts, false);
+                                src.CopyStyleTo(nw);
+                                outp.Add(nw);
+                            }
+                        }
+                    }
+                }
+                if (wo.ShowFrame) {
+                    List<P2> border = new List<P2>();
+                    for (int k = 0; k < wo.Pts.Count; k = k + 1) { border.Add(wo.Pts[k]); }
+                    border.Add(wo.Pts[0]);
+                    List<List<P2>> fRuns = new List<List<P2>>();
+                    Geo.ClipPolylineToPoly(border, poly, invert, fRuns);
+                    for (int fi = 0; fi < fRuns.Count; fi = fi + 1) {
+                        if (fRuns[fi].Count >= 2) {
+                            PolyEnt fp = new PolyEnt(fRuns[fi], false);
+                            src.CopyStyleTo(fp);
+                            outp.Add(fp);
+                        }
+                    }
+                }
+            } else {
+                for (int wi = 0; wi < wRes.Count; wi = wi + 1) {
+                    if (wRes[wi].Pts.Count >= 3) {
+                        WipeoutEnt nw = new WipeoutEnt(wRes[wi].Pts, wo.ShowFrame);
+                        src.CopyStyleTo(nw);
+                        outp.Add(nw);
+                    }
+                }
+            }
+            return;
+        }
+        if (src is ImageEnt && !invert) {
+            ImageEnt im = (ImageEnt)src;
+            if (im.W > 1e-9 && im.H > 1e-9) {
+                List<P2> bw = im.BoundaryWorld();
+                List<List<P2>> cImgs = new List<List<P2>>();
+                InsertEnt.ClipPolygonLoop(bw, poly, false, cImgs);
+                double rad = Geo.Rad(im.Rot);
+                double ca = Math.Cos(rad);
+                double sa = Math.Sin(rad);
+                for (int ciIdx = 0; ciIdx < cImgs.Count; ciIdx = ciIdx + 1) {
+                    List<P2> ci = cImgs[ciIdx];
+                    if (ci.Count < 3) { continue; }
+                    ImageEnt ni = (ImageEnt)im.Clone();
+                    ni.ClipPts.Clear();
+                    for (int k = 0; k < ci.Count; k = k + 1) {
+                        double dx = ci[k].X - im.P.X;
+                        double dy = ci[k].Y - im.P.Y;
+                        double lx = dx * ca + dy * sa;
+                        double ly = -dx * sa + dy * ca;
+                        ni.ClipPts.Add(new P2(lx / im.W, ly / im.H));
+                    }
+                    ni.Clipped = true;
+                    ni.GeometryChanged();
+                    outp.Add(ni);
+                }
+                return;
+            }
+        }
+        // 文字、标注、点等按锚点/外包中心判定是否在裁剪区内
+        P2 probe = sb.Empty ? new P2(0.0, 0.0) : new P2((sb.MinX + sb.MaxX) * 0.5, (sb.MinY + sb.MaxY) * 0.5);
+        if (src is PointEnt) { probe = ((PointEnt)src).P; }
+        bool inside = Geo.PointInPoly(probe, poly);
+        if (invert ? !inside : inside) { outp.Add(src); }
+    }
+
+    static EllipseEnt MapCircleToEllipse(P2 center, double r, double a0Deg, double sweepDeg, bool isFull, Xform t, Entity styleSrc) {
+        P2 c2 = t.Apply(center);
+        double ux = t.A * r;
+        double uy = t.C * r;
+        double vx = t.B * r;
+        double vy = t.D * r;
+        double uu = ux * ux + uy * uy;
+        double vv = vx * vx + vy * vy;
+        double uv = ux * vx + uy * vy;
+        double phi = 0.5 * Math.Atan2(2.0 * uv, uu - vv);
+        double cs = Math.Cos(phi);
+        double sn = Math.Sin(phi);
+        double ax1x = ux * cs + vx * sn;
+        double ax1y = uy * cs + vy * sn;
+        double ax2x = -ux * sn + vx * cs;
+        double ax2y = -uy * sn + vy * cs;
+        double len1 = Math.Sqrt(ax1x * ax1x + ax1y * ax1y);
+        double len2 = Math.Sqrt(ax2x * ax2x + ax2y * ax2y);
+        double majX = ax1x;
+        double majY = ax1y;
+        double minX = ax2x;
+        double minY = ax2y;
+        double majLen = len1;
+        double minLen = len2;
+        double phiUse = phi;
+        if (len2 > len1) {
+            majX = ax2x; majY = ax2y;
+            minX = -ax1x; minY = -ax1y;
+            majLen = len2; minLen = len1;
+            phiUse = phi + Math.PI * 0.5;
+        }
+        if (majLen < 1e-12) { majLen = 1e-12; }
+        double ratio = Math.Max(1e-6, minLen / majLen);
+        double p0 = 0.0;
+        double p1 = Math.PI * 2.0;
+        if (!isFull) {
+            double twopi = Math.PI * 2.0;
+            double cross = majX * minY - majY * minX;
+            double r0 = Geo.Rad(a0Deg) - phiUse;
+            double sw = Geo.Rad(sweepDeg);
+            double n0 = cross >= 0.0 ? r0 : -(r0 + sw);
+            while (n0 < 0.0) { n0 = n0 + twopi; }
+            while (n0 >= twopi) { n0 = n0 - twopi; }
+            p0 = n0;
+            p1 = n0 + sw;
+        }
+        EllipseEnt el = new EllipseEnt(c2, new P2(majX, majY), ratio, p0, p1);
+        styleSrc.CopyStyleTo(el);
+        return el;
+    }
+
+    static P2 StretchLocalPt(P2 pt, P2 basePt, double ux, double uy, double baseLen, double delta) {
+        double proj = (pt.X - basePt.X) * ux + (pt.Y - basePt.Y) * uy;
+        if (proj >= baseLen * 0.5 - 1e-6) {
+            return new P2(pt.X + ux * delta, pt.Y + uy * delta);
+        }
+        return pt;
+    }
+
+    static void ApplyDynStretch(Entity c, DynParam dp, double val) {
+        double dx = dp.AxisPt.X - dp.BasePt.X;
+        double dy = dp.AxisPt.Y - dp.BasePt.Y;
+        double baseLen = Math.Sqrt(dx * dx + dy * dy);
+        if (baseLen < 1e-9) { return; }
+        double delta = val - dp.DefaultVal;
+        if (Math.Abs(delta) < 1e-9) { return; }
+        double ux = dx / baseLen;
+        double uy = dy / baseLen;
+        if (c is LineEnt) {
+            LineEnt l = (LineEnt)c;
+            l.A = InsertEnt.StretchLocalPt(l.A, dp.BasePt, ux, uy, baseLen, delta);
+            l.B = InsertEnt.StretchLocalPt(l.B, dp.BasePt, ux, uy, baseLen, delta);
+            l.GeometryChanged();
+        } else if (c is PolyEnt) {
+            PolyEnt pl = (PolyEnt)c;
+            for (int i = 0; i < pl.Pts.Count; i = i + 1) {
+                pl.Pts[i] = InsertEnt.StretchLocalPt(pl.Pts[i], dp.BasePt, ux, uy, baseLen, delta);
+            }
+            pl.GeometryChanged();
+        } else if (c is CircleEnt) {
+            CircleEnt ci = (CircleEnt)c;
+            ci.C = InsertEnt.StretchLocalPt(ci.C, dp.BasePt, ux, uy, baseLen, delta);
+            ci.GeometryChanged();
+        } else if (c is ArcEnt) {
+            ArcEnt a = (ArcEnt)c;
+            a.C = InsertEnt.StretchLocalPt(a.C, dp.BasePt, ux, uy, baseLen, delta);
+            a.GeometryChanged();
+        } else if (c is TextEnt) {
+            TextEnt te = (TextEnt)c;
+            te.P = InsertEnt.StretchLocalPt(te.P, dp.BasePt, ux, uy, baseLen, delta);
+            te.GeometryChanged();
+        } else if (c is MTextEnt) {
+            MTextEnt mt = (MTextEnt)c;
+            mt.P = InsertEnt.StretchLocalPt(mt.P, dp.BasePt, ux, uy, baseLen, delta);
+            mt.GeometryChanged();
+        }
+    }
+
+    // 块内图元变换到世界坐标后的副本（按版本缓存）。
+    public List<Entity> World() {
+        if (worldCache != null && worldVersion == Version && Def != null && defVersion == Def.Version) { return worldCache; }
+        List<Entity> outp = new List<Entity>();
+        if (Def != null && InsertEnt.depth < 16) {
+            InsertEnt.depth = InsertEnt.depth + 1;
+            Xform t = WorldXform();
+            bool uniform = t.IsUniform();
+            DynVisibilityState vis = VisState != "" ? Def.FindVisState(VisState) : null;
+            bool hasDyn = Def.DynParams.Count > 0;
+            Dictionary<string, bool> seenTags = new Dictionary<string, bool>();
+            for (int i = 0; i < Def.Ents.Count; i = i + 1) {
+                if (vis != null && vis.IsHidden(i)) { continue; }
+                Entity src = Def.Ents[i];
+                if (src is AttDefEnt) {
+                    AttDefEnt ad = (AttDefEnt)src;
+                    string tagLow = ad.Tag.ToLower();
+                    if (!seenTags.ContainsKey(tagLow)) { seenTags.Add(tagLow, true); }
+                    AttribItem ai = FindAttrib(ad.Tag);
+                    if (ad.IsInvisible() || (ai != null && ai.Invisible)) { continue; }
+                    string val = ad.IsConstant() ? ad.DefaultValue : (ai != null ? ai.Value : ad.DefaultValue);
+                    if (ai != null && ai.Placement != null) {
+                        TextEnt te = (TextEnt)ai.Placement.Clone();
+                        te.Text = val;
+                        outp.Add(te);
+                    } else {
+                        TextEnt te = ad.AsTextEnt(val);
+                        te.Transform(t);
+                        outp.Add(te);
+                    }
+                    continue;
+                }
+                Entity dynSrc = src;
+                if (hasDyn) {
+                    dynSrc = src.Clone();
+                    for (int pi = 0; pi < Def.DynParams.Count; pi = pi + 1) {
+                        DynParam dp = Def.DynParams[pi];
+                        if (!dp.TargetsEntity(i)) { continue; }
+                        double dv = GetDynVal(dp.Name, dp.DefaultVal);
+                        if (dp.Kind == DynParam.KindLinear) {
+                            InsertEnt.ApplyDynStretch(dynSrc, dp, dv);
+                        } else if (dp.Kind == DynParam.KindFlip && dv >= 0.5) {
+                            dynSrc.Transform(Xform.Mirror(dp.BasePt, dp.AxisPt));
+                        }
+                    }
+                }
+                if (!uniform && dynSrc is CircleEnt) {
+                    CircleEnt ci = (CircleEnt)dynSrc;
+                    outp.Add(InsertEnt.MapCircleToEllipse(ci.C, ci.R, 0.0, 360.0, true, t, ci));
+                    continue;
+                }
+                if (!uniform && dynSrc is ArcEnt) {
+                    ArcEnt ar = (ArcEnt)dynSrc;
+                    outp.Add(InsertEnt.MapCircleToEllipse(ar.C, ar.R, ar.A0, ar.Sweep(), false, t, ar));
+                    continue;
+                }
+                if (!uniform && dynSrc is PolyEnt) {
+                    PolyEnt pl = (PolyEnt)dynSrc;
+                    bool hasWidth = pl.HasVariableWidth() || pl.GlobalWidth > 1e-6;
+                    if (pl.HasArcs() || hasWidth) {
+                        if (hasWidth) {
+                            List<List<P2>> ribbons = pl.WidthRibbonLoops(0.05);
+                            for (int ri = 0; ri < ribbons.Count; ri = ri + 1) {
+                                List<P2> lp = ribbons[ri];
+                                List<P2> nlp = new List<P2>();
+                                for (int pi = 0; pi < lp.Count; pi = pi + 1) { nlp.Add(t.Apply(lp[pi])); }
+                                List<List<P2>> oneLoop = new List<List<P2>>();
+                                oneLoop.Add(nlp);
+                                HatchEnt he = new HatchEnt(oneLoop, "SOLID", 1.0, 0.0);
+                                pl.CopyStyleTo(he);
+                                outp.Add(he);
+                            }
+                        }
+                        int pn = pl.Pts.Count;
+                        int segN = pl.Closed ? pn : pn - 1;
+                        for (int si = 0; si < segN; si = si + 1) {
+                            if (hasWidth && (pl.StartWidthAt(si) > 1e-9 || pl.EndWidthAt(si) > 1e-9)) { continue; }
+                            Prim pr = Kernel.BulgePrim(pl.Pts[si], pl.Pts[(si + 1) % pn], pl.BulgeAt(si));
+                            if (pr.IsArc) {
+                                outp.Add(InsertEnt.MapCircleToEllipse(pr.C, pr.R, pr.A0, pr.Sweep, false, t, pl));
+                            } else {
+                                LineEnt ln = new LineEnt(t.Apply(pr.A), t.Apply(pr.B));
+                                pl.CopyStyleTo(ln);
+                                outp.Add(ln);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                Entity c = hasDyn ? dynSrc : dynSrc.Clone();
+                c.Transform(t);
+                outp.Add(c);
+            }
+            for (int i = 0; i < Attribs.Count; i = i + 1) {
+                AttribItem ai = Attribs[i];
+                if (ai.Invisible || ai.Placement == null) { continue; }
+                if (seenTags.ContainsKey(ai.Tag.ToLower())) { continue; }
+                TextEnt te = (TextEnt)ai.Placement.Clone();
+                te.Text = ai.Value;
+                outp.Add(te);
+            }
+            InsertEnt.depth = InsertEnt.depth - 1;
+        }
+        if (IsClipActive()) {
+            BBox polyBox = new BBox();
+            for (int i = 0; i < ClipPoly.Count; i = i + 1) { polyBox.AddPoint(ClipPoly[i]); }
+            List<Entity> clipped = new List<Entity>();
+            for (int i = 0; i < outp.Count; i = i + 1) {
+                InsertEnt.ClipWorldEntity(outp[i], ClipPoly, polyBox, ClipInverted, clipped, 0);
+            }
+            if (ClipShowFrame) {
+                PolyEnt frame = new PolyEnt(ClipPoly, true);
+                frame.Layer = "0";
+                frame.Color = 0;
+                clipped.Add(frame);
+            }
+            outp = clipped;
+        }
+        worldCache = outp;
+        worldVersion = Version;
+        defVersion = Def != null ? Def.Version : -1;
+        return outp;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        List<Entity> w = World();
+        for (int i = 0; i < w.Count; i = i + 1) { w[i].Outline(outp, tol); }
+    }
+
+    public override void ComputeBounds(BBox b) {
+        List<Entity> w = World();
+        for (int i = 0; i < w.Count; i = i + 1) { b.AddBox(w[i].Bounds()); }
+        if (b.Empty) { b.AddPoint(P); }
+    }
+
+    public override double Distance(P2 p, double tol) {
+        double best = p.DistTo(P);
+        List<Entity> w = World();
+        for (int i = 0; i < w.Count; i = i + 1) {
+            if (!w[i].Bounds().Inflate(best).Contains(p.X, p.Y)) { continue; }
+            double d = w[i].Distance(p, tol);
+            if (d < best) { best = d; }
+        }
+        return best;
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.Insert));
+        List<Entity> w = World();
+        for (int i = 0; i < w.Count && outp.Count < 2000; i = i + 1) { w[i].SnapPoints(outp); }
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.PutStr("block", Def.Name);
+        o.Put("p", Entity.PointJson(P));
+        JsonValue m = JsonValue.NewArray();
+        m.AppendDouble(MA); m.AppendDouble(MB); m.AppendDouble(MC); m.AppendDouble(MD);
+        o.Put("m", m);
+        if (Attribs.Count > 0) {
+            JsonValue aa = JsonValue.NewArray();
+            for (int i = 0; i < Attribs.Count; i = i + 1) {
+                JsonValue ao = JsonValue.NewObject();
+                ao.PutStr("tag", Attribs[i].Tag);
+                ao.PutStr("val", Attribs[i].Value);
+                if (Attribs[i].FieldExpr != "") { ao.PutStr("f", Attribs[i].FieldExpr); }
+                aa.Append(ao);
+            }
+            o.Put("attribs", aa);
+        }
+        if (VisState != "") { o.PutStr("vis", VisState); }
+        if (LookupState != "") { o.PutStr("lookup", LookupState); }
+        if (DynNames.Count > 0) {
+            JsonValue da = JsonValue.NewArray();
+            for (int i = 0; i < DynNames.Count && i < DynVals.Count; i = i + 1) {
+                JsonValue dv = JsonValue.NewObject();
+                dv.PutStr("n", DynNames[i]);
+                dv.PutDouble("v", DynVals[i]);
+                da.Append(dv);
+            }
+            o.Put("dyn", da);
+        }
+        if (HasClip()) {
+            JsonValue co = JsonValue.NewObject();
+            JsonValue cp = JsonValue.NewArray();
+            for (int i = 0; i < ClipPoly.Count; i = i + 1) { cp.Append(Entity.PointJson(ClipPoly[i])); }
+            co.Put("pts", cp);
+            co.PutBool("on", ClipEnabled);
+            co.PutBool("inv", ClipInverted);
+            co.PutBool("frame", ClipShowFrame);
+            o.Put("clip", co);
+        }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Block|" + Def.Name);
+        outp.Add("Position|" + P.ToText());
+        outp.Add("Scale|" + Geo.Fmt(ScaleFactor()));
+        outp.Add("Rotation|" + Geo.FmtPrec(RotationDeg(), 2) + "°");
+        if (IsMirrored()) { outp.Add("Mirrored|Yes"); }
+        if (HasClip()) {
+            string cst = ClipEnabled ? (ClipInverted ? "On, Inverted" : "On") : "Off";
+            outp.Add("XClip|" + cst + " (" + Convert.ToString(ClipPoly.Count) + " pts)");
+        }
+        if (VisState != "") { outp.Add("Visibility|" + VisState); }
+        if (LookupState != "") { outp.Add("Lookup|" + LookupState); }
+        for (int i = 0; i < DynNames.Count && i < DynVals.Count; i = i + 1) {
+            outp.Add("Dyn " + DynNames[i] + "|" + Geo.FmtPrec(DynVals[i], 3));
+        }
+        for (int i = 0; i < Attribs.Count; i = i + 1) {
+            outp.Add("Attrib " + Attribs[i].Tag + "|" + Attribs[i].Value);
+        }
+    }
+
+    public static InsertEnt FromJson(JsonValue o, BlockDef def) {
+        InsertEnt e = new InsertEnt(def, Entity.ReadPoint(o, "p"), 1.0, 0.0, false);
+        JsonValue m = o.Get("m");
+        if (m != null && m.IsArray() && m.Count() == 4) {
+            JsonValue a = m.At(0); JsonValue b = m.At(1); JsonValue c = m.At(2); JsonValue d = m.At(3);
+            if (a != null && b != null && c != null && d != null) {
+                e.MA = a.AsDouble(1.0); e.MB = b.AsDouble(0.0); e.MC = c.AsDouble(0.0); e.MD = d.AsDouble(1.0);
+            }
+        }
+        JsonValue aa = o.Get("attribs");
+        if (aa != null && aa.IsArray()) {
+            for (int i = 0; i < aa.Count(); i = i + 1) {
+                JsonValue ao = aa.At(i);
+                if (ao != null && ao.IsObject()) {
+                    string tg = ao.Str("tag", "");
+                    e.SetAttrib(tg, ao.Str("val", ""));
+                    string fe = ao.Str("f", "");
+                    if (fe != "") {
+                        for (int ai = 0; ai < e.Attribs.Count; ai = ai + 1) {
+                            if (e.Attribs[ai].Tag.ToUpper() == tg.ToUpper()) { e.Attribs[ai].FieldExpr = fe; break; }
+                        }
+                    }
+                }
+            }
+        }
+        string vs = o.Str("vis", "");
+        if (vs != "") { e.VisState = vs; }
+        e.LookupState = o.Str("lookup", "");
+        JsonValue da = o.Get("dyn");
+        if (da != null && da.IsArray()) {
+            for (int i = 0; i < da.Count(); i = i + 1) {
+                JsonValue dv = da.At(i);
+                if (dv != null && dv.IsObject()) {
+                    e.SetDynVal(dv.Str("n", ""), dv.Double("v", 0.0));
+                }
+            }
+        }
+        JsonValue co = o.Get("clip");
+        if (co != null && co.IsObject()) {
+            JsonValue cp = co.Get("pts");
+            if (cp != null && cp.IsArray() && cp.Count() >= 3) {
+                List<P2> cpts = new List<P2>();
+                for (int i = 0; i < cp.Count(); i = i + 1) {
+                    JsonValue pv = cp.At(i);
+                    if (pv != null && pv.IsArray() && pv.Count() >= 2) {
+                        JsonValue x = pv.At(0); JsonValue y = pv.At(1);
+                        if (x != null && y != null) { cpts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0))); }
+                    }
+                }
+                e.ClipPoly = cpts;
+                e.ClipEnabled = co.Bool("on", true);
+                e.ClipInverted = co.Bool("inv", false);
+                e.ClipShowFrame = co.Bool("frame", true);
+            }
+        }
+        return e;
+    }
+}

@@ -1,0 +1,107 @@
+redraw full
+wait 4400
+redraw full
+clickid AssistButton
+wait 340
+clickid RoundCheck
+wait 350
+clickid IssueNext
+wait 315
+clickid MoveFirst
+wait 315
+clickid MoveSearch
+wait 315
+clickid MoveNext
+wait 315
+clickid MoveAdd
+wait 315
+clickid IssueListToggle
+wait 315
+dump tree selected.json
+clickid MoveRemove
+wait 315
+dump tree removed.json
+clickid MoveFirst
+wait 315
+clickid MoveSearch
+wait 315
+clickid MoveNext
+wait 315
+clickid MoveAdd
+wait 315
+clickid IssueNext
+wait 315
+clickid MoveFirst
+wait 315
+dump tree second.json
+clickid MoveAdd
+wait 315
+dump tree pair.json
+clickid MoveGroup
+wait 315
+dump tree preview.json
+redraw full
+dump pixels preview.raw
+clickid MoveBack
+wait 315
+clickid MoveClear
+wait 315
+dump tree cleared.json
+clickid MoveFirst
+wait 315
+clickid MoveAdd
+wait 315
+clickid RoundLimit
+wait 315
+keydown 65 1
+keyup 65 1
+type 1.0
+wait 340
+dump tree edited.json
+char 13
+wait 370
+clickid IssueNext
+wait 340
+clickid MoveFirst
+wait 340
+clickid MoveSearch
+wait 340
+clickid MoveNext
+wait 340
+clickid MoveAdd
+wait 340
+clickid IssueNext
+wait 340
+clickid MoveFirst
+wait 340
+clickid MoveAdd
+wait 340
+clickid MoveGroup
+wait 340
+dump tree final.json
+redraw full
+dump pixels final.raw
+clickid MoveConfirm
+wait 400
+dump tree confirmed.json
+clickid RoundBack
+wait 310
+clickid UndoButton
+wait 350
+clickid RoundCheck
+wait 350
+dump tree undo.json
+clickid RoundBack
+wait 300
+clickid RedoButton
+wait 350
+clickid RoundCheck
+wait 350
+dump tree redo.json
+clickid RoundBack
+wait 300
+clickid CmdInput
+type autosavenow
+char 13
+wait 1200
+quit

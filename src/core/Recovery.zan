@@ -1,0 +1,317 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// 一个可恢复的会话：异常退出（没有正常收尾）时留下的自动保存。
+public class OrphanSession {
+    public string LockPath;
+    public string AutosavePath;
+    public string OriginalPath;   // 自动保存对应的图纸文件（未保存过时为空）
+    public long SavedAt;          // Unix 秒
+}
+
+// 自动保存与崩溃恢复。每个运行中的进程在 <dir> 下有：
+//   session-<id>.json   会话锁 + 心跳（每次自动保存时刷新）
+//   autosave-<id>.zcad  最近一次自动保存
+// 正常退出时两者都删除；启动时发现心跳超时、且有自动保存的会话即为异常退出，可恢复。
+public class Recovery {
+    public string Dir;
+    public string Id;
+    public long StaleSeconds = 180;
+    long lastSaveRev = -1;
+    Dictionary<int, long> slotSaveRevs;
+    int maxSlotSeen = 0;
+
+    public Recovery(string dir) {
+        Dir = dir;
+        Id = Convert.ToString(Environment.ProcessId) + "-" + Convert.ToString(DateTime.UtcNow().ToUnixMilliseconds() % 100000000);
+        slotSaveRevs = new Dictionary<int, long>();
+    }
+
+    public string LockPath() { return Dir + "/session-" + Id + ".json"; }
+    public string AutosavePath() { return Dir + "/autosave-" + Id + ".zcad"; }
+    public string AutosaveSlotPath(int slotIdx) {
+        return Dir + "/autosave-" + Id + "-" + Convert.ToString(slotIdx) + ".zcad";
+    }
+
+    public static long Now() { return DateTime.UtcNow().ToUnixSeconds(); }
+
+    // 启动：写会话锁。
+    public void Start(string originalPath) {
+        Heartbeat(originalPath, false);
+    }
+
+    void WriteLock(string text) {
+        string tmp = SafeFile.TempPath(LockPath());
+        try {
+            File.WriteAllText(tmp, text);
+            SafeFile.Replace(tmp, LockPath());
+        } catch (Exception) { SafeFile.DeleteQuiet(tmp); }
+    }
+
+    // 刷新心跳（并记录当前图纸路径、是否已有自动保存）。
+    public void Heartbeat(string originalPath, bool hasAutosave) {
+        try {
+            Document.EnsureParentDir(LockPath());
+            JsonValue o = JsonValue.NewObject();
+            o.PutStr("id", Id);
+            o.PutInt("heartbeat", Recovery.Now());
+            o.PutStr("path", originalPath);
+            o.PutBool("autosave", hasAutosave);
+            WriteLock(o.ToJson());
+        } catch (Exception) { }
+    }
+
+    // 刷新多文档标签心跳（保护所有脏标签页，避免后台标签崩溃丢数据）。
+    public void HeartbeatSlots(List<Document> docs) { HeartbeatStable(docs, null); }
+
+    public void HeartbeatStable(List<Document> docs, List<int> slotIds) {
+        try {
+            Document.EnsureParentDir(LockPath());
+            JsonValue o = JsonValue.NewObject();
+            o.PutStr("id", Id);
+            o.PutInt("heartbeat", Recovery.Now());
+            string firstPath = (docs != null && docs.Count > 0) ? docs[0].FilePath : "";
+            o.PutStr("path", firstPath);
+            JsonValue tabs = JsonValue.NewArray();
+            bool anySaved = false;
+            if (docs != null) {
+                for (int i = 0; i < docs.Count; i = i + 1) {
+                    int stable = slotIds == null ? i : slotIds[i];
+                    string ap = AutosaveSlotPath(stable);
+                    if (File.Exists(ap)) {
+                        anySaved = true;
+                        JsonValue t = JsonValue.NewObject();
+                        t.PutInt("slot", stable);
+                        t.PutStr("path", docs[i].FilePath);
+                        t.PutStr("file", ap);
+                        tabs.Append(t);
+                    }
+                }
+            }
+            o.PutBool("autosave", anySaved || File.Exists(AutosavePath()));
+            o.Put("tabs", tabs);
+            WriteLock(o.ToJson());
+        } catch (Exception) { }
+    }
+
+    // 文档有改动且自上次自动保存后又变过时才写。返回 "" 表示已写或无需写。
+    public string Autosave(Document doc, long revision) {
+        if (!doc.Dirty) {
+            // 已保存：自动保存没有意义，删掉旧的，免得下次误报
+            if (File.Exists(AutosavePath())) { SafeFile.DeleteQuiet(AutosavePath()); }
+            Heartbeat(doc.FilePath, false);
+            lastSaveRev = -1;
+            return "";
+        }
+        if (revision == lastSaveRev) { Heartbeat(doc.FilePath, true); return ""; }
+        string err = doc.SaveCopy(AutosavePath());
+        if (err == "") { lastSaveRev = revision; }
+        Heartbeat(doc.FilePath, err == "" || File.Exists(AutosavePath()));
+        return err;
+    }
+
+    // 多标签自动保存：为每一个存在未保存修改且版本变化的标签写入独立恢复副本。
+    public string AutosaveSlots(List<Document> docs, List<long> revs) {
+        if (docs == null || revs == null || docs.Count == 0) { return ""; }
+        string firstErr = "";
+        if (docs.Count > maxSlotSeen) { maxSlotSeen = docs.Count; }
+        for (int i = 0; i < docs.Count; i = i + 1) {
+            Document d = docs[i];
+            long rev = i < revs.Count ? revs[i] : 0;
+            string ap = AutosaveSlotPath(i);
+            if (!d.Dirty) {
+                if (File.Exists(ap)) { SafeFile.DeleteQuiet(ap); }
+                slotSaveRevs[i] = -1;
+                continue;
+            }
+            long prev = slotSaveRevs.ContainsKey(i) ? slotSaveRevs[i] : -1;
+            if (rev == prev && File.Exists(ap)) { continue; }
+            string err = d.SaveCopy(ap);
+            if (err == "") { slotSaveRevs[i] = rev; }
+            else if (firstErr == "") { firstErr = err; }
+        }
+        for (int i = docs.Count; i < maxSlotSeen; i = i + 1) {
+            string ap = AutosaveSlotPath(i);
+            if (File.Exists(ap)) { SafeFile.DeleteQuiet(ap); }
+            slotSaveRevs[i] = -1;
+        }
+        if (File.Exists(AutosavePath())) { SafeFile.DeleteQuiet(AutosavePath()); }
+        HeartbeatSlots(docs);
+        return firstErr;
+    }
+
+    // 正常退出：清掉本会话的锁与所有自动保存副本。
+    public void Finish() {
+        SafeFile.DeleteQuiet(LockPath());
+        SafeFile.DeleteQuiet(AutosavePath());
+        for (int i = 0; i < maxSlotSeen; i = i + 1) {
+            SafeFile.DeleteQuiet(AutosaveSlotPath(i));
+        }
+        if (Directory.Exists(Dir)) {
+            List<string> extra = Directory.GetFiles(Dir, "autosave-" + Id + "-*.zcad");
+            for (int i = 0; i < extra.Count; i = i + 1) {
+                string fp = extra[i];
+                if (!fp.Contains("/") && !fp.Contains("\\")) { fp = Dir + "/" + fp; }
+                SafeFile.DeleteQuiet(fp);
+            }
+        }
+    }
+
+    // 其他（已不在运行的）会话留下的自动保存。心跳超过 StaleSeconds 视为已退出。
+    public List<OrphanSession> FindOrphans() {
+        List<OrphanSession> outp = new List<OrphanSession>();
+        if (!Directory.Exists(Dir)) { return outp; }
+        List<string> locks = Directory.GetFiles(Dir, "session-*.json");
+        long now = Recovery.Now();
+        for (int i = 0; i < locks.Count; i = i + 1) {
+            string lp = locks[i];
+            if (!lp.Contains("/") && !lp.Contains("\\")) { lp = Dir + "/" + lp; }
+            if (lp.EndsWith("session-" + Id + ".json")) { continue; }
+            JsonValue o = null;
+            try { o = JsonValue.Parse(File.ReadAllText(lp)); } catch (Exception) { o = null; }
+            if (o == null || !o.IsObject()) { continue; }
+            long hb = o.Long("heartbeat", 0);
+            if (now - hb < StaleSeconds) { continue; }
+            string id = o.Str("id", "");
+            int found = 0;
+            JsonValue tabs = o.Get("tabs");
+            if (tabs != null && tabs.IsArray()) {
+                for (int ti = 0; ti < tabs.Count(); ti = ti + 1) {
+                    JsonValue t = tabs.At(ti);
+                    if (t == null || !t.IsObject()) { continue; }
+                    string ap = t.Str("file", "");
+                    if (ap == "") {
+                        int slotIdx = t.Int("slot", ti);
+                        ap = Dir + "/autosave-" + id + "-" + Convert.ToString(slotIdx) + ".zcad";
+                    }
+                    if (!File.Exists(ap)) { continue; }
+                    OrphanSession os = new OrphanSession();
+                    os.LockPath = lp;
+                    os.AutosavePath = ap;
+                    os.OriginalPath = t.Str("path", "");
+                    os.SavedAt = hb;
+                    outp.Add(os);
+                    found = found + 1;
+                }
+            }
+            string legacyAp = Dir + "/autosave-" + id + ".zcad";
+            if (File.Exists(legacyAp)) {
+                OrphanSession os = new OrphanSession();
+                os.LockPath = lp;
+                os.AutosavePath = legacyAp;
+                os.OriginalPath = o.Str("path", "");
+                os.SavedAt = hb;
+                outp.Add(os);
+                found = found + 1;
+            }
+            if (found == 0) {
+                // 没有自动保存的陈旧锁：没有可恢复的内容，顺手清理
+                SafeFile.DeleteQuiet(lp);
+            }
+        }
+        return outp;
+    }
+
+    public static void Discard(OrphanSession os) {
+        SafeFile.DeleteQuiet(os.AutosavePath);
+        SafeFile.DeleteQuiet(os.LockPath);
+    }
+
+    // 把孤儿会话的自动保存载入 doc：文件路径设回原图纸（若有），标记为未保存。
+    public static string Restore(OrphanSession os, Document doc) {
+        string err = doc.Open(os.AutosavePath);
+        if (err != "") { return err; }
+        doc.FilePath = os.OriginalPath;
+        doc.Dirty = true;
+        Recovery.Discard(os);
+        return "";
+    }
+}
+
+// 用户设置：界面语言、最近打开的文件。存为 <dir>/settings.json。
+public class AppSettings {
+    public string Path;
+    public string Language = "";
+    public string Skin = "";
+    public string DockLayout = "";
+    public List<string> Recent;
+    public const int MaxRecent = 10;
+    // 自动更新（见 Update.zan）
+    public bool UpdatesEnabled = true;
+    public string UpdateChannel = "stable";
+    public long UpdateLastCheck;
+    public string UpdateSkip = "";
+    public string UpdateBase = "";
+    // DWG：用户自行安装的 ODA File Converter 路径（空 = 自动查找默认位置）
+    public string DwgConverter = "";
+
+    public AppSettings(string path) {
+        Path = path;
+        Recent = new List<string>();
+    }
+
+    public void Load() {
+        if (!File.Exists(Path)) { return; }
+        JsonValue o = null;
+        try { o = JsonValue.Parse(File.ReadAllText(Path)); } catch (Exception) { o = null; }
+        if (o == null || !o.IsObject()) { return; }
+        Language = o.Str("language", "");
+        Skin = o.Str("skin", "");
+        DockLayout = o.Str("dock_layout", "");
+        UpdatesEnabled = o.Bool("updates", true);
+        UpdateChannel = o.Str("update_channel", "stable") == "beta" ? "beta" : "stable";
+        UpdateLastCheck = o.Long("update_last_check", 0);
+        UpdateSkip = o.Str("update_skip", "");
+        UpdateBase = o.Str("update_base", "");
+        DwgConverter = o.Str("dwg_converter", "");
+        Recent = new List<string>();
+        JsonValue r = o.Get("recent");
+        if (r != null && r.IsArray()) {
+            for (int i = 0; i < r.Count() && Recent.Count < AppSettings.MaxRecent; i = i + 1) {
+                JsonValue v = r.At(i);
+                if (v != null && v.IsString()) { Recent.Add(v.AsString("")); }
+            }
+        }
+    }
+
+    public void Save() {
+        try {
+            Document.EnsureParentDir(Path);
+            JsonValue o = JsonValue.NewObject();
+            o.PutStr("language", Language);
+            o.PutStr("skin", Skin);
+            o.PutStr("dock_layout", DockLayout);
+            o.PutBool("updates", UpdatesEnabled);
+            o.PutStr("update_channel", UpdateChannel);
+            o.PutInt("update_last_check", UpdateLastCheck);
+            o.PutStr("update_skip", UpdateSkip);
+            o.PutStr("update_base", UpdateBase);
+            o.PutStr("dwg_converter", DwgConverter);
+            JsonValue r = JsonValue.NewArray();
+            for (int i = 0; i < Recent.Count; i = i + 1) { r.AppendStr(Recent[i]); }
+            o.Put("recent", r);
+            File.WriteAllText(Path, o.ToJson());
+        } catch (Exception) { }
+    }
+
+    // 把 path 提到最近列表最前面（去重、限长）。
+    public void Touch(string path) {
+        if (path == "") { return; }
+        List<string> n = new List<string>();
+        n.Add(path);
+        for (int i = 0; i < Recent.Count && n.Count < AppSettings.MaxRecent; i = i + 1) {
+            if (Recent[i] != path) { n.Add(Recent[i]); }
+        }
+        Recent = n;
+    }
+
+    // 去掉已不存在的文件。
+    public void Prune() {
+        List<string> n = new List<string>();
+        for (int i = 0; i < Recent.Count; i = i + 1) {
+            if (File.Exists(Recent[i])) { n.Add(Recent[i]); }
+        }
+        Recent = n;
+    }
+}

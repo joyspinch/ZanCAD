@@ -1,0 +1,38 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 220
+clickid EditSelection
+wait 220
+clickid WebLimit
+keydown 65 1
+keyup 65 1
+type 27
+wait 220
+clickid WebInspect
+wait 220
+clickid IssueListToggle
+wait 220
+dump tree page1.json
+clickid IssuePageNext
+wait 220
+dump tree page2.json
+clickid Finding1
+wait 220
+dump tree direct.json
+clickid IssuePrev
+wait 220
+dump tree previous.json
+clickid IssuePagePrev
+wait 220
+clickid Finding0
+wait 220
+dump tree first.json
+clickid WebLimit
+keydown 65 1
+keyup 65 1
+type 1
+wait 220
+dump tree stale.json
+quit

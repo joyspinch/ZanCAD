@@ -1,0 +1,36 @@
+redraw full
+wait 1800
+redraw full
+clickid AssistButton
+wait 210
+clickid AssistPrompt
+wait 210
+type draw a rectangle with two circles
+clickid ModelPlan
+wait 210
+dump tree consent.json
+keydown 13 0
+keyup 13 0
+wait 2400
+dump tree full.json
+clickid StepNext
+wait 210
+clickid StepToggle
+wait 210
+dump tree chosen.json
+clickid PlanApply
+wait 210
+dump tree applied.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid AssistClose
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 900
+quit

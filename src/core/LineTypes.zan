@@ -1,0 +1,272 @@
+using System;
+
+// 线型与线宽。线型图案以世界单位描述（与 AutoCAD acad.lin 的 ISO 比例相近），
+// 实际长度再乘以文档的全局线型比例 LtScale。图案元素：正数 = 画线，负数 = 空隙，0 = 点。
+public class LineTypes {
+    static Dictionary<string, List<double>> customPatterns;
+    static Dictionary<string, string> customCanonical;
+    static Dictionary<string, string> customDescs;
+
+    static void EnsureCustom() {
+        if (LineTypes.customPatterns == null) {
+            LineTypes.customPatterns = new Dictionary<string, List<double>>();
+            LineTypes.customCanonical = new Dictionary<string, string>();
+            LineTypes.customDescs = new Dictionary<string, string>();
+        }
+    }
+
+    // 注册从 DXF TABLES->LTYPE 表读取的自定义线型（正数=实线、负数=空隙、0=点）。
+    // 不覆盖内置 7 种标准线型，避免影响默认预设；但允许注册任意 ISO/ACAD 扩展线型（如 BORDER/DIVIDE/DASHED2/ACAD_ISO*）。
+    public static void RegisterCustom(string name, List<double> pattern, string desc) {
+        if (name == null) { return; }
+        string nm = name.Trim();
+        if (nm == "") { return; }
+        string low = nm.ToLower();
+        if (low == "bylayer" || low == "byblock" || low == "continuous") { return; }
+        if (LineTypes.BuiltInCanonical(nm) != "") { return; }
+        if (pattern == null || pattern.Count == 0) { return; }
+        LineTypes.EnsureCustom();
+        List<double> cp = new List<double>();
+        for (int i = 0; i < pattern.Count; i = i + 1) { cp.Add(pattern[i]); }
+        if (LineTypes.customPatterns.ContainsKey(low)) {
+            LineTypes.customPatterns[low] = cp;
+            LineTypes.customCanonical[low] = nm;
+            LineTypes.customDescs[low] = desc != null ? desc : "";
+        } else {
+            LineTypes.customPatterns.Add(low, cp);
+            LineTypes.customCanonical.Add(low, nm);
+            LineTypes.customDescs.Add(low, desc != null ? desc : "");
+        }
+    }
+
+    static string BuiltInCanonical(string name) {
+        List<string> n = LineTypes.Names();
+        string low = name.ToLower();
+        for (int i = 0; i < n.Count; i = i + 1) {
+            if (n[i].ToLower() == low) { return n[i]; }
+        }
+        return "";
+    }
+
+    public static List<string> Names() {
+        List<string> n = new List<string>();
+        n.Add("Continuous");
+        n.Add("Dashed");
+        n.Add("Hidden");
+        n.Add("Center");
+        n.Add("DashDot");
+        n.Add("Dot");
+        n.Add("Phantom");
+        return n;
+    }
+
+    public static bool IsKnown(string name) {
+        return LineTypes.Canonical(name) != "";
+    }
+
+    // 规范大小写（"dashed" → "Dashed"，或命中已注册自定义线型）；未知返回 ""。
+    public static string Canonical(string name) {
+        if (name == null || name == "") { return ""; }
+        string bi = LineTypes.BuiltInCanonical(name);
+        if (bi != "") { return bi; }
+        if (LineTypes.customCanonical != null) {
+            string low = name.Trim().ToLower();
+            if (LineTypes.customCanonical.ContainsKey(low)) { return LineTypes.customCanonical[low]; }
+        }
+        return "";
+    }
+
+    public static List<double> Pattern(string name) {
+        List<double> p = new List<double>();
+        if (name == null || name == "") { return p; }
+        string bi = LineTypes.BuiltInCanonical(name);
+        if (bi == "Dashed") { p.Add(6.0); p.Add(-3.0); }
+        else if (bi == "Hidden") { p.Add(3.0); p.Add(-1.5); }
+        else if (bi == "Center") { p.Add(12.0); p.Add(-3.0); p.Add(3.0); p.Add(-3.0); }
+        else if (bi == "DashDot") { p.Add(6.0); p.Add(-2.0); p.Add(0.0); p.Add(-2.0); }
+        else if (bi == "Dot") { p.Add(0.0); p.Add(-2.0); }
+        else if (bi == "Phantom") { p.Add(12.0); p.Add(-3.0); p.Add(3.0); p.Add(-3.0); p.Add(3.0); p.Add(-3.0); }
+        else if (LineTypes.customPatterns != null) {
+            string low = name.Trim().ToLower();
+            if (LineTypes.customPatterns.ContainsKey(low)) {
+                List<double> src = LineTypes.customPatterns[low];
+                for (int i = 0; i < src.Count; i = i + 1) { p.Add(src[i]); }
+            }
+        }
+        return p;
+    }
+
+    // DXF LTYPE 表里的说明文字（ASCII 示意）。
+    public static string Description(string name) {
+        string bi = LineTypes.BuiltInCanonical(name != null ? name : "");
+        if (bi == "Dashed") { return "__ __ __ __"; }
+        if (bi == "Hidden") { return "_ _ _ _ _ _"; }
+        if (bi == "Center") { return "____ _ ____ _"; }
+        if (bi == "DashDot") { return "__ . __ . __"; }
+        if (bi == "Dot") { return ". . . . . ."; }
+        if (bi == "Phantom") { return "____ _ _ ____"; }
+        if (LineTypes.customDescs != null && name != null) {
+            string low = name.Trim().ToLower();
+            if (LineTypes.customDescs.ContainsKey(low)) { return LineTypes.customDescs[low]; }
+        }
+        return "Solid line";
+    }
+
+    public static double PatternLength(List<double> p) {
+        double s = 0.0;
+        for (int i = 0; i < p.Count; i = i + 1) { s = s + Math.Abs(p[i]); }
+        return s;
+    }
+
+    // 标准线宽（百分之一毫米）。
+    public static List<int> Weights() {
+        List<int> w = new List<int>();
+        w.Add(0); w.Add(5); w.Add(9); w.Add(13); w.Add(15); w.Add(18); w.Add(20); w.Add(25);
+        w.Add(30); w.Add(35); w.Add(40); w.Add(50); w.Add(53); w.Add(60); w.Add(70); w.Add(80);
+        w.Add(90); w.Add(100); w.Add(106); w.Add(120); w.Add(140); w.Add(158); w.Add(200); w.Add(211);
+        return w;
+    }
+
+    // 最接近的标准线宽。
+    public static int NearestWeight(int w) {
+        List<int> ws = LineTypes.Weights();
+        int best = ws[0];
+        for (int i = 0; i < ws.Count; i = i + 1) {
+            if (Math.Abs(ws[i] - w) < Math.Abs(best - w)) { best = ws[i]; }
+        }
+        return best;
+    }
+
+    public static string WeightLabel(int w) {
+        return Geo.FmtPrec((double)w / 100.0, 2) + " mm";
+    }
+
+    // 按图案把折线（平铺 xy）切成虚线段，追加到 outp（每段 4 个数：x0,y0,x1,y1）。
+    // scale 为图案的世界单位缩放；点（长度 0）输出为长度 0 的段。
+    // 单线段（n == 2）按 AutoCAD/QCAD 标准进行对称居中铺设（两端等长实线，避免短中心线/虚线尾部截断在空白间隙）；
+    // 多段折线与圆弧保持跨顶点连续相位。
+    public static void Dashify(double[] flat, List<double> pattern, double scale, List<double> outp) {
+        int n = flat.Length / 2;
+        if (n < 2 || pattern.Count == 0) { return; }
+        if (n == 2 && scale > 1e-12 && pattern.Count >= 2) {
+            double ax = flat[0]; double ay = flat[1];
+            double bx = flat[2]; double by = flat[3];
+            double segLen = Geo.Dist(ax, ay, bx, by);
+            if (segLen < 1e-12) { return; }
+            double patLen = LineTypes.PatternLength(pattern) * scale;
+            if (patLen > 1e-12) {
+                double ux = (bx - ax) / segLen;
+                double uy = (by - ay) / segLen;
+                double d0 = pattern[0] * scale;
+                if (pattern[0] > 0.0 && d0 >= patLen * 0.05) {
+                    int k = (int)Math.Floor((segLen + 0.5 * d0) / patLen);
+                    if (k < 1) {
+                        outp.Add(ax); outp.Add(ay); outp.Add(bx); outp.Add(by);
+                        return;
+                    }
+                    if (k <= 20000) {
+                        double inner = (double)k * patLen - d0;
+                        double endDash = (segLen - inner) * 0.5;
+                        if (endDash <= 1e-9) {
+                            outp.Add(ax); outp.Add(ay); outp.Add(bx); outp.Add(by);
+                            return;
+                        }
+                        outp.Add(ax); outp.Add(ay);
+                        outp.Add(ax + ux * endDash); outp.Add(ay + uy * endDash);
+                        double pos = endDash;
+                        for (int cyc = 0; cyc < k; cyc = cyc + 1) {
+                            for (int pi = 1; pi < pattern.Count; pi = pi + 1) {
+                                double el = pattern[pi];
+                                double elLen = Math.Abs(el) * scale;
+                                if (el > 0.0) {
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                    outp.Add(ax + ux * (pos + elLen)); outp.Add(ay + uy * (pos + elLen));
+                                } else if (el == 0.0) {
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                }
+                                pos = pos + elLen;
+                            }
+                            if (cyc + 1 < k) {
+                                outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                outp.Add(ax + ux * (pos + d0)); outp.Add(ay + uy * (pos + d0));
+                                pos = pos + d0;
+                            }
+                        }
+                        outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                        outp.Add(bx); outp.Add(by);
+                        return;
+                    }
+                } else if (pattern[0] >= 0.0 && d0 < patLen * 0.05) {
+                    int k = (int)Math.Floor((segLen - d0) / patLen);
+                    if (k >= 1 && k <= 20000) {
+                        double span = (double)k * patLen + d0;
+                        double pos = (segLen - span) * 0.5;
+                        for (int cyc = 0; cyc < k; cyc = cyc + 1) {
+                            for (int pi = 0; pi < pattern.Count; pi = pi + 1) {
+                                double el = pattern[pi];
+                                double elLen = Math.Abs(el) * scale;
+                                if (el > 0.0) {
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                    outp.Add(ax + ux * (pos + elLen)); outp.Add(ay + uy * (pos + elLen));
+                                } else if (el == 0.0) {
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                                }
+                                pos = pos + elLen;
+                            }
+                        }
+                        if (pattern[0] > 0.0) {
+                            outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                            outp.Add(ax + ux * (pos + d0)); outp.Add(ay + uy * (pos + d0));
+                        } else {
+                            outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                            outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        int pi = 0;
+        double left = Math.Abs(pattern[0]) * scale;
+        for (int k = 0; k + 1 < n; k = k + 1) {
+            double ax = flat[k * 2];
+            double ay = flat[k * 2 + 1];
+            double bx = flat[k * 2 + 2];
+            double by = flat[k * 2 + 3];
+            double segLen = Geo.Dist(ax, ay, bx, by);
+            if (segLen < 1e-12) { continue; }
+            double ux = (bx - ax) / segLen;
+            double uy = (by - ay) / segLen;
+            double pos = 0.0;
+            int guard = 0;
+            while (pos < segLen && guard < 100000) {
+                guard = guard + 1;
+                double el = pattern[pi];
+                double step = Math.Min(left, segLen - pos);
+                if (el > 0.0) {
+                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                    outp.Add(ax + ux * (pos + step)); outp.Add(ay + uy * (pos + step));
+                } else if (el == 0.0) {
+                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                    outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                }
+                pos = pos + step;
+                left = left - step;
+                if (left <= 1e-12) {
+                    pi = (pi + 1) % pattern.Count;
+                    left = Math.Abs(pattern[pi]) * scale;
+                    if (left <= 0.0 && pattern[pi] != 0.0) { left = 1e-9; }
+                    if (pattern[pi] == 0.0) {
+                        // 点本身不占长度：先输出点，再进入下一元素
+                        outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                        outp.Add(ax + ux * pos); outp.Add(ay + uy * pos);
+                        pi = (pi + 1) % pattern.Count;
+                        left = Math.Abs(pattern[pi]) * scale;
+                    }
+                }
+            }
+        }
+    }
+}

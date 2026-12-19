@@ -1,0 +1,3628 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+public class CadLayer {
+    public string Name;
+    public int Color;
+    public bool Visible;
+    public bool Frozen;
+    public bool Locked;
+    public bool Plottable;
+    public string LineType;   // 线型名，默认 Continuous
+    public int LineWeight;    // 百分之一毫米，默认 25
+
+    public CadLayer(string name, int color) {
+        Name = name;
+        Color = color;
+        Visible = true;
+        Frozen = false;
+        Locked = false;
+        Plottable = name.ToLower() != "defpoints";
+        LineType = "Continuous";
+        LineWeight = 25;
+    }
+
+    public bool IsShown() { return Visible && !Frozen; }
+}
+
+// 解析后的三通道外观样式（颜色 / 线型 / 线宽），供块插入嵌套继承（ByBlock / Layer 0 ByLayer）统一复用。
+public class ResolvedStyle {
+    public int Color;
+    public string LineType;
+    public int LineWeight;
+    public bool ExplicitLw;
+
+    public ResolvedStyle(int color, string lineType, int lineWeight, bool explicitLw) {
+        Color = color;
+        LineType = lineType;
+        LineWeight = lineWeight;
+        ExplicitLw = explicitLw;
+    }
+}
+
+public class LayerStateEntry {
+    public string Name = "0";
+    public int Color = -1;
+    public bool Visible = true;
+    public bool Frozen = false;
+    public bool Locked = false;
+    public bool Plottable = true;
+    public string LineType = "Continuous";
+    public int LineWeight = 25;
+
+    public LayerStateEntry() { }
+
+    public static LayerStateEntry FromLayer(CadLayer l) {
+        LayerStateEntry e = new LayerStateEntry();
+        e.Name = l.Name;
+        e.Color = l.Color;
+        e.Visible = l.Visible;
+        e.Frozen = l.Frozen;
+        e.Locked = l.Locked;
+        e.Plottable = l.Plottable;
+        e.LineType = l.LineType;
+        e.LineWeight = l.LineWeight;
+        return e;
+    }
+
+    public LayerStateEntry Copy() {
+        LayerStateEntry e = new LayerStateEntry();
+        e.Name = Name;
+        e.Color = Color;
+        e.Visible = Visible;
+        e.Frozen = Frozen;
+        e.Locked = Locked;
+        e.Plottable = Plottable;
+        e.LineType = LineType;
+        e.LineWeight = LineWeight;
+        return e;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutInt("color", Color);
+        o.PutBool("visible", Visible);
+        if (Frozen) { o.PutBool("frozen", true); }
+        o.PutBool("locked", Locked);
+        o.PutBool("plottable", Plottable);
+        o.PutStr("lt", LineType);
+        o.PutInt("lw", LineWeight);
+    }
+
+    public static LayerStateEntry Read(JsonValue o) {
+        LayerStateEntry e = new LayerStateEntry();
+        e.Name = o.Str("name", "0");
+        e.Color = (int)o.Long("color", (long)Palette.ColorAt(0));
+        e.Visible = o.Bool("visible", true);
+        e.Frozen = o.Bool("frozen", false);
+        e.Locked = o.Bool("locked", false);
+        e.Plottable = o.Bool("plottable", e.Name.ToLower() != "defpoints");
+        e.LineType = o.Str("lt", "Continuous");
+        e.LineWeight = o.Int("lw", 25);
+        return e;
+    }
+}
+
+// 命名图层状态（对齐 AutoCAD AcDbLayerStateManager，支持按属性位掩码局部恢复与 .las 导入导出）
+public class LayerState {
+    public const int MaskVisible = 1;
+    public const int MaskLocked = 2;
+    public const int MaskPlot = 4;
+    public const int MaskColor = 8;
+    public const int MaskLineType = 16;
+    public const int MaskLineWeight = 32;
+    public const int MaskFrozen = 64;
+    public const int MaskAll = 127;
+
+    public string Name = "";
+    public string Description = "";
+    public List<LayerStateEntry> Entries;
+
+    public LayerState(string name, string desc) {
+        Name = name == null ? "" : name.Trim();
+        Description = desc == null ? "" : desc;
+        Entries = new List<LayerStateEntry>();
+    }
+
+    public LayerState Copy() {
+        LayerState c = new LayerState(Name, Description);
+        for (int i = 0; i < Entries.Count; i = i + 1) { c.Entries.Add(Entries[i].Copy()); }
+        return c;
+    }
+
+    public static int ParseMask(string s) {
+        if (s == null || s.Trim() == "") { return LayerState.MaskAll; }
+        string low = s.Trim().ToLower();
+        if (low == "all" || low == "*") { return LayerState.MaskAll; }
+        int iv = 0;
+        if (int.TryParse(low, out iv) && iv > 0 && iv <= LayerState.MaskAll) { return iv; }
+        int mask = 0;
+        List<string> parts = low.Replace("+", ",").Replace("|", ",").Split(',');
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i].Trim();
+            if (p == "vis" || p == "visible" || p == "on" || p == "off") { mask = mask | LayerState.MaskVisible; }
+            else if (p == "lock" || p == "locked") { mask = mask | LayerState.MaskLocked; }
+            else if (p == "plot" || p == "plottable") { mask = mask | LayerState.MaskPlot; }
+            else if (p == "col" || p == "color") { mask = mask | LayerState.MaskColor; }
+            else if (p == "lt" || p == "linetype") { mask = mask | LayerState.MaskLineType; }
+            else if (p == "lw" || p == "lineweight") { mask = mask | LayerState.MaskLineWeight; }
+            else if (p == "all") { mask = LayerState.MaskAll; }
+        }
+        return mask > 0 ? mask : LayerState.MaskAll;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        if (Description != "") { o.PutStr("desc", Description); }
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Entries.Count; i = i + 1) {
+            JsonValue eo = JsonValue.NewObject();
+            Entries[i].Write(eo);
+            arr.Append(eo);
+        }
+        o.Put("layers", arr);
+    }
+
+    public static LayerState Read(JsonValue o) {
+        LayerState ls = new LayerState(o.Str("name", ""), o.Str("desc", ""));
+        JsonValue arr = o.Get("layers");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue eo = arr.At(i);
+                if (eo != null && eo.IsObject()) { ls.Entries.Add(LayerStateEntry.Read(eo)); }
+            }
+        }
+        return ls;
+    }
+}
+
+public class AuditReport {
+    public int CheckedEntities = 0;
+    public int CheckedLayers = 0;
+    public int Errors = 0;
+    public int Fixed = 0;
+    public int RemovedEntities = 0;
+    public List<string> Details;
+
+    public AuditReport() {
+        Details = new List<string>();
+    }
+
+    public void Note(string msg, bool wasFixed) {
+        Errors = Errors + 1;
+        if (wasFixed) { Fixed = Fixed + 1; }
+        if (Details.Count < 64) { Details.Add(msg); }
+    }
+
+    public string Summary() {
+        return "Errors: " + Convert.ToString(Errors)
+            + ", Fixed: " + Convert.ToString(Fixed)
+            + ", Removed: " + Convert.ToString(RemovedEntities)
+            + " (" + Convert.ToString(CheckedEntities) + " entities, "
+            + Convert.ToString(CheckedLayers) + " layers)";
+    }
+
+    public void Write(JsonValue o) {
+        o.PutInt("checkedEntities", CheckedEntities);
+        o.PutInt("checkedLayers", CheckedLayers);
+        o.PutInt("errors", Errors);
+        o.PutInt("fixed", Fixed);
+        o.PutInt("removedEntities", RemovedEntities);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Details.Count; i = i + 1) { arr.AppendStr(Details[i]); }
+        o.Put("details", arr);
+    }
+}
+
+public class TextStyle {
+    public string Name;
+    public string Font;
+    public string BigFont = ""; // DXF STYLE 组码 4（BigFont SHX，如 hztxt.shx / gbcbig.shx）
+    public double Height;       // 0 = 可变高度
+    public double WidthFactor;  // 宽度因子（默认 1.0）
+    public double Oblique;      // 倾斜角（度，默认 0）
+    public bool Vertical = false; // DXF STYLE 组码 70 位 4：竖排/堆叠文字
+
+    public TextStyle(string name, string font, double height, double widthFactor, double oblique) {
+        Name = name;
+        Font = font == "" ? "txt" : font;
+        BigFont = "";
+        Height = height < 0.0 ? 0.0 : height;
+        WidthFactor = widthFactor <= 0.0 ? 1.0 : widthFactor;
+        Oblique = oblique;
+        Vertical = false;
+    }
+
+    public TextStyle Copy() {
+        TextStyle c = new TextStyle(Name, Font, Height, WidthFactor, Oblique);
+        c.BigFont = BigFont;
+        c.Vertical = Vertical;
+        return c;
+    }
+
+    public bool IsShx() {
+        return ShxRegistry.IsShxName(Font) || (BigFont != "" && ShxRegistry.IsShxName(BigFont));
+    }
+
+    public ShxFont ResolveShx() {
+        return ShxRegistry.ResolvePair(Font, BigFont);
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutStr("font", Font);
+        if (BigFont != "") { o.PutStr("bigfont", BigFont); }
+        o.PutDouble("h", Height);
+        o.PutDouble("wf", WidthFactor);
+        o.PutDouble("ob", Oblique);
+        if (Vertical) { o.PutBool("vert", true); }
+    }
+
+    public static TextStyle Read(JsonValue o) {
+        TextStyle ts = new TextStyle(
+            o.Str("name", "Standard"),
+            o.Str("font", "txt"),
+            o.Double("h", 0.0),
+            o.Double("wf", 1.0),
+            o.Double("ob", 0.0)
+        );
+        ts.BigFont = o.Str("bigfont", "");
+        ts.Vertical = o.Bool("vert", false);
+        return ts;
+    }
+}
+
+// 调色板：CAD 常用的 9 种颜色 + ACI（AutoCAD 颜色索引）映射，供 DXF 导入导出。
+public class Palette {
+    public static int Count() { return 9; }
+
+    public static int ColorAt(int i) {
+        if (i == 0) { return Palette.Argb(255, 255, 255); }   // 白
+        if (i == 1) { return Palette.Argb(255, 80, 80); }     // 红
+        if (i == 2) { return Palette.Argb(255, 214, 64); }    // 黄
+        if (i == 3) { return Palette.Argb(80, 220, 110); }    // 绿
+        if (i == 4) { return Palette.Argb(64, 220, 230); }    // 青
+        if (i == 5) { return Palette.Argb(90, 140, 255); }    // 蓝
+        if (i == 6) { return Palette.Argb(230, 90, 230); }    // 品红
+        if (i == 7) { return Palette.Argb(150, 150, 150); }   // 灰
+        return Palette.Argb(255, 150, 40);                    // 橙
+    }
+
+    // 颜色名（英文原文，界面层翻译）。
+    public static string NameAt(int i) {
+        if (i == 0) { return "White"; }
+        if (i == 1) { return "Red"; }
+        if (i == 2) { return "Yellow"; }
+        if (i == 3) { return "Green"; }
+        if (i == 4) { return "Cyan"; }
+        if (i == 5) { return "Blue"; }
+        if (i == 6) { return "Magenta"; }
+        if (i == 7) { return "Gray"; }
+        return "Orange";
+    }
+
+    public static int AciAt(int i) {
+        if (i == 0) { return 7; }
+        if (i == 1) { return 1; }
+        if (i == 2) { return 2; }
+        if (i == 3) { return 3; }
+        if (i == 4) { return 4; }
+        if (i == 5) { return 5; }
+        if (i == 6) { return 6; }
+        if (i == 7) { return 8; }
+        return 30;
+    }
+
+    public static int IndexOf(int color) {
+        for (int i = 0; i < Palette.Count(); i = i + 1) {
+            if (Palette.ColorAt(i) == color) { return i; }
+        }
+        return -1;
+    }
+
+    // 任意颜色 → 最接近的 ACI（1..255）。
+    public static int ToAci(int color) {
+        for (int i = 0; i < Palette.Count(); i = i + 1) {
+            if (Palette.ColorAt(i) == color) { return Palette.AciAt(i); }
+        }
+        int best = 7;
+        long bestD = -1;
+        for (int aci = 1; aci <= 255; aci = aci + 1) {
+            long d = Palette.ColorDist(color, Palette.FromAci(aci));
+            if (bestD < 0 || d < bestD) { best = aci; bestD = d; }
+            if (d == 0) { break; }
+        }
+        return best;
+    }
+
+    // 标准 AutoCAD 255 ACI 索引色映射：1..9 基础色，10..249 HSV 色环，250..255 灰度。
+    public static int FromAci(int aci) {
+        for (int i = 0; i < Palette.Count(); i = i + 1) {
+            if (Palette.AciAt(i) == aci) { return Palette.ColorAt(i); }
+        }
+        if (aci == 9) { return Palette.Argb(192, 192, 192); }
+        if (aci >= 250 && aci <= 255) {
+            int[] grays = new int[] { 51, 91, 132, 173, 214, 255 };
+            int g = grays[aci - 250];
+            return Palette.Argb(g, g, g);
+        }
+        if (aci >= 10 && aci <= 249) {
+            int idx = aci - 10;
+            int hueIdx = idx / 10;       // 0..23 → 0..345°
+            int sub = idx % 10;          // 0..9
+            int valIdx = sub / 2;        // 0..4 → V = 1.0, 0.8, 0.6, 0.5, 0.3
+            double[] vals = new double[] { 1.0, 0.8, 0.6, 0.5, 0.3 };
+            double v = vals[valIdx];
+            double s = (sub % 2 == 0) ? 1.0 : 0.5;
+            double h = (double)hueIdx * 15.0;
+            return Palette.HsvToArgb(h, s, v);
+        }
+        return Palette.ColorAt(0);
+    }
+
+    static int HsvToArgb(double h, double s, double v) {
+        double c = v * s;
+        double hh = h / 60.0;
+        double x = c * (1.0 - Math.Abs((hh - Math.Floor(hh / 2.0) * 2.0) - 1.0));
+        double m = v - c;
+        double r = 0.0; double g = 0.0; double b = 0.0;
+        if (hh < 1.0) { r = c; g = x; }
+        else if (hh < 2.0) { r = x; g = c; }
+        else if (hh < 3.0) { g = c; b = x; }
+        else if (hh < 4.0) { g = x; b = c; }
+        else if (hh < 5.0) { r = x; b = c; }
+        else { r = c; b = x; }
+        int ri = (int)Math.Round((r + m) * 255.0);
+        int gi = (int)Math.Round((g + m) * 255.0);
+        int bi = (int)Math.Round((b + m) * 255.0);
+        return Palette.Argb(ri, gi, bi);
+    }
+
+    // 解析颜色文本：#RRGGBB / R,G,B / ACI <n> / 名称。失败返回 false（0 表示 ByLayer）。
+    public static bool TryParseColor(string raw, out int color) {
+        color = 0;
+        string t = raw.Trim();
+        if (t == "") { return false; }
+        string low = t.ToLower();
+        if (low == "bylayer" || low == "随层") { color = 0; return true; }
+        if (low == "byblock" || low == "随块") { color = Entity.ColorByBlock; return true; }
+        for (int i = 0; i < Palette.Count(); i = i + 1) {
+            if (Palette.NameAt(i).ToLower() == low) { color = Palette.ColorAt(i); return true; }
+        }
+        if (low.StartsWith("aci:") || low.StartsWith("aci ")) {
+            int aci = 0;
+            if (int.TryParse(t.Substring(4).Trim(), out aci) && aci >= 1 && aci <= 255) {
+                color = Palette.FromAci(aci);
+                return true;
+            }
+            return false;
+        }
+        if (t.StartsWith("#") && t.Length == 7) {
+            int r = Palette.HexByte(t.Substring(1, 2));
+            int g = Palette.HexByte(t.Substring(3, 2));
+            int b = Palette.HexByte(t.Substring(5, 2));
+            if (r >= 0 && g >= 0 && b >= 0) { color = Palette.Argb(r, g, b); return true; }
+            return false;
+        }
+        List<string> parts = t.Replace(" ", "").Split(",");
+        if (parts.Count == 3) {
+            int r = 0; int g = 0; int b = 0;
+            if (int.TryParse(parts[0], out r) && int.TryParse(parts[1], out g) && int.TryParse(parts[2], out b)
+                && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+                color = Palette.Argb(r, g, b);
+                return true;
+            }
+        }
+        int num = 0;
+        if (int.TryParse(t, out num) && num >= 1 && num <= 255) { color = Palette.FromAci(num); return true; }
+        return false;
+    }
+
+    public static int ParseColor(string raw) {
+        int c = 0;
+        if (Palette.TryParseColor(raw, out c)) { return c; }
+        return 1;
+    }
+
+    static int HexByte(string s) {
+        int hi = Palette.HexNibble(s[0]);
+        int lo = Palette.HexNibble(s[1]);
+        if (hi < 0 || lo < 0) { return -1; }
+        return hi * 16 + lo;
+    }
+
+    static int HexNibble(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    public static int Argb(int r, int g, int b) {
+        return (int)4278190080 + r * 65536 + g * 256 + b;
+    }
+
+    // 颜色打包成 0xAARRGGBB 后可能是负数（高位 alpha），先取低 24 位。
+    public static int Rgb24(int c) {
+        int v = c % 16777216;
+        if (v < 0) { v = v + 16777216; }
+        return v;
+    }
+
+    public static int R(int c) { return (Palette.Rgb24(c) / 65536) % 256; }
+    public static int G(int c) { return (Palette.Rgb24(c) / 256) % 256; }
+    public static int B(int c) { return Palette.Rgb24(c) % 256; }
+
+    public static string Hex(int c) {
+        return "#" + Palette.Hex2(Palette.R(c)) + Palette.Hex2(Palette.G(c)) + Palette.Hex2(Palette.B(c));
+    }
+
+    static string Hex2(int v) {
+        string digits = "0123456789abcdef";
+        return digits.Substring(v / 16, 1) + digits.Substring(v % 16, 1);
+    }
+
+    static long ColorDist(int a, int b) {
+        long dr = (long)(Palette.R(a) - Palette.R(b));
+        long dg = (long)(Palette.G(a) - Palette.G(b));
+        long db = (long)(Palette.B(a) - Palette.B(b));
+        return dr * dr + dg * dg + db * db;
+    }
+}
+
+// 图纸文档：图层 + 图元 + 撤销/重做（整份快照，简单可靠）。
+public class Document {
+    public ViewHistory Views = new ViewHistory();
+    public List<CadLayer> Layers;
+    public List<Entity> Entities;
+    public List<BlockDef> Blocks;
+    public List<XrefDef> Xrefs;
+    public List<DxfExtraItem> DxfExtras;
+    public List<PlotSettings> Sheets;   // 打印图纸（布局）
+    public int CurrentSheetIndex;
+    public List<CtbTable> CtbTables;    // CTB 打印样式表
+    public List<TextStyle> TextStyles;
+    public string CurrentTextStyle = "Standard";
+    public List<Constraint2D> Constraints;
+    public List<ParamVar> Parameters;
+    public List<PlateLink> PlateLinks = new List<PlateLink>();
+    public int NextConstraintId = 1;
+    public SolveResult LastSolve;
+    bool solvingConstraints = false;
+    public string CurrentLayer;
+    public int NextId;
+    public bool Dirty;
+    public string FilePath;
+    public double LtScale = 1.0;   // 全局线型比例
+    public Dictionary<string, List<double>> LineTypePatterns; // 文档级 DXF LTYPE 图案覆盖（大写键，可覆盖同名内置线型）
+    public Dictionary<string, string> LineTypeDescs;          // 文档级 DXF LTYPE 描述
+    public int PdMode = 0;         // 点样式 PDMODE（0=点,1=无,2=+,3=X,4=|, +32圆, +64方）
+    public double PdSize = 0.0;    // 点大小 PDSIZE（<=0 按屏幕比例，>0 世界单位）
+    public List<DimStyle> DimStyles;        // 命名标注样式表
+    public string CurrentDimStyle = "ISO-25";
+    public DimStyle Dim = new DimStyle();   // 当前标注样式（始终指向 DimStyles 中的激活项）
+    public List<LayerState> LayerStates;    // 命名图层状态表（LAYERSTATE / LAS）
+    public P2 UcsOrigin = new P2(0.0, 0.0);
+    public double UcsAngle = 0.0;
+    public WorkPlane3D SavedWorkPlane;
+    public List<SectionPlane3D> SavedSectionPlanes;
+    public List<AssemblyMate3D> Mates3D;
+    public int NextMate3DId = 1;
+    public List<P2> UcsPrevOrigins = new List<P2>();
+    public List<double> UcsPrevAngles = new List<double>();
+    public List<int> PrevSelectionIds = new List<int>();
+    public List<Entity> LastErased = new List<Entity>();
+    List<UndoTx> undoStack;
+    List<UndoTx> redoStack;
+    UndoTx open;
+    SpatialIndex index;
+    Dictionary<int, Entity> byId;
+    Dictionary<int, Entity> pending;
+    Dictionary<int, int> orderById;
+    List<Entity> infinite;
+    Dictionary<int, bool> assocDimIds;
+    Dictionary<int, bool> assocHatchIds;
+    public double AnnoScale = 1.0; // 当前注释比例（CANNOSCALE，例如 1:50 -> 0.02）
+    Dictionary<string, CadLayer> layerByName;
+    List<Entity> selCache;
+    Dictionary<int, int> selIndexById;
+    Dictionary<string, int> layerCountCache;
+    int layerCountCacheVer = -1;
+    BBox extCache;
+    int extCacheVer = -1;
+    long extCacheVisHash = 0;
+    public int SceneVersion = 1;
+    const int MaxUndo = 200;
+    const int MaxUndoSnapshots = 60000;
+
+    public Document() {
+        Layers = new List<CadLayer>();
+        Entities = new List<Entity>();
+        Blocks = new List<BlockDef>();
+        Xrefs = new List<XrefDef>();
+        DxfExtras = new List<DxfExtraItem>();
+        Sheets = new List<PlotSettings>();
+        CtbTables = new List<CtbTable>();
+        TextStyles = new List<TextStyle>();
+        DimStyles = new List<DimStyle>();
+        LayerStates = new List<LayerState>();
+        Constraints = new List<Constraint2D>();
+        Parameters = new List<ParamVar>();
+        SavedWorkPlane = new WorkPlane3D();
+        SavedSectionPlanes = new List<SectionPlane3D>();
+        Mates3D = new List<AssemblyMate3D>();
+        NextMate3DId = 1;
+        LastSolve = new SolveResult();
+        LineTypePatterns = new Dictionary<string, List<double>>();
+        LineTypeDescs = new Dictionary<string, string>();
+        undoStack = new List<UndoTx>();
+        redoStack = new List<UndoTx>();
+        index = new SpatialIndex();
+        byId = new Dictionary<int, Entity>();
+        pending = new Dictionary<int, Entity>();
+        orderById = new Dictionary<int, int>();
+        infinite = new List<Entity>();
+        assocDimIds = new Dictionary<int, bool>();
+        assocHatchIds = new Dictionary<int, bool>();
+        layerByName = new Dictionary<string, CadLayer>();
+        selCache = new List<Entity>();
+        selIndexById = new Dictionary<int, int>();
+        layerCountCache = new Dictionary<string, int>();
+        layerCountCacheVer = -1;
+        extCache = null;
+        extCacheVer = -1;
+        extCacheVisHash = 0;
+        Reset();
+    }
+
+    public void Reset() {
+        PlateLinks = new List<PlateLink>();
+        for (int i = 0; i < Entities.Count; i = i + 1) { Entities[i].SetOwnerDoc(null); }
+        Layers.Clear();
+        Entities.Clear();
+        Blocks.Clear();
+        Xrefs.Clear();
+        DxfExtras.Clear();
+        Sheets = new List<PlotSettings>();
+        Sheets.Add(new PlotSettings());
+        CurrentSheetIndex = 0;
+        CtbTables = new List<CtbTable>();
+        EnsurePresetCtbs();
+        TextStyles = new List<TextStyle>();
+        TextStyles.Add(new TextStyle("Standard", "txt", 0.0, 1.0, 0.0));
+        CurrentTextStyle = "Standard";
+        Constraints = new List<Constraint2D>();
+        Parameters = new List<ParamVar>();
+        NextConstraintId = 1;
+        LastSolve = new SolveResult();
+        PrevSelectionIds.Clear();
+        LastErased.Clear();
+        ClearHistory();
+        index.Clear();
+        byId = new Dictionary<int, Entity>();
+        pending.Clear();
+        orderById = new Dictionary<int, int>();
+        infinite = new List<Entity>();
+        assocDimIds = new Dictionary<int, bool>();
+        assocHatchIds = new Dictionary<int, bool>();
+        layerByName = new Dictionary<string, CadLayer>();
+        selCache = new List<Entity>();
+        selIndexById = new Dictionary<int, int>();
+        layerCountCache = new Dictionary<string, int>();
+        layerCountCacheVer = -1;
+        extCache = null;
+        extCacheVer = -1;
+        extCacheVisHash = 0;
+        Layers.Add(new CadLayer("0", Palette.ColorAt(0)));
+        CurrentLayer = "0";
+        NextId = 1;
+        Dirty = false;
+        FilePath = "";
+        LtScale = 1.0;
+        AnnoScale = 1.0;
+        LineTypePatterns = new Dictionary<string, List<double>>();
+        LineTypeDescs = new Dictionary<string, string>();
+        PdMode = 0;
+        PdSize = 0.0;
+        DimStyles = new List<DimStyle>();
+        DimStyle defDim = new DimStyle();
+        defDim.Name = "ISO-25";
+        DimStyles.Add(defDim);
+        CurrentDimStyle = "ISO-25";
+        Dim = defDim;
+        LayerStates = new List<LayerState>();
+        UcsOrigin = new P2(0.0, 0.0);
+        UcsAngle = 0.0;
+        UcsPrevOrigins = new List<P2>();
+        UcsPrevAngles = new List<double>();
+        SceneVersion = SceneVersion + 1;
+    }
+
+    public long VisualStyleHash() {
+        long h = 1469598103934665603L;
+        h = (h ^ (long)Layers.Count) * 1099511628211L;
+        h = (h ^ (long)Math.Round(LtScale * 10000.0)) * 1099511628211L;
+        h = (h ^ (long)PdMode) * 1099511628211L;
+        h = (h ^ (long)Math.Round(PdSize * 10000.0)) * 1099511628211L;
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            CadLayer l = Layers[i];
+            h = (h ^ (l.Visible ? 1L : 0L)) * 1099511628211L;
+            h = (h ^ (l.Frozen ? 2L : 0L)) * 1099511628211L;
+            h = (h ^ (long)l.Color) * 1099511628211L;
+            h = (h ^ (long)l.LineWeight) * 1099511628211L;
+            string lt = l.LineType;
+            for (int k = 0; k < lt.Length; k = k + 1) {
+                h = (h ^ (long)lt[k]) * 1099511628211L;
+            }
+        }
+        h = (h ^ (long)TextStyles.Count) * 1099511628211L;
+        for (int i = 0; i < TextStyles.Count; i = i + 1) {
+            TextStyle ts = TextStyles[i];
+            h = (h ^ (long)Math.Round(ts.WidthFactor * 10000.0)) * 1099511628211L;
+            h = (h ^ (long)Math.Round(ts.Oblique * 10000.0)) * 1099511628211L;
+            for (int k = 0; k < ts.Font.Length; k = k + 1) {
+                h = (h ^ (long)ts.Font[k]) * 1099511628211L;
+            }
+        }
+        return h;
+    }
+
+    // ---- UCS（用户坐标系）----
+
+    public bool IsWorldUcs() {
+        double a = Geo.NormDeg(UcsAngle);
+        return Math.Abs(UcsOrigin.X) < 1e-9 && Math.Abs(UcsOrigin.Y) < 1e-9 && (a < 1e-6 || Math.Abs(a - 360.0) < 1e-6);
+    }
+
+    public P2 WorldToUcs(P2 w) {
+        if (w == null) { return new P2(0.0, 0.0); }
+        double dx = w.X - UcsOrigin.X;
+        double dy = w.Y - UcsOrigin.Y;
+        if (Math.Abs(Geo.NormDeg(UcsAngle)) < 1e-9) { return new P2(dx, dy); }
+        double r = Geo.Rad(UcsAngle);
+        double cs = Math.Cos(r);
+        double sn = Math.Sin(r);
+        return new P2(dx * cs + dy * sn, -dx * sn + dy * cs);
+    }
+
+    public P2 UcsToWorld(P2 u) {
+        if (u == null) { return UcsOrigin.Copy(); }
+        if (Math.Abs(Geo.NormDeg(UcsAngle)) < 1e-9) { return new P2(UcsOrigin.X + u.X, UcsOrigin.Y + u.Y); }
+        double r = Geo.Rad(UcsAngle);
+        double cs = Math.Cos(r);
+        double sn = Math.Sin(r);
+        return new P2(UcsOrigin.X + u.X * cs - u.Y * sn, UcsOrigin.Y + u.X * sn + u.Y * cs);
+    }
+
+    public P2 UcsDeltaToWorld(double dx, double dy) {
+        if (Math.Abs(Geo.NormDeg(UcsAngle)) < 1e-9) { return new P2(dx, dy); }
+        double r = Geo.Rad(UcsAngle);
+        double cs = Math.Cos(r);
+        double sn = Math.Sin(r);
+        return new P2(dx * cs - dy * sn, dx * sn + dy * cs);
+    }
+
+    public double WorldToUcsAngle(double deg) { return Geo.NormDeg(deg - UcsAngle); }
+    public double UcsToWorldAngle(double deg) { return Geo.NormDeg(deg + UcsAngle); }
+
+    public void SetUcs(P2 origin, double angleDeg) {
+        if (UcsPrevOrigins.Count >= 16) {
+            UcsPrevOrigins.RemoveAt(0);
+            UcsPrevAngles.RemoveAt(0);
+        }
+        UcsPrevOrigins.Add(UcsOrigin.Copy());
+        UcsPrevAngles.Add(UcsAngle);
+        UcsOrigin = origin != null ? origin.Copy() : new P2(0.0, 0.0);
+        UcsAngle = Geo.NormDeg(angleDeg);
+        Dirty = true;
+    }
+
+    public bool RestorePrevUcs() {
+        if (UcsPrevOrigins.Count == 0) { return false; }
+        int last = UcsPrevOrigins.Count - 1;
+        UcsOrigin = UcsPrevOrigins[last];
+        UcsAngle = UcsPrevAngles[last];
+        UcsPrevOrigins.RemoveAt(last);
+        UcsPrevAngles.RemoveAt(last);
+        Dirty = true;
+        return true;
+    }
+
+    public void ResetUcs() {
+        if (!IsWorldUcs()) { SetUcs(new P2(0.0, 0.0), 0.0); }
+    }
+
+    // ---- 图层 ----
+
+    // ---- 打印图纸 ----
+
+    public PlotSettings CurrentSheet() {
+        if (Sheets.Count == 0) { Sheets.Add(new PlotSettings()); }
+        if (CurrentSheetIndex < 0 || CurrentSheetIndex >= Sheets.Count) { CurrentSheetIndex = 0; }
+        return Sheets[CurrentSheetIndex];
+    }
+
+    public int FindSheet(string name) {
+        for (int i = 0; i < Sheets.Count; i = i + 1) {
+            if (Sheets[i].Name.ToLower() == name.ToLower()) { return i; }
+        }
+        return -1;
+    }
+
+    // ---- CTB 打印样式表 ----
+
+    void EnsurePresetCtbs() {
+        if (FindCtbRaw("acad.ctb") == null) { CtbTables.Add(CtbTable.Preset("acad.ctb")); }
+        if (FindCtbRaw("monochrome.ctb") == null) { CtbTables.Add(CtbTable.Preset("monochrome.ctb")); }
+        if (FindCtbRaw("grayscale.ctb") == null) { CtbTables.Add(CtbTable.Preset("grayscale.ctb")); }
+    }
+
+    CtbTable FindCtbRaw(string name) {
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < CtbTables.Count; i = i + 1) {
+            if (CtbTables[i].Name.ToLower() == low) { return CtbTables[i]; }
+        }
+        return null;
+    }
+
+    public CtbTable FindCtb(string name) {
+        if (name == null || name.Trim() == "") { return null; }
+        CtbTable found = FindCtbRaw(name);
+        if (found != null) { return found; }
+        string clean = name.Trim();
+        string low = clean.ToLower();
+        if (low == "acad.ctb" || low == "monochrome.ctb" || low == "mono" || low == "grayscale.ctb" || low == "gray") {
+            return CtbTable.Preset(low);
+        }
+        if (File.Exists(clean)) {
+            CtbTable loaded = CtbTable.LoadFile(clean);
+            if (loaded != null) {
+                CtbTables.Add(loaded);
+                return loaded;
+            }
+        }
+        return null;
+    }
+
+    public CtbTable LoadCtbFile(string path) {
+        if (path == null || !File.Exists(path)) { return null; }
+        CtbTable loaded = CtbTable.LoadFile(path);
+        if (loaded != null) { SetCtb(loaded); }
+        return loaded;
+    }
+
+    public void SetCtb(CtbTable tbl) {
+        if (tbl == null) { return; }
+        string low = tbl.Name.ToLower();
+        for (int i = 0; i < CtbTables.Count; i = i + 1) {
+            if (CtbTables[i].Name.ToLower() == low) {
+                CtbTables[i] = tbl;
+                Dirty = true;
+                return;
+            }
+        }
+        CtbTables.Add(tbl);
+        Dirty = true;
+    }
+
+    // ---- 文字样式 ----
+
+    public TextStyle FindTextStyle(string name) {
+        if (name == null) { return null; }
+        for (int i = 0; i < TextStyles.Count; i = i + 1) {
+            if (TextStyles[i].Name == name) { return TextStyles[i]; }
+        }
+        string low = name.ToLower();
+        for (int i = 0; i < TextStyles.Count; i = i + 1) {
+            if (TextStyles[i].Name.ToLower() == low) { return TextStyles[i]; }
+        }
+        return null;
+    }
+
+    public TextStyle EnsureTextStyle(string name, string font, double height, double widthFactor, double oblique) {
+        string clean = name.Trim();
+        if (clean == "") { clean = "Standard"; }
+        TextStyle existing = FindTextStyle(clean);
+        if (existing != null) {
+            if (font != "") { existing.Font = font; }
+            if (height >= 0.0) { existing.Height = height; }
+            if (widthFactor > 0.0) { existing.WidthFactor = widthFactor; }
+            existing.Oblique = oblique;
+            Dirty = true;
+            return existing;
+        }
+        TextStyle ts = new TextStyle(clean, font, height, widthFactor, oblique);
+        TextStyles.Add(ts);
+        Dirty = true;
+        return ts;
+    }
+
+    public double TextWidthFactor(string styleName) {
+        TextStyle ts = FindTextStyle(styleName);
+        return ts != null ? ts.WidthFactor : 1.0;
+    }
+
+    // ---- 命名标注样式（DIMSTYLE） ----
+
+    public DimStyle FindDimStyle(string name) {
+        if (name == null) { return null; }
+        for (int i = 0; i < DimStyles.Count; i = i + 1) {
+            if (DimStyles[i].Name == name) { return DimStyles[i]; }
+        }
+        string low = name.ToLower();
+        for (int i = 0; i < DimStyles.Count; i = i + 1) {
+            if (DimStyles[i].Name.ToLower() == low) { return DimStyles[i]; }
+        }
+        return null;
+    }
+
+    public DimStyle EnsureDimStyle(string name) {
+        string clean = name == null ? "" : name.Trim();
+        if (clean == "") { clean = "ISO-25"; }
+        DimStyle existing = FindDimStyle(clean);
+        if (existing != null) { return existing; }
+        DimStyle created = Dim != null ? Dim.Copy() : new DimStyle();
+        created.Name = clean;
+        DimStyles.Add(created);
+        Dirty = true;
+        return created;
+    }
+
+    public DimStyle SetCurrentDimStyle(string name) {
+        DimStyle st = FindDimStyle(name);
+        if (st == null) { return null; }
+        CurrentDimStyle = st.Name;
+        Dim = st;
+        Dirty = true;
+        return st;
+    }
+
+    // 将命名标注样式参数同步回所有引用该样式的标注实体（支持动态样式刷新）
+    public int ApplyDimStyleToMatching(string styleName) {
+        DimStyle st = FindDimStyle(styleName);
+        if (st == null) { return 0; }
+        string low = st.Name.ToLower();
+        int updated = 0;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (!(e is DimBase)) { continue; }
+            DimBase d = (DimBase)e;
+            string sn = d.StyleName == null || d.StyleName == "" ? "ISO-25" : d.StyleName;
+            if (sn.ToLower() != low) { continue; }
+            NoteModify(d);
+            d.ApplyStyle(st);
+            d.GeometryChanged();
+            updated = updated + 1;
+        }
+        if (updated > 0) {
+            Dirty = true;
+            SceneVersion = SceneVersion + 1;
+        }
+        return updated;
+    }
+
+    // ---- 命名图层状态（LAYERSTATE / LAS） ----
+
+    public LayerState FindLayerState(string name) {
+        if (name == null) { return null; }
+        for (int i = 0; i < LayerStates.Count; i = i + 1) {
+            if (LayerStates[i].Name == name) { return LayerStates[i]; }
+        }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < LayerStates.Count; i = i + 1) {
+            if (LayerStates[i].Name.ToLower() == low) { return LayerStates[i]; }
+        }
+        return null;
+    }
+
+    public LayerState SaveNamedLayerState(string name, string desc) {
+        string clean = name == null ? "" : name.Trim();
+        if (clean == "") { return null; }
+        LayerState ls = new LayerState(clean, desc);
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            ls.Entries.Add(LayerStateEntry.FromLayer(Layers[i]));
+        }
+        for (int i = 0; i < LayerStates.Count; i = i + 1) {
+            if (LayerStates[i].Name.ToLower() == clean.ToLower()) {
+                LayerStates[i] = ls;
+                Dirty = true;
+                return ls;
+            }
+        }
+        LayerStates.Add(ls);
+        Dirty = true;
+        return ls;
+    }
+
+    public int RestoreNamedLayerState(string name, int mask) {
+        LayerState ls = FindLayerState(name);
+        if (ls == null) { return -1; }
+        int useMask = mask > 0 ? mask : LayerState.MaskAll;
+        int affected = 0;
+        for (int i = 0; i < ls.Entries.Count; i = i + 1) {
+            LayerStateEntry e = ls.Entries[i];
+            CadLayer l = FindLayer(e.Name);
+            if (l == null) { continue; }
+            if ((useMask & LayerState.MaskVisible) != 0) { l.Visible = e.Visible; }
+            if ((useMask & LayerState.MaskFrozen) != 0) { l.Frozen = e.Frozen; }
+            if ((useMask & LayerState.MaskLocked) != 0) { l.Locked = e.Locked; }
+            if ((useMask & LayerState.MaskPlot) != 0) { l.Plottable = e.Plottable; }
+            if ((useMask & LayerState.MaskColor) != 0) { l.Color = e.Color; }
+            if ((useMask & LayerState.MaskLineType) != 0) { l.LineType = e.LineType; }
+            if ((useMask & LayerState.MaskLineWeight) != 0) { l.LineWeight = e.LineWeight; }
+            affected = affected + 1;
+        }
+        layerByName.Clear();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return affected;
+    }
+
+    public bool DeleteLayerState(string name) {
+        if (name == null) { return false; }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < LayerStates.Count; i = i + 1) {
+            if (LayerStates[i].Name.ToLower() == low) {
+                LayerStates.RemoveAt(i);
+                Dirty = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool RenameLayerState(string oldName, string newName) {
+        string clean = newName == null ? "" : newName.Trim();
+        if (clean == "" || FindLayerState(clean) != null) { return false; }
+        LayerState ls = FindLayerState(oldName);
+        if (ls == null) { return false; }
+        ls.Name = clean;
+        Dirty = true;
+        return true;
+    }
+
+    public string ExportLayerStateJson(string name) {
+        LayerState ls = FindLayerState(name);
+        if (ls == null) { return ""; }
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("format", "ZanCAD-LayerState");
+        root.PutInt("version", 1);
+        ls.Write(root);
+        return root.ToJson();
+    }
+
+    public LayerState ImportLayerStateJson(string text) {
+        if (text == null || text.Trim() == "") { return null; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); }
+        catch (Exception) { root = null; }
+        if (root == null || !root.IsObject()) { return null; }
+        LayerState ls = LayerState.Read(root);
+        if (ls.Name == "") { return null; }
+        for (int i = 0; i < LayerStates.Count; i = i + 1) {
+            if (LayerStates[i].Name.ToLower() == ls.Name.ToLower()) {
+                LayerStates[i] = ls;
+                Dirty = true;
+                return ls;
+            }
+        }
+        LayerStates.Add(ls);
+        Dirty = true;
+        return ls;
+    }
+
+    // ---- 商业级图纸体检与自动修复引擎（AUDIT） ----
+
+    static bool IsFinite(double v) { return (v == v) && Math.Abs(v) < 1e100; }
+    static bool IsFinitePt(P2 p) { return p != null && Document.IsFinite(p.X) && Document.IsFinite(p.Y); }
+
+    static string CheckDegenerateEntity(Entity e) {
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            if (!Document.IsFinitePt(l.A) || !Document.IsFinitePt(l.B)) { return "non-finite line endpoint"; }
+            if (l.A.DistTo(l.B) < 1e-12) { return "zero-length line"; }
+        } else if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            if (!Document.IsFinitePt(c.C) || !Document.IsFinite(c.R)) { return "non-finite circle"; }
+            if (c.R <= 1e-12) { return "non-positive circle radius"; }
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            if (!Document.IsFinitePt(a.C) || !Document.IsFinite(a.R) || !Document.IsFinite(a.A0) || !Document.IsFinite(a.A1)) { return "non-finite arc"; }
+            if (a.R <= 1e-12) { return "non-positive arc radius"; }
+        } else if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            if (pl.Pts == null || pl.Pts.Count < 2) { return "polyline with <2 vertices"; }
+            for (int i = 0; i < pl.Pts.Count; i = i + 1) {
+                if (!Document.IsFinitePt(pl.Pts[i])) { return "non-finite polyline vertex"; }
+            }
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (!Document.IsFinitePt(el.C) || !Document.IsFinitePt(el.Major) || !Document.IsFinite(el.Ratio)) { return "non-finite ellipse"; }
+            if (el.MajorLen() <= 1e-12 || el.Ratio <= 1e-9) { return "degenerate ellipse axes"; }
+        } else if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            if (sp.Pts == null || sp.Pts.Count < 2) { return "spline with <2 control points"; }
+            for (int i = 0; i < sp.Pts.Count; i = i + 1) {
+                if (!Document.IsFinitePt(sp.Pts[i])) { return "non-finite spline point"; }
+            }
+        } else if (e is HatchEnt) {
+            HatchEnt h = (HatchEnt)e;
+            if (h.Loops == null || h.Loops.Count == 0) { return "hatch with no boundary loops"; }
+        } else if (e is PointEnt) {
+            if (!Document.IsFinitePt(((PointEnt)e).P)) { return "non-finite point"; }
+        }
+        return "";
+    }
+
+    public AuditReport Audit(bool fix) {
+        AuditReport rep = new AuditReport();
+        rep.CheckedEntities = Entities.Count;
+        rep.CheckedLayers = Layers.Count;
+        bool txOpened = false;
+        if (fix) {
+            Checkpoint();
+            txOpened = true;
+        }
+
+        // 1. 文档级状态与默认符号表检查
+        if (FindLayer("0") == null) {
+            rep.Note("Missing layer 0", fix);
+            if (fix) { Layers.Insert(0, new CadLayer("0", Palette.ColorAt(0))); layerByName.Clear(); }
+        }
+        if (FindLayer(CurrentLayer) == null) {
+            rep.Note("Invalid CurrentLayer '" + CurrentLayer + "'", fix);
+            if (fix) { CurrentLayer = "0"; }
+        }
+        if (DimStyles.Count == 0) {
+            rep.Note("Empty DimStyles table", fix);
+            if (fix) {
+                DimStyle d0 = new DimStyle();
+                d0.Name = "ISO-25";
+                DimStyles.Add(d0);
+                CurrentDimStyle = "ISO-25";
+                Dim = d0;
+            }
+        } else if (FindDimStyle(CurrentDimStyle) == null || Dim == null) {
+            rep.Note("Invalid CurrentDimStyle '" + CurrentDimStyle + "'", fix);
+            if (fix) {
+                CurrentDimStyle = DimStyles[0].Name;
+                Dim = DimStyles[0];
+            }
+        }
+        if (TextStyles.Count == 0) {
+            rep.Note("Empty TextStyles table", fix);
+            if (fix) {
+                TextStyles.Add(new TextStyle("Standard", "txt", 0.0, 1.0, 0.0));
+                CurrentTextStyle = "Standard";
+            }
+        } else if (FindTextStyle(CurrentTextStyle) == null) {
+            rep.Note("Invalid CurrentTextStyle '" + CurrentTextStyle + "'", fix);
+            if (fix) { CurrentTextStyle = TextStyles[0].Name; }
+        }
+
+        // 2. 实体 ID 唯一性 & NextId 下界检查
+        int maxId = 0;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i].Id > maxId) { maxId = Entities[i].Id; }
+        }
+        if (NextId <= maxId) {
+            rep.Note("NextId (" + Convert.ToString(NextId) + ") <= max entity Id (" + Convert.ToString(maxId) + ")", fix);
+            if (fix) { NextId = maxId + 1; }
+        }
+        Dictionary<int, bool> seenIds = new Dictionary<int, bool>();
+        bool dupFixed = false;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (e.Id <= 0 || seenIds.ContainsKey(e.Id)) {
+                rep.Note("Invalid or duplicate entity Id #" + Convert.ToString(e.Id) + " (" + e.Kind() + ")", fix);
+                if (fix) {
+                    int newId = NextId;
+                    NextId = NextId + 1;
+                    e.Id = newId;
+                    seenIds.Add(newId, true);
+                    dupFixed = true;
+                }
+            } else {
+                seenIds.Add(e.Id, true);
+            }
+        }
+        if (fix && dupFixed) { RebuildIndex(); }
+
+        // 3. 退化几何 & 孤立块引用检测（先收集后清理）
+        List<Entity> toRemove = new List<Entity>();
+        Dictionary<int, bool> removeIds = new Dictionary<int, bool>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            string degen = Document.CheckDegenerateEntity(e);
+            if (degen != "") {
+                rep.Note("Entity #" + Convert.ToString(e.Id) + " (" + e.Kind() + "): " + degen, fix);
+                toRemove.Add(e);
+                if (!removeIds.ContainsKey(e.Id)) { removeIds.Add(e.Id, true); }
+                continue;
+            }
+            if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                if (ins.Def == null || FindBlock(ins.Def.Name) == null) {
+                    rep.Note("Entity #" + Convert.ToString(e.Id) + " (insert): orphan block definition", fix);
+                    toRemove.Add(e);
+                    if (!removeIds.ContainsKey(e.Id)) { removeIds.Add(e.Id, true); }
+                }
+            }
+        }
+        if (fix && toRemove.Count > 0) {
+            for (int i = 0; i < toRemove.Count; i = i + 1) {
+                Remove(toRemove[i]);
+                rep.RemovedEntities = rep.RemovedEntities + 1;
+            }
+        }
+
+        // 构建存活 ID 集合（fix=false 时模拟保留，fix=true 时已删除）
+        Dictionary<int, bool> liveIds = new Dictionary<int, bool>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (!liveIds.ContainsKey(Entities[i].Id)) { liveIds.Add(Entities[i].Id, true); }
+        }
+
+        // 4. 图层引用、标注关联、标注/文字样式引用检查
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (!fix && removeIds.ContainsKey(e.Id)) { continue; }
+            if (e.Layer == null || e.Layer.Trim() == "") {
+                rep.Note("Entity #" + Convert.ToString(e.Id) + " has empty layer", fix);
+                if (fix) { NoteModify(e); e.Layer = "0"; }
+            } else if (FindLayer(e.Layer) == null) {
+                rep.Note("Entity #" + Convert.ToString(e.Id) + " references missing layer '" + e.Layer + "'", fix);
+                if (fix) { EnsureLayer(e.Layer, Palette.ColorAt(0)); }
+            }
+            if (e is DimBase) {
+                DimBase db = (DimBase)e;
+                if (db.RefId1 >= 0 && !liveIds.ContainsKey(db.RefId1)) {
+                    rep.Note("Dimension #" + Convert.ToString(e.Id) + " has dangling RefId1 #" + Convert.ToString(db.RefId1), fix);
+                    if (fix) { NoteModify(e); db.RefId1 = -1; db.RefParam1 = 0; }
+                }
+                if (db.RefId2 >= 0 && !liveIds.ContainsKey(db.RefId2)) {
+                    rep.Note("Dimension #" + Convert.ToString(e.Id) + " has dangling RefId2 #" + Convert.ToString(db.RefId2), fix);
+                    if (fix) { NoteModify(e); db.RefId2 = -1; db.RefParam2 = 0; }
+                }
+                if (db.StyleName != null && db.StyleName != "" && FindDimStyle(db.StyleName) == null) {
+                    rep.Note("Dimension #" + Convert.ToString(e.Id) + " references missing DimStyle '" + db.StyleName + "'", fix);
+                    if (fix) { NoteModify(e); db.StyleName = CurrentDimStyle; }
+                }
+            }
+            if (e is TextEnt) {
+                TextEnt te = (TextEnt)e;
+                if (te.StyleName != null && te.StyleName != "" && FindTextStyle(te.StyleName) == null) {
+                    rep.Note("Text #" + Convert.ToString(e.Id) + " references missing TextStyle '" + te.StyleName + "'", fix);
+                    if (fix) { NoteModify(e); te.StyleName = CurrentTextStyle; }
+                }
+            } else if (e is MTextEnt) {
+                MTextEnt mt = (MTextEnt)e;
+                if (mt.StyleName != null && mt.StyleName != "" && FindTextStyle(mt.StyleName) == null) {
+                    rep.Note("MText #" + Convert.ToString(e.Id) + " references missing TextStyle '" + mt.StyleName + "'", fix);
+                    if (fix) { NoteModify(e); mt.StyleName = CurrentTextStyle; }
+                }
+            }
+        }
+
+        // 5. 二维约束悬空实体引用检查
+        for (int i = Constraints.Count - 1; i >= 0; i = i - 1) {
+            Constraint2D c = Constraints[i];
+            bool bad = false;
+            if (c.Refs != null) {
+                for (int ri = 0; ri < c.Refs.Count; ri = ri + 1) {
+                    if (c.Refs[ri].EntId >= 0 && !liveIds.ContainsKey(c.Refs[ri].EntId)) { bad = true; break; }
+                }
+            }
+            if (!bad && c.DimId >= 0 && !liveIds.ContainsKey(c.DimId)) { bad = true; }
+            if (bad) {
+                rep.Note("Constraint #" + Convert.ToString(c.Id) + " (" + c.Kind + ") references missing entity", fix);
+                if (fix) { Constraints.RemoveAt(i); }
+            }
+        }
+
+        // 6. 空间索引与 byId 一致性检查（BulkLoad/Insert 将全部实体入树，同时 infinite 单独登记 XlineEnt）
+        int xlineCount = 0;
+        bool byIdMismatch = false;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (e is XlineEnt) { xlineCount = xlineCount + 1; }
+            if (!byId.ContainsKey(e.Id) || byId[e.Id] != e) { byIdMismatch = true; }
+        }
+        if (byIdMismatch || index.Count() != Entities.Count || infinite.Count != xlineCount) {
+            rep.Note("SpatialIndex/byId out of sync (index=" + Convert.ToString(index.Count()) + ", expected=" + Convert.ToString(Entities.Count) + ")", fix);
+            if (fix) { RebuildIndex(); }
+        }
+
+        if (txOpened) {
+            if (rep.Fixed > 0) {
+                Commit();
+                RebuildIndex();
+                Dirty = true;
+                SceneVersion = SceneVersion + 1;
+            } else {
+                Commit();
+            }
+        }
+        return rep;
+    }
+
+    // ---- 二维几何约束与参数化 ----
+
+    public Constraint2D AddConstraint(Constraint2D c) {
+        if (c == null) { return null; }
+        if (c.Id <= 0) {
+            c.Id = NextConstraintId;
+            NextConstraintId = NextConstraintId + 1;
+        }
+        Constraints.Add(c);
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return c;
+    }
+
+    public bool RemoveConstraint(int id) {
+        for (int i = Constraints.Count - 1; i >= 0; i = i - 1) {
+            if (Constraints[i].Id == id) {
+                Constraints.RemoveAt(i);
+                Dirty = true;
+                SceneVersion = SceneVersion + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void ClearConstraints() {
+        if (Constraints.Count == 0) { return; }
+        Constraints.Clear();
+        LastSolve = new SolveResult();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+    }
+
+    public void PruneConstraints() {
+        for (int i = Constraints.Count - 1; i >= 0; i = i - 1) {
+            Constraint2D c = Constraints[i];
+            bool ok = c.Refs.Count > 0;
+            for (int k = 0; k < c.Refs.Count; k = k + 1) {
+                if (FindById(c.Refs[k].EntId) == null) { ok = false; break; }
+            }
+            if (!ok) { Constraints.RemoveAt(i); }
+        }
+    }
+
+    public ParamVar FindParam(string name) {
+        if (name == null) { return null; }
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < Parameters.Count; i = i + 1) {
+            if (Parameters[i].Name.ToLower() == low) { return Parameters[i]; }
+        }
+        return null;
+    }
+
+    public bool SetParam(string name, string expr) {
+        if (name == null || name.Trim() == "") { return false; }
+        string nm = name.Trim();
+        double val = 0.0;
+        if (!ExprEval.TryEval(expr, Parameters, out val)) { return false; }
+        ParamVar existing = FindParam(nm);
+        if (existing != null) {
+            existing.Expr = expr.Trim();
+            existing.Value = val;
+        } else {
+            Parameters.Add(new ParamVar(nm, expr, val));
+        }
+        ExprEval.RecomputeAll(Parameters);
+        Dirty = true;
+        return true;
+    }
+
+    public bool RemoveParam(string name) {
+        if (name == null) { return false; }
+        string low = name.Trim().ToLower();
+        for (int i = Parameters.Count - 1; i >= 0; i = i - 1) {
+            if (Parameters[i].Name.ToLower() == low) {
+                Parameters.RemoveAt(i);
+                Dirty = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public SolveResult SolveConstraints() {
+        if (solvingConstraints) { return LastSolve; }
+        solvingConstraints = true;
+        PruneConstraints();
+        SolveResult res = ConstraintSolver.Solve(this);
+        solvingConstraints = false;
+        return res;
+    }
+
+    // ---- 块 ----
+
+    public BlockDef FindBlock(string name) {
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            if (Blocks[i].Name.ToLower() == name.ToLower()) { return Blocks[i]; }
+        }
+        return null;
+    }
+
+    public void AddBlock(BlockDef def) {
+        if (FindBlock(def.Name) == null) { Blocks.Add(def); }
+    }
+
+    public void RefreshInserts(BlockDef def) {
+        if (def == null) { return; }
+        def.Touch();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i] is InsertEnt) {
+                InsertEnt ins = (InsertEnt)Entities[i];
+                if (ins.Def == def || (ins.Def != null && ins.Def.Name.ToLower() == def.Name.ToLower())) {
+                    ins.Def = def;
+                    ins.SyncAttribs();
+                    ins.InvalidateCache();
+                    NoteModify(ins);
+                }
+            }
+        }
+        RebuildIndex();
+    }
+
+    public List<Entity> SwapEntitiesForBlockEdit(List<Entity> nextEnts) {
+        List<Entity> prev = Entities;
+        for (int i = 0; i < prev.Count; i = i + 1) { prev[i].SetOwnerDoc(null); }
+        Entities = nextEnts;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i].Id <= 0) {
+                Entities[i].Id = NextId;
+                NextId = NextId + 1;
+            } else if (Entities[i].Id >= NextId) {
+                NextId = Entities[i].Id + 1;
+            }
+            Entities[i].SetSelectedRaw(false);
+        }
+        RebuildIndex();
+        ClearHistory();
+        return prev;
+    }
+
+    // ---- 外部参照（XREF）----
+
+    public XrefDef FindXref(string name) {
+        string low = name.Trim().ToLower();
+        for (int i = 0; i < Xrefs.Count; i = i + 1) {
+            if (Xrefs[i].Name.ToLower() == low) { return Xrefs[i]; }
+        }
+        return null;
+    }
+
+    public string AttachXref(string path, string name, bool overlay, P2 pos, double scale, double rot, out InsertEnt created) {
+        created = null;
+        string cleanName = name != null && name.Trim() != "" ? name.Trim() : System.IO.Path.GetFileNameWithoutExtension(path);
+        if (cleanName == "") { cleanName = "XREF" + Convert.ToString(Xrefs.Count + 1); }
+        XrefDef xr = FindXref(cleanName);
+        if (xr == null) {
+            xr = new XrefDef(cleanName, path, overlay);
+            Xrefs.Add(xr);
+        } else {
+            xr.FilePath = path;
+            xr.Overlay = overlay;
+            xr.Loaded = true;
+        }
+        BlockDef def = FindBlock(cleanName);
+        if (def == null) {
+            def = new BlockDef(cleanName, new P2(0.0, 0.0));
+            Blocks.Add(def);
+        }
+        def.IsXref = true;
+        def.XrefName = cleanName;
+        string err = PopulateXrefBlock(xr, def, 0);
+        if (err != "") { return err; }
+        InsertEnt ins = new InsertEnt(def, pos != null ? pos : new P2(0.0, 0.0), scale > 0.0 ? scale : 1.0, rot, false);
+        Add(ins);
+        created = ins;
+        Dirty = true;
+        return "";
+    }
+
+    public string ReloadXref(string name) {
+        XrefDef xr = FindXref(name);
+        if (xr == null) { return "XREF not found"; }
+        BlockDef def = FindBlock(xr.Name);
+        if (def == null) {
+            def = new BlockDef(xr.Name, new P2(0.0, 0.0));
+            def.IsXref = true;
+            def.XrefName = xr.Name;
+            Blocks.Add(def);
+        }
+        xr.Loaded = true;
+        string err = PopulateXrefBlock(xr, def, 0);
+        RefreshInserts(def);
+        Dirty = true;
+        return err;
+    }
+
+    public bool UnloadXref(string name) {
+        XrefDef xr = FindXref(name);
+        if (xr == null) { return false; }
+        xr.Loaded = false;
+        BlockDef def = FindBlock(xr.Name);
+        if (def != null) {
+            def.Ents.Clear();
+            RefreshInserts(def);
+        }
+        Dirty = true;
+        return true;
+    }
+
+    public bool DetachXref(string name) {
+        XrefDef xr = FindXref(name);
+        if (xr == null) { return false; }
+        string low = xr.Name.ToLower();
+        for (int i = Entities.Count - 1; i >= 0; i = i - 1) {
+            if (Entities[i] is InsertEnt) {
+                InsertEnt ins = (InsertEnt)Entities[i];
+                if (ins.Def != null && ins.Def.Name.ToLower() == low) { Remove(ins); }
+            }
+        }
+        for (int i = Blocks.Count - 1; i >= 0; i = i - 1) {
+            if (Blocks[i].Name.ToLower() == low) { Blocks.RemoveAt(i); }
+        }
+        for (int i = Xrefs.Count - 1; i >= 0; i = i - 1) {
+            if (Xrefs[i].Name.ToLower() == low) { Xrefs.RemoveAt(i); }
+        }
+        RebuildIndex();
+        Dirty = true;
+        return true;
+    }
+
+    public bool BindXref(string name) {
+        XrefDef xr = FindXref(name);
+        if (xr == null) { return false; }
+        if (!xr.Loaded) { ReloadXref(xr.Name); }
+        BlockDef def = FindBlock(xr.Name);
+        if (def != null) {
+            def.IsXref = false;
+            def.XrefName = "";
+            RefreshInserts(def);
+        }
+        for (int i = Xrefs.Count - 1; i >= 0; i = i - 1) {
+            if (Xrefs[i].Name.ToLower() == xr.Name.ToLower()) { Xrefs.RemoveAt(i); }
+        }
+        Dirty = true;
+        return true;
+    }
+
+    public void ReloadAllXrefs() {
+        for (int i = 0; i < Xrefs.Count; i = i + 1) {
+            XrefDef xr = Xrefs[i];
+            if (!xr.Loaded) { continue; }
+            BlockDef def = FindBlock(xr.Name);
+            if (def == null) {
+                def = new BlockDef(xr.Name, new P2(0.0, 0.0));
+                def.IsXref = true;
+                def.XrefName = xr.Name;
+                Blocks.Add(def);
+            }
+            PopulateXrefBlock(xr, def, 0);
+            RefreshInserts(def);
+        }
+    }
+
+    string PopulateXrefBlock(XrefDef xr, BlockDef def, int depth) {
+        if (depth > 6) { xr.LastError = "Circular XREF"; return xr.LastError; }
+        string resolved = xr.ResolvePath(FilePath);
+        if (resolved == "" || !File.Exists(resolved)) {
+            xr.LastError = "File not found";
+            return xr.LastError;
+        }
+        Document ext = new Document();
+        string err = ext.OpenInternal(resolved, depth + 1);
+        if (err != "") {
+            xr.LastError = err;
+            return err;
+        }
+        def.Ents.Clear();
+        // 按 AutoCAD 外部参照标准以 "XrefName|LayerName" 隔离外部参照图层（0 层保持共享继承）
+        for (int i = 0; i < ext.Layers.Count; i = i + 1) {
+            CadLayer el = ext.Layers[i];
+            if (el.Name == "0") { continue; }
+            string scopedName = xr.Name + "|" + el.Name;
+            if (FindLayer(scopedName) == null) {
+                CadLayer nl = EnsureLayer(scopedName, el.Color);
+                nl.LineType = el.LineType;
+                nl.LineWeight = el.LineWeight;
+                nl.Plottable = el.Plottable;
+                nl.Visible = el.Visible;
+                nl.Frozen = el.Frozen;
+            }
+        }
+        for (int i = 0; i < ext.Blocks.Count; i = i + 1) {
+            BlockDef eb = ext.Blocks[i];
+            if (FindBlock(eb.Name) == null) { Blocks.Add(eb); }
+        }
+        for (int i = 0; i < ext.Entities.Count; i = i + 1) {
+            Entity e = ext.Entities[i];
+            // 嵌套 XREF 中跳过 Overlay 参照
+            if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                if (ins.Def != null && ins.Def.IsXref) {
+                    XrefDef subXr = ext.FindXref(ins.Def.XrefName);
+                    if (subXr != null && subXr.Overlay) { continue; }
+                }
+            }
+            Entity cloned = e.Clone();
+            if (cloned.Layer != "" && cloned.Layer != "0") {
+                cloned.Layer = xr.Name + "|" + cloned.Layer;
+            }
+            def.Ents.Add(cloned);
+        }
+        xr.LastError = "";
+        def.Touch();
+        return "";
+    }
+
+    void RebuildLayerMap() {
+        layerByName.Clear();
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            CadLayer l = Layers[i];
+            if (!layerByName.ContainsKey(l.Name)) { layerByName.Add(l.Name, l); }
+        }
+    }
+
+    public CadLayer FindLayer(string name) {
+        if (Layers.Count <= 8) {
+            for (int i = 0; i < Layers.Count; i = i + 1) {
+                if (Layers[i].Name == name) { return Layers[i]; }
+            }
+            return null;
+        }
+        if (layerByName.Count != Layers.Count) { RebuildLayerMap(); }
+        if (layerByName.ContainsKey(name)) {
+            CadLayer hit = layerByName[name];
+            if (hit.Name == name) { return hit; }
+            RebuildLayerMap();
+            if (layerByName.ContainsKey(name)) { return layerByName[name]; }
+        }
+        return null;
+    }
+
+    public CadLayer EnsureLayer(string name, int color) {
+        CadLayer l = FindLayer(name);
+        if (l != null) { return l; }
+        CadLayer nl = new CadLayer(name, color);
+        Layers.Add(nl);
+        if (!layerByName.ContainsKey(name)) { layerByName.Add(name, nl); }
+        return nl;
+    }
+
+    public string NewLayerName() {
+        int n = Layers.Count;
+        string name = "Layer" + Convert.ToString(n);
+        while (FindLayer(name) != null) {
+            n = n + 1;
+            name = "Layer" + Convert.ToString(n);
+        }
+        return name;
+    }
+
+    public bool IsLayerUsed(string name) {
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i].Layer == name) { return true; }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                if (b.Ents[k].Layer == name) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public bool RenameLayer(string oldName, string newName) {
+        string nn = newName.Trim();
+        if (oldName == "" || oldName == "0" || nn == "" || oldName == nn) { return false; }
+        CadLayer l = FindLayer(oldName);
+        if (l == null || FindLayer(nn) != null) { return false; }
+        Checkpoint();
+        l.Name = nn;
+        if (CurrentLayer == oldName) { CurrentLayer = nn; }
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i].Layer == oldName) {
+                NoteModify(Entities[i]);
+                Entities[i].Layer = nn;
+            }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                if (b.Ents[k].Layer == oldName) { b.Ents[k].Layer = nn; }
+            }
+        }
+        Commit();
+        layerByName.Clear();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return true;
+    }
+
+    public bool RenameBlock(string oldName, string newName) {
+        string nn = newName.Trim();
+        if (oldName == "" || nn == "") { return false; }
+        BlockDef def = FindBlock(oldName);
+        if (def == null || def.Anonymous || def.IsXref || def.Name == nn) { return false; }
+        BlockDef conflict = FindBlock(nn);
+        if (conflict != null && conflict != def) { return false; }
+        string orig = def.Name;
+        Checkpoint();
+        open.RenameKind = "block";
+        open.RenameOld = orig;
+        open.RenameNew = nn;
+        def.Name = nn;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i] is InsertEnt) {
+                InsertEnt ins = (InsertEnt)Entities[i];
+                if (ins.Def == def) { NoteModify(ins); }
+            }
+        }
+        Commit();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return true;
+    }
+
+    public bool RenameTextStyle(string oldName, string newName) {
+        string nn = newName.Trim();
+        if (oldName == "" || oldName.ToLower() == "standard" || nn == "") { return false; }
+        TextStyle ts = FindTextStyle(oldName);
+        if (ts == null || ts.Name == nn) { return false; }
+        TextStyle conflict = FindTextStyle(nn);
+        if (conflict != null && conflict != ts) { return false; }
+        string orig = ts.Name;
+        Checkpoint();
+        open.RenameKind = "style";
+        open.RenameOld = orig;
+        open.RenameNew = nn;
+        ts.Name = nn;
+        if (CurrentTextStyle.ToLower() == orig.ToLower()) { CurrentTextStyle = nn; }
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (e is TextEnt && ((TextEnt)e).StyleName.ToLower() == orig.ToLower()) {
+                NoteModify(e);
+                ((TextEnt)e).StyleName = nn;
+            } else if (e is MTextEnt && ((MTextEnt)e).StyleName.ToLower() == orig.ToLower()) {
+                NoteModify(e);
+                ((MTextEnt)e).StyleName = nn;
+            } else if (e is LeaderEnt && ((LeaderEnt)e).StyleName.ToLower() == orig.ToLower()) {
+                NoteModify(e);
+                ((LeaderEnt)e).StyleName = nn;
+            }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                Entity be = b.Ents[k];
+                if (be is TextEnt && ((TextEnt)be).StyleName.ToLower() == orig.ToLower()) { ((TextEnt)be).StyleName = nn; }
+                else if (be is MTextEnt && ((MTextEnt)be).StyleName.ToLower() == orig.ToLower()) { ((MTextEnt)be).StyleName = nn; }
+                else if (be is LeaderEnt && ((LeaderEnt)be).StyleName.ToLower() == orig.ToLower()) { ((LeaderEnt)be).StyleName = nn; }
+            }
+        }
+        Commit();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return true;
+    }
+
+    public string DeleteLayer(string name) {
+        if (name == "0") { return "Cannot delete layer 0"; }
+        CadLayer l = FindLayer(name);
+        if (l == null) { return "Layer not found"; }
+        if (IsLayerUsed(name)) { return "Layer is in use"; }
+        Checkpoint();
+        if (CurrentLayer == name) { CurrentLayer = "0"; }
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            if (Layers[i].Name == name) { Layers.RemoveAt(i); break; }
+        }
+        Commit();
+        layerByName.Clear();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return "";
+    }
+
+    public string MergeLayer(string srcName, string dstName) {
+        CadLayer src = FindLayer(srcName);
+        CadLayer dst = FindLayer(dstName);
+        if (src == null || dst == null) { return "Layer not found"; }
+        if (src.Name == "0") { return "Cannot merge layer 0"; }
+        if (src.Name == dst.Name) { return "Cannot merge a layer into itself"; }
+        Checkpoint();
+        if (CurrentLayer == src.Name) { CurrentLayer = dst.Name; }
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i].Layer == src.Name) {
+                NoteModify(Entities[i]);
+                Entities[i].Layer = dst.Name;
+            }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                if (b.Ents[k].Layer == src.Name) { b.Ents[k].Layer = dst.Name; }
+            }
+        }
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            if (Layers[i].Name == src.Name) { Layers.RemoveAt(i); break; }
+        }
+        Commit();
+        layerByName.Clear();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return "";
+    }
+
+    public string ForceDeleteLayer(string name, out int removedCount) {
+        removedCount = 0;
+        CadLayer l = FindLayer(name);
+        if (l == null) { return "Layer not found"; }
+        if (l.Name == "0" || l.Name.ToLower() == "defpoints") { return "Cannot delete protected layer"; }
+        Checkpoint();
+        if (CurrentLayer == l.Name) { CurrentLayer = "0"; }
+        for (int i = Entities.Count - 1; i >= 0; i = i - 1) {
+            if (Entities[i].Layer == l.Name) {
+                Remove(Entities[i]);
+                removedCount = removedCount + 1;
+            }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = b.Ents.Count - 1; k >= 0; k = k - 1) {
+                if (b.Ents[k].Layer == l.Name) { b.Ents.RemoveAt(k); }
+            }
+        }
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            if (Layers[i].Name == l.Name) { Layers.RemoveAt(i); break; }
+        }
+        Commit();
+        layerByName.Clear();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return "";
+    }
+
+    public Dictionary<string, int> LayerEntityCounts() {
+        if (layerCountCacheVer == SceneVersion) { return layerCountCache; }
+        layerCountCache = new Dictionary<string, int>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            string ln = Entities[i].Layer;
+            if (layerCountCache.ContainsKey(ln)) { layerCountCache[ln] = layerCountCache[ln] + 1; }
+            else { layerCountCache.Add(ln, 1); }
+        }
+        layerCountCacheVer = SceneVersion;
+        return layerCountCache;
+    }
+
+    public int Purge() {
+        int removed = 0;
+        Dictionary<string, bool> usedLayers = new Dictionary<string, bool>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            string ln = Entities[i].Layer;
+            if (!usedLayers.ContainsKey(ln)) { usedLayers.Add(ln, true); }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                string ln = b.Ents[k].Layer;
+                if (!usedLayers.ContainsKey(ln)) { usedLayers.Add(ln, true); }
+            }
+        }
+        List<string> deadLayers = new List<string>();
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            string ln = Layers[i].Name;
+            if (ln != "0" && !usedLayers.ContainsKey(ln)) { deadLayers.Add(ln); }
+        }
+        if (deadLayers.Count > 0) {
+            Checkpoint();
+            for (int i = 0; i < deadLayers.Count; i = i + 1) {
+                string ln = deadLayers[i];
+                if (CurrentLayer == ln) { CurrentLayer = "0"; }
+                for (int k = Layers.Count - 1; k >= 0; k = k - 1) {
+                    if (Layers[k].Name == ln) { Layers.RemoveAt(k); removed = removed + 1; }
+                }
+            }
+            Commit();
+            layerByName.Clear();
+        }
+        Dictionary<string, bool> usedBlocks = new Dictionary<string, bool>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            CollectUsedBlocks(Entities[i], usedBlocks, 0);
+        }
+        for (int i = Blocks.Count - 1; i >= 0; i = i - 1) {
+            BlockDef b = Blocks[i];
+            if (!b.Anonymous && !usedBlocks.ContainsKey(b.Name)) {
+                Blocks.RemoveAt(i);
+                removed = removed + 1;
+                Dirty = true;
+            }
+        }
+        Dictionary<string, bool> usedDims = new Dictionary<string, bool>();
+        usedDims.Add("iso-25", true);
+        if (CurrentDimStyle != null && CurrentDimStyle != "") {
+            string clow = CurrentDimStyle.ToLower();
+            if (!usedDims.ContainsKey(clow)) { usedDims.Add(clow, true); }
+        }
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (Entities[i] is DimBase) {
+                string sn = ((DimBase)Entities[i]).StyleName;
+                if (sn != null && sn != "") {
+                    string low = sn.ToLower();
+                    if (!usedDims.ContainsKey(low)) { usedDims.Add(low, true); }
+                }
+            }
+        }
+        for (int i = 0; i < Blocks.Count; i = i + 1) {
+            BlockDef b = Blocks[i];
+            for (int k = 0; k < b.Ents.Count; k = k + 1) {
+                if (b.Ents[k] is DimBase) {
+                    string sn = ((DimBase)b.Ents[k]).StyleName;
+                    if (sn != null && sn != "") {
+                        string low = sn.ToLower();
+                        if (!usedDims.ContainsKey(low)) { usedDims.Add(low, true); }
+                    }
+                }
+            }
+        }
+        for (int i = DimStyles.Count - 1; i >= 0; i = i - 1) {
+            string dn = DimStyles[i].Name == null ? "" : DimStyles[i].Name.ToLower();
+            if (!usedDims.ContainsKey(dn) && DimStyles.Count > 1) {
+                DimStyles.RemoveAt(i);
+                removed = removed + 1;
+                Dirty = true;
+            }
+        }
+        return removed;
+    }
+
+    void CollectUsedBlocks(Entity e, Dictionary<string, bool> used, int depth) {
+        if (depth > 16 || !(e is InsertEnt)) { return; }
+        InsertEnt ins = (InsertEnt)e;
+        if (ins.Def == null) { return; }
+        if (!used.ContainsKey(ins.Def.Name)) { used.Add(ins.Def.Name, true); }
+        for (int i = 0; i < ins.Def.Ents.Count; i = i + 1) {
+            CollectUsedBlocks(ins.Def.Ents[i], used, depth + 1);
+        }
+    }
+
+    public bool RenameSheet(int idx, string newName) {
+        string nn = newName.Trim();
+        if (idx < 0 || idx >= Sheets.Count || nn == "") { return false; }
+        int existing = FindSheet(nn);
+        if (existing >= 0 && existing != idx) { return false; }
+        Sheets[idx].Name = nn;
+        Dirty = true;
+        return true;
+    }
+
+    public int ColorOf(Entity e) {
+        if (e.Color == Entity.ColorByBlock) { return Palette.ColorAt(0); }
+        if (e.Color != 0) { return e.Color; }
+        CadLayer l = FindLayer(e.Layer);
+        if (l == null) { return Palette.ColorAt(0); }
+        return l.Color;
+    }
+
+    public void SetLineTypePattern(string name, List<double> pattern, string desc) {
+        if (name == null || pattern == null || pattern.Count == 0) { return; }
+        string key = name.Trim().ToUpper();
+        if (key == "" || key == "CONTINUOUS" || key == "BYLAYER" || key == "BYBLOCK") { return; }
+        List<double> cp = new List<double>();
+        for (int i = 0; i < pattern.Count; i = i + 1) { cp.Add(pattern[i]); }
+        if (LineTypePatterns.ContainsKey(key)) { LineTypePatterns[key] = cp; }
+        else { LineTypePatterns.Add(key, cp); }
+        string d = desc != null ? desc : "";
+        if (LineTypeDescs.ContainsKey(key)) { LineTypeDescs[key] = d; }
+        else { LineTypeDescs.Add(key, d); }
+    }
+
+    public List<double> LineTypePattern(string name) {
+        if (name != null) {
+            string key = name.Trim().ToUpper();
+            if (key != "" && LineTypePatterns != null && LineTypePatterns.ContainsKey(key)) {
+                List<double> src = LineTypePatterns[key];
+                List<double> cp = new List<double>();
+                for (int i = 0; i < src.Count; i = i + 1) { cp.Add(src[i]); }
+                return cp;
+            }
+        }
+        return LineTypes.Pattern(name);
+    }
+
+    public string LineTypeDescription(string name) {
+        if (name != null) {
+            string key = name.Trim().ToUpper();
+            if (key != "" && LineTypeDescs != null && LineTypeDescs.ContainsKey(key)) {
+                return LineTypeDescs[key];
+            }
+        }
+        return LineTypes.Description(name);
+    }
+
+    public bool IsVisible(Entity e) {
+        CadLayer l = FindLayer(e.Layer);
+        return l == null || (l.Visible && !l.Frozen);
+    }
+
+    public bool IsEditable(Entity e) {
+        CadLayer l = FindLayer(e.Layer);
+        return l == null || (l.Visible && !l.Frozen && !l.Locked);
+    }
+
+    public bool IsPlottable(Entity e) {
+        CadLayer l = FindLayer(e.Layer);
+        return l == null || l.Plottable;
+    }
+
+    // ---- 图元 ----
+
+    // 加入图元。在事务（Checkpoint 之后）中会记入撤销。未指定图层时放到当前层。
+    public void Add(Entity e) {
+        if (e.Layer == null || e.Layer == "") { e.Layer = CurrentLayer; }
+        if (FindLayer(e.Layer) == null) { EnsureLayer(e.Layer, Palette.ColorAt(0)); }
+        e.Id = NextId;
+        NextId = NextId + 1;
+        e.SetSelectedRaw(false);
+        e.SetOwnerDoc(this);
+        Entities.Add(e);
+        byId.Add(e.Id, e);
+        int ord = Entities.Count - 1;
+        e.OrderIndex = ord;
+        orderById.Add(e.Id, ord);
+        if (e is XlineEnt) { infinite.Add(e); }
+        if (e is DimBase && !assocDimIds.ContainsKey(e.Id)) { assocDimIds.Add(e.Id, true); }
+        if (e is HatchEnt && !assocHatchIds.ContainsKey(e.Id)) { assocHatchIds.Add(e.Id, true); }
+        index.Insert(e);
+        if (open != null) { open.Changes.Add(UndoChange.Added(e.Id)); }
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+    }
+
+    public List<DimBase> DimensionsFor(List<int> ids) {
+        List<DimBase> dims = new List<DimBase>();
+        foreach (int id in assocDimIds.Keys) {
+            Entity e = FindById(id);
+            if (!(e is DimBase)) { continue; }
+            DimBase d = (DimBase)e;
+            if (ids.IndexOf(d.RefId1) >= 0 || ids.IndexOf(d.RefId2) >= 0) { dims.Add(d); }
+        }
+        return dims;
+    }
+
+    public bool HasPlateReferences(List<int> ids) {
+        if (ids.Count == 0) { return false; }
+        if (DimensionsFor(ids).Count > 0) { return true; }
+        foreach (int hid in assocHatchIds.Keys) {
+            Entity e = FindById(hid);
+            if (!(e is HatchEnt)) { continue; }
+            HatchEnt h = (HatchEnt)e;
+            for (int i = 0; i < h.BoundaryIds.Count; i = i + 1) {
+                if (ids.IndexOf(h.BoundaryIds[i]) >= 0) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public PlateLink PlateFor(int id) {
+        for (int i = 0; i < PlateLinks.Count; i = i + 1) {
+            if (PlateLinks[i].Ids.IndexOf(id) >= 0) { return PlateLinks[i]; }
+        }
+        return null;
+    }
+
+    // 删除单个图元（在事务中记入撤销）。
+    public void Remove(Entity e) {
+        int idx = -1;
+        if (orderById.ContainsKey(e.Id)) {
+            int cand = orderById[e.Id];
+            if (cand >= 0 && cand < Entities.Count && Entities[cand].Id == e.Id) { idx = cand; }
+        }
+        if (idx < 0) {
+            for (int i = 0; i < Entities.Count; i = i + 1) {
+                if (Entities[i].Id == e.Id) { idx = i; break; }
+            }
+        }
+        if (idx < 0) { return; }
+        Entity cur = Entities[idx];
+        if (open != null) { open.Changes.Add(UndoChange.Removed(cur, idx == 0 ? 0 : Entities[idx - 1].Id)); }
+        Entities.RemoveAt(idx);
+        index.Remove(cur);
+        byId.Remove(cur.Id);
+        PlateLink link = PlateFor(cur.Id);
+        if (link != null) { PlateLinks.RemoveAt(PlateLinks.IndexOf(link)); }
+        orderById.Remove(cur.Id);
+        RemoveFromSelCache(cur.Id);
+        cur.SetOwnerDoc(null);
+        if (pending.ContainsKey(cur.Id)) { pending.Remove(cur.Id); }
+        if (assocDimIds.ContainsKey(cur.Id)) { assocDimIds.Remove(cur.Id); }
+        if (assocHatchIds.ContainsKey(cur.Id)) { assocHatchIds.Remove(cur.Id); }
+        if (cur is XlineEnt) {
+            for (int i = infinite.Count - 1; i >= 0; i = i - 1) {
+                if (infinite[i].Id == cur.Id) { infinite.RemoveAt(i); break; }
+            }
+        }
+        for (int i = idx; i < Entities.Count; i = i + 1) {
+            Entity re = Entities[i];
+            re.OrderIndex = i;
+            orderById[re.Id] = i;
+        }
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+    }
+
+    // 图元的实际线型 / 线宽（解析"随层"与顶层"随块"）。
+    public string LineTypeOf(Entity e) {
+        if (e.LineType == "ByBlock") { return "Continuous"; }
+        if (e.LineType != "" && e.LineType != "ByLayer") { return e.LineType; }
+        CadLayer l = FindLayer(e.Layer);
+        return l == null ? "Continuous" : l.LineType;
+    }
+
+    public int LineWeightOf(Entity e) {
+        if (e.LineWeight >= 0) { return e.LineWeight; }
+        if (e.LineWeight == -3 || e.LineWeight == -2) { return 25; } // DXF Default / 顶层 ByBlock ($LWDEFAULT = 0.25mm)
+        CadLayer l = FindLayer(e.Layer);
+        return l == null ? 25 : l.LineWeight;
+    }
+
+    // AutoCAD 标准三通道独立块继承：
+    // - ByBlock（颜色 62=0 / 线型 ByBlock / 线宽 -2）无论图元位于何图层，始终继承外层 INSERT 的已解析值；
+    // - ByLayer（颜色 0 / 线型空 / 线宽 -1）仅当图元位于图层 "0" 时继承外层 INSERT，否则取自身图层值。
+    public ResolvedStyle ResolveStyle(Entity e, ResolvedStyle parent) {
+        if (parent == null) {
+            return new ResolvedStyle(ColorOf(e), LineTypeOf(e), LineWeightOf(e), e.LineWeight >= 0);
+        }
+        bool onZero = e.Layer == "0";
+        int col = (e.Color == Entity.ColorByBlock || (e.Color == 0 && onZero)) ? parent.Color : ColorOf(e);
+        bool ltByLayer = e.LineType == "" || e.LineType == "ByLayer";
+        string lt = (e.LineType == "ByBlock" || (ltByLayer && onZero)) ? parent.LineType : LineTypeOf(e);
+        int lw = 25;
+        bool expLw = false;
+        if (e.LineWeight == -2 || (e.LineWeight == -1 && onZero)) {
+            lw = parent.LineWeight;
+            expLw = parent.ExplicitLw;
+        } else {
+            lw = LineWeightOf(e);
+            expLw = e.LineWeight >= 0;
+        }
+        return new ResolvedStyle(col, lt, lw, expLw);
+    }
+
+    public Entity FindById(int id) {
+        if (byId.ContainsKey(id)) { return byId[id]; }
+        return null;
+    }
+
+    // 修改图元（几何、颜色、图层）之前调用：记录修改前状态，并在下次查询前刷新空间索引。
+    public void NoteModify(Entity e) {
+        if (!byId.ContainsKey(e.Id)) { return; }
+        if (open == null) { Checkpoint(); }
+        if (open.AutoDims.ContainsKey(e.Id)) { open.AutoDims.Remove(e.Id); }
+        if (!open.Touched.ContainsKey(e.Id)) {
+            open.Touched.Add(e.Id, true);
+            open.Changes.Add(UndoChange.Modified(e.Id, e.Clone()));
+        }
+        if (!pending.ContainsKey(e.Id)) { pending.Add(e.Id, e); }
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+    }
+
+    // 把已修改图元的新包围盒写回空间索引（并在未提交事务内实时刷新关联标注）。
+    public void FlushChanges() { Flush(); }
+
+    void Flush() {
+        if (open != null) { UpdateAssociativeDims(open); }
+        if (pending.Count == 0) { return; }
+        foreach (int id in pending.Keys) {
+            Entity e = pending[id];
+            if (byId.ContainsKey(id) && byId[id] == e) { index.Insert(e); }
+        }
+        pending.Clear();
+    }
+
+    void AddToSelCache(Entity e) {
+        if (e == null) { return; }
+        if (selIndexById.ContainsKey(e.Id)) {
+            selCache[selIndexById[e.Id]] = e;
+            return;
+        }
+        selIndexById.Add(e.Id, selCache.Count);
+        SelectionVersion = SelectionVersion + 1;
+        selCache.Add(e);
+    }
+
+    void RemoveFromSelCache(int id) {
+        if (!selIndexById.ContainsKey(id)) { return; }
+        int pos = selIndexById[id];
+        int last = selCache.Count - 1;
+        if (pos != last) {
+            Entity tail = selCache[last];
+            selCache[pos] = tail;
+            selIndexById[tail.Id] = pos;
+        }
+        SelectionVersion = SelectionVersion + 1;
+        selCache.RemoveAt(last);
+        selIndexById.Remove(id);
+    }
+
+    public void OnEntitySelectedChanged(Entity e, bool on) {
+        if (e == null || !byId.ContainsKey(e.Id) || byId[e.Id] != e) { return; }
+        if (on) { AddToSelCache(e); } else { RemoveFromSelCache(e.Id); }
+    }
+
+    public List<Entity> Selection() {
+        List<Entity> outp = new List<Entity>();
+        for (int i = 0; i < selCache.Count; i = i + 1) { outp.Add(selCache[i]); }
+        if (outp.Count > 1) { SortByOrder(outp); }
+        return outp;
+    }
+
+    public BBox SelectionExtents() {
+        BBox bounds = new BBox();
+        for (int i = 0; i < selCache.Count; i = i + 1) {
+            Entity e = selCache[i];
+            if (e is XlineEnt || !IsVisible(e)) { continue; }
+            BBox b = e.Bounds();
+            if (Document.IsFinite(b.MinX) && Document.IsFinite(b.MaxX) && Document.IsFinite(b.MinY) && Document.IsFinite(b.MaxY)) {
+                bounds.AddBox(b);
+            }
+        }
+        return bounds;
+    }
+
+    public int SelectionVersion;
+    public int SelectionCount() { return selCache.Count; }
+
+    public void ClearSelection() {
+        if (selCache.Count == 0) { return; }
+        PrevSelectionIds.Clear();
+        for (int i = 0; i < selCache.Count; i = i + 1) {
+            Entity e = selCache[i];
+            PrevSelectionIds.Add(e.Id);
+            e.SetSelectedRaw(false);
+        }
+        SelectionVersion = SelectionVersion + 1;
+        selCache.Clear();
+        selIndexById.Clear();
+    }
+
+    public int SelectPrevious() {
+        int n = 0;
+        for (int i = 0; i < PrevSelectionIds.Count; i = i + 1) {
+            Entity e = FindById(PrevSelectionIds[i]);
+            if (e != null && IsEditable(e) && !e.Selected) {
+                e.Selected = true;
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    public int SelectLast() {
+        for (int i = Entities.Count - 1; i >= 0; i = i - 1) {
+            Entity e = Entities[i];
+            if (IsVisible(e) && IsEditable(e)) {
+                e.Selected = true;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    public int SelectAll() {
+        SelectionVersion = SelectionVersion + 1;
+        selCache.Clear();
+        selIndexById.Clear();
+        int n = 0;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            bool ok = IsEditable(e);
+            e.SetSelectedRaw(ok);
+            if (ok) {
+                AddToSelCache(e);
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    // 删除选中图元，返回删除数量（调用方先 Checkpoint）。
+    public int DeleteSelected() {
+        if (selCache.Count == 0) { return 0; }
+        if (selCache.Count == 1) {
+            Entity target = selCache[0];
+            Entity snap = target.Clone();
+            snap.SetSelectedRaw(false);
+            List<Entity> erasedOne = new List<Entity>();
+            erasedOne.Add(snap);
+            LastErased = erasedOne;
+            Remove(target);
+            return 1;
+        }
+        bool bulk = selCache.Count > Entities.Count / 4;
+        List<Entity> keep = new List<Entity>();
+        List<Entity> erased = new List<Entity>();
+        int removed = 0;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (e.Selected) {
+                Entity snap = e.Clone();
+                snap.SetSelectedRaw(false);
+                erased.Add(snap);
+                if (open != null) { open.Changes.Add(UndoChange.Removed(e, keep.Count == 0 ? 0 : keep[keep.Count - 1].Id)); }
+                if (!bulk) { index.Remove(e); byId.Remove(e.Id); }
+                e.SetOwnerDoc(null);
+                removed = removed + 1;
+            } else {
+                keep.Add(e);
+            }
+        }
+        Entities = keep;
+        SelectionVersion = SelectionVersion + 1;
+        selCache.Clear();
+        selIndexById.Clear();
+        if (removed > 0) {
+            LastErased = erased;
+            if (PlateLinks.Count > 0) {
+                Dictionary<int,bool> removedIds = new Dictionary<int,bool>();
+                for (int i = 0; i < erased.Count; i = i + 1) { removedIds.Add(erased[i].Id,true); }
+                for (int i = PlateLinks.Count - 1; i >= 0; i = i - 1) {
+                    PlateLink link = PlateLinks[i];
+                    for (int j = 0; j < link.Ids.Count; j = j + 1) {
+                        if (removedIds.ContainsKey(link.Ids[j])) { PlateLinks.RemoveAt(i); break; }
+                    }
+                }
+            }
+            if (bulk) { RebuildIndex(); } else { RebuildOrderMap(); }
+            Dirty = true;
+            SceneVersion = SceneVersion + 1;
+        }
+        return removed;
+    }
+
+    public int OrderOf(int id) {
+        if (byId.ContainsKey(id)) { return byId[id].OrderIndex; }
+        return orderById.ContainsKey(id) ? orderById[id] : -1;
+    }
+
+    public void SortByOrder(List<Entity> list) {
+        if (list.Count < 2) { return; }
+        QuickSortOrder(list, 0, list.Count - 1);
+    }
+
+    void QuickSortOrder(List<Entity> list, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int pivot = list[(lo + hi) / 2].OrderIndex;
+        int i = lo;
+        int j = hi;
+        while (i <= j) {
+            while (list[i].OrderIndex < pivot) { i = i + 1; }
+            while (list[j].OrderIndex > pivot) { j = j - 1; }
+            if (i <= j) {
+                Entity tmp = list[i];
+                list[i] = list[j];
+                list[j] = tmp;
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if (lo < j) { QuickSortOrder(list, lo, j); }
+        if (i < hi) { QuickSortOrder(list, i, hi); }
+    }
+
+    List<int> CaptureOrderIds() {
+        List<int> ids = new List<int>();
+        for (int i = 0; i < Entities.Count; i = i + 1) { ids.Add(Entities[i].Id); }
+        return ids;
+    }
+
+    // 调整绘图顺序（mode: "front" | "back"），记入撤销事务。返回移动的图元数。
+    public int MoveOrder(List<Entity> sel, string mode) {
+        if (sel.Count == 0 || Entities.Count < 2) { return 0; }
+        Dictionary<int, bool> want = new Dictionary<int, bool>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (byId.ContainsKey(sel[i].Id) && !want.ContainsKey(sel[i].Id)) { want.Add(sel[i].Id, true); }
+        }
+        if (want.Count == 0 || want.Count == Entities.Count) { return 0; }
+        if (open == null) { Checkpoint(); }
+        if (open.OrderBefore == null) { open.OrderBefore = open.OriginalOrder(Entities); }
+        List<Entity> head = new List<Entity>();
+        List<Entity> tail = new List<Entity>();
+        bool toFront = mode == "front";
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (want.ContainsKey(e.Id)) {
+                if (toFront) { tail.Add(e); } else { head.Add(e); }
+            } else {
+                if (toFront) { head.Add(e); } else { tail.Add(e); }
+            }
+        }
+        List<Entity> reordered = new List<Entity>();
+        for (int i = 0; i < head.Count; i = i + 1) { reordered.Add(head[i]); }
+        for (int i = 0; i < tail.Count; i = i + 1) { reordered.Add(tail[i]); }
+        Entities = reordered;
+        RebuildOrderMap();
+        Dirty = true;
+        SceneVersion = SceneVersion + 1;
+        return want.Count;
+    }
+
+    void RebuildOrderMap() {
+        orderById = new Dictionary<int, int>();
+        infinite = new List<Entity>();
+        assocDimIds = new Dictionary<int, bool>();
+        assocHatchIds = new Dictionary<int, bool>();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            e.OrderIndex = i;
+            orderById.Add(e.Id, i);
+            if (e is XlineEnt) { infinite.Add(e); }
+            if (e is DimBase) { assocDimIds.Add(e.Id, true); }
+            if (e is HatchEnt) { assocHatchIds.Add(e.Id, true); }
+        }
+    }
+
+    bool AllLayersVisible() {
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            if (!Layers[i].Visible || Layers[i].Frozen) { return false; }
+        }
+        return true;
+    }
+
+    // 包围盒与 r 相交的可见图元（空间索引查询）。
+    public List<Entity> Query(BBox r) {
+        Flush();
+        List<Entity> outp = new List<Entity>();
+        bool allVis = AllLayersVisible();
+        if (infinite.Count == 0 && allVis) {
+            index.Search(r, outp);
+            return outp;
+        }
+        List<Entity> found = new List<Entity>();
+        index.Search(r, found);
+        if (infinite.Count == 0) {
+            for (int i = 0; i < found.Count; i = i + 1) {
+                if (IsVisible(found[i])) { outp.Add(found[i]); }
+            }
+            return outp;
+        }
+        Dictionary<int, bool> seen = new Dictionary<int, bool>();
+        for (int i = 0; i < found.Count; i = i + 1) {
+            Entity e = found[i];
+            if (!allVis && !IsVisible(e)) { continue; }
+            if (!seen.ContainsKey(e.Id)) { seen.Add(e.Id, true); outp.Add(e); }
+        }
+        for (int i = 0; i < infinite.Count; i = i + 1) {
+            Entity x = infinite[i];
+            if ((!allVis && !IsVisible(x)) || seen.ContainsKey(x.Id)) { continue; }
+            if (x.HitsBox(r, 0.0)) { seen.Add(x.Id, true); outp.Add(x); }
+        }
+        return outp;
+    }
+
+    // 最近的可编辑图元（距离 <= tol）；距离相同时取后画的。
+    public Entity HitTest(P2 p, double tol) {
+        List<Entity> cands = Query(BBox.FromCorners(p.X - tol, p.Y - tol, p.X + tol, p.Y + tol));
+        Entity best = null;
+        double bestD = tol;
+        int bestOrder = -1;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            Entity e = cands[i];
+            if (!IsEditable(e)) { continue; }
+            double d = e.Distance(p, tol * 0.25);
+            if (e is DimBase) { d = Math.Min(d,((DimBase)e).LabelDistance(p)); }
+            // 填充按"区域内"命中，优先级低于真正落在线上的对象
+            if (e is HatchEnt) { d = d + tol * 0.5; }
+            if (d < bestD || (d == bestD && d <= tol && e.OrderIndex > bestOrder)) { best = e; bestD = d; bestOrder = e.OrderIndex; }
+        }
+        return best;
+    }
+
+    // Collect back-to-front only on explicit cycling. Start from the current hit.
+    public List<Entity> PickStack(P2 p, double tol) {
+        List<Entity> hits = new List<Entity>();
+        List<Entity> near = Query(BBox.FromCorners(p.X - tol, p.Y - tol, p.X + tol, p.Y + tol));
+        for (int i = 0; i < near.Count; i = i + 1) {
+            Entity e = near[i];
+            if (!IsEditable(e)) { continue; }
+            double d = e.Distance(p, tol * 0.25);
+            if (e is DimBase) { d = Math.Min(d,((DimBase)e).LabelDistance(p)); }
+            if (e is HatchEnt) { d = d + tol * 0.5; }
+            if (d <= tol) { hits.Add(e); }
+        }
+        SortByOrder(hits);
+        return hits;
+    }
+
+    // 框选：window=true 时只选完全在框内的图元，否则交叉选。
+    public int SelectBox(BBox r, bool window, double tol) {
+        List<Entity> cands = Query(r);
+        int n = 0;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            Entity e = cands[i];
+            if (!IsEditable(e)) { continue; }
+            bool hit = window ? e.InsideBox(r) : e.HitsBox(r, tol);
+            if (hit) {
+                if (!e.Selected) {
+                    e.SetSelectedRaw(true);
+                    AddToSelCache(e);
+                }
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    public BBox Extents() {
+        Flush();
+        if (AllLayersVisible()) { return index.Bounds().Copy(); }
+        long vh = VisualStyleHash();
+        if (extCache != null && extCacheVer == SceneVersion && extCacheVisHash == vh) {
+            return extCache.Copy();
+        }
+        BBox b = new BBox();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (IsVisible(Entities[i])) { b.AddBox(Entities[i].Bounds()); }
+        }
+        extCache = b;
+        extCacheVer = SceneVersion;
+        extCacheVisHash = vh;
+        return b.Copy();
+    }
+
+    // 内容整体替换后（打开文件、读快照）重建 Id 表与空间索引（STR 批量建树）。
+    void RebuildIndex() {
+        byId = new Dictionary<int, Entity>();
+        index.Clear();
+        pending.Clear();
+        layerByName.Clear();
+        SelectionVersion = SelectionVersion + 1;
+        selCache.Clear();
+        selIndexById.Clear();
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            Entity e = Entities[i];
+            if (e.Id <= 0 || byId.ContainsKey(e.Id)) {
+                e.Id = NextId;
+                NextId = NextId + 1;
+            }
+            e.SetOwnerDoc(this);
+            byId.Add(e.Id, e);
+            if (e.Selected) { AddToSelCache(e); }
+        }
+        index.BulkLoad(Entities);
+        RebuildOrderMap();
+        SceneVersion = SceneVersion + 1;
+    }
+
+    public int IndexHeight() { return index.Height(); }
+    public int IndexCount() { return index.Count(); }
+    public List<Entity> InfiniteEntities() { return infinite; }
+
+    // ---- 撤销 / 重做（增量事务） ----
+    //
+    // Checkpoint() 结束上一个事务并开启新事务。事务里只记录变化：新增的 Id、删除的图元
+    // （连同位置）、修改前的图元副本，以及图层表的前后状态。撤销/重做的代价与改动量成正比，
+    // 与图纸大小只差一次 O(n) 的列表重排。
+
+    public void Checkpoint() {
+        CommitOpen();
+        open = new UndoTx(LayerStateJson());
+        redoStack.Clear();
+        Dirty = true;
+    }
+
+    // 关联标注自动更新：当事务内修改或删除了被关联图元时，同步更新引用它的标注并纳入同一撤消事务。
+    void UpdateAssociativeDims(UndoTx t) {
+        if (t == null || t.Changes.Count == 0 || t.UpdatingDims || assocDimIds.Count == 0) { return; }
+        t.UpdatingDims = true;
+        Dictionary<int, bool> changed = new Dictionary<int, bool>();
+        for (int i = 0; i < t.Changes.Count; i = i + 1) {
+            UndoChange c = t.Changes[i];
+            if (c.Kind == UndoChange.KindModify || c.Kind == UndoChange.KindRemove) {
+                if (!changed.ContainsKey(c.Id)) { changed.Add(c.Id, true); }
+            }
+        }
+        if (changed.Count > 0) {
+            foreach (int dimId in assocDimIds.Keys) {
+                Entity de = FindById(dimId);
+                if (!(de is DimBase)) { continue; }
+                DimBase db = (DimBase)de;
+                if (!db.HasRefs()) { continue; }
+                if (t.Touched.ContainsKey(db.Id) && !t.AutoDims.ContainsKey(db.Id)) { continue; }
+                bool hit = (db.RefId1 >= 0 && changed.ContainsKey(db.RefId1))
+                    || (db.RefId2 >= 0 && changed.ContainsKey(db.RefId2));
+                if (!hit) { continue; }
+                Entity before = !t.Touched.ContainsKey(db.Id) ? db.Clone() : null;
+                if (db.UpdateFromRefs(this)) {
+                    if (before != null) {
+                        t.Touched.Add(db.Id, true);
+                        t.AutoDims.Add(db.Id, true);
+                        t.Changes.Add(UndoChange.Modified(db.Id, before));
+                    }
+                    if (!pending.ContainsKey(db.Id)) { pending.Add(db.Id, db); }
+                    Dirty = true;
+                    SceneVersion = SceneVersion + 1;
+                }
+            }
+        }
+        t.UpdatingDims = false;
+    }
+
+    // 关联填充自动更新：边界图元修改/删除后自动重建填充环与图案，并纳入同一撤销事务。
+    void UpdateAssociativeHatches(UndoTx t) {
+        if (t == null || t.Changes.Count == 0 || assocHatchIds == null || assocHatchIds.Count == 0) { return; }
+        Dictionary<int, bool> changed = new Dictionary<int, bool>();
+        for (int i = 0; i < t.Changes.Count; i = i + 1) {
+            UndoChange c = t.Changes[i];
+            if (c.Kind == UndoChange.KindModify || c.Kind == UndoChange.KindRemove) {
+                if (!changed.ContainsKey(c.Id)) { changed.Add(c.Id, true); }
+            }
+        }
+        if (changed.Count == 0) { return; }
+        foreach (int hid in assocHatchIds.Keys) {
+            Entity he = FindById(hid);
+            if (!(he is HatchEnt)) { continue; }
+            HatchEnt h = (HatchEnt)he;
+            if (!h.HasBoundaries()) { continue; }
+            if (t.Touched.ContainsKey(h.Id)) { continue; }
+            bool hit = false;
+            for (int bi = 0; bi < h.BoundaryIds.Count; bi = bi + 1) {
+                if (changed.ContainsKey(h.BoundaryIds[bi])) { hit = true; break; }
+            }
+            if (!hit) { continue; }
+            Entity before = h.Clone();
+            if (h.RebuildFromBoundaries(this)) {
+                t.Touched.Add(h.Id, true);
+                t.Changes.Add(UndoChange.Modified(h.Id, before));
+                if (!pending.ContainsKey(h.Id)) { pending.Add(h.Id, h); }
+                Dirty = true;
+                SceneVersion = SceneVersion + 1;
+            }
+        }
+    }
+
+    // 结束当前事务：补记新增/修改图元的修改后状态与图层表，非空则压入撤销栈。
+    // A link or expression alone cannot affect geometric constraints elsewhere.
+    // Actual geometry edits still run the normal solver and association updates.
+    public void CommitPlateEdit() { CommitOpen(true); }
+
+    void CommitOpen(bool plateEdit = false) {
+        if (open == null) { return; }
+        UndoTx t = open;
+        string layerSnap = "";
+        if (Constraints.Count > 0 && !solvingConstraints && (!plateEdit || t.Changes.Count > 0)) {
+            bool metaChanged = false;
+            if (t.Changes.Count == 0) {
+                layerSnap = LayerStateJson();
+                metaChanged = (layerSnap != t.LayersBefore);
+            }
+            if (t.Changes.Count > 0 || metaChanged) {
+                SolveConstraints();
+                layerSnap = "";
+            }
+        }
+        UpdateAssociativeDims(t);
+        UpdateAssociativeHatches(t);
+        open = null;
+        Flush();
+        t.LayersAfter = layerSnap != "" ? layerSnap : LayerStateJson();
+        if (t.OrderBefore != null) { t.OrderAfter = CaptureOrderIds(); }
+        for (int i = 0; i < t.Changes.Count; i = i + 1) {
+            UndoChange c = t.Changes[i];
+            if (c.Kind == UndoChange.KindRemove) { continue; }
+            Entity cur = FindById(c.Id);
+            if (cur != null) { c.After = cur.Clone(); }
+        }
+        if (t.Changes.Count == 0 && t.LayersAfter == t.LayersBefore && t.OrderBefore == null && t.RenameKind == "") { return; }
+        undoStack.Add(t);
+        if (undoStack.Count > Document.MaxUndo) { undoStack.RemoveAt(0); }
+        // 按图元快照总量控内存上限（大批量修改或重网格 3D 操作时淘汰最旧步骤，始终保留最近 5 步）
+        int totalSnaps = 0;
+        for (int i = 0; i < undoStack.Count; i = i + 1) {
+            totalSnaps = totalSnaps + undoStack[i].Changes.Count;
+        }
+        while (undoStack.Count > 5 && totalSnaps > Document.MaxUndoSnapshots) {
+            totalSnaps = totalSnaps - undoStack[0].Changes.Count;
+            undoStack.RemoveAt(0);
+        }
+    }
+
+    // 结束当前事务（命令完成时调用；Undo/Redo/下一次 Checkpoint 也会自动结束）。
+    public void Commit() { CommitOpen(); }
+
+    public bool CanUndo() { return undoStack.Count > 0 || (open != null && (open.Changes.Count > 0 || open.OrderBefore != null)); }
+    public bool CanRedo() { return redoStack.Count > 0; }
+
+    // Only the last isolated line addition may be replayed by an active chain.
+    public int HistoryLineId(bool redo) {
+        CommitOpen();
+        List<UndoTx> stack = redo ? redoStack : undoStack;
+        if (stack.Count == 0) { return -1; }
+        UndoTx tx = stack[stack.Count-1];
+        if (tx.Changes.Count != 1 || tx.OrderBefore != null || tx.RenameKind != "" || tx.LayersBefore != tx.LayersAfter) { return -1; }
+        UndoChange c = tx.Changes[0];
+        return c.Kind == UndoChange.KindAdd && c.After is LineEnt ? c.Id : -1;
+    }
+
+    public bool Undo() {
+        CommitOpen();
+        if (undoStack.Count == 0) { return false; }
+        UndoTx t = undoStack[undoStack.Count - 1];
+        undoStack.RemoveAt(undoStack.Count - 1);
+        ApplyTx(t, false);
+        redoStack.Add(t);
+        Dirty = true;
+        return true;
+    }
+
+    public bool Redo() {
+        CommitOpen();
+        if (redoStack.Count == 0) { return false; }
+        UndoTx t = redoStack[redoStack.Count - 1];
+        redoStack.RemoveAt(redoStack.Count - 1);
+        ApplyTx(t, true);
+        undoStack.Add(t);
+        Dirty = true;
+        return true;
+    }
+
+    // forward=true 重做，false 撤销。
+    // 先把要删除的 Id 一次性滤掉、把替换写进原位，最后按位置把要插回的图元并回列表。
+    void ApplyTx(UndoTx t, bool forward) {
+        Dictionary<int, bool> drop = new Dictionary<int, bool>();
+        Dictionary<int, Entity> replace = new Dictionary<int, Entity>();
+        List<UndoChange> inserts = new List<UndoChange>();
+        Dictionary<int, int> insertPos = new Dictionary<int, int>();
+        Dictionary<int, Entity> insertEnt = new Dictionary<int, Entity>();
+        int n = t.Changes.Count;
+        for (int k = 0; k < n; k = k + 1) {
+            UndoChange c = t.Changes[forward ? k : n - 1 - k];
+            bool addNow = (c.Kind == UndoChange.KindAdd && forward) || (c.Kind == UndoChange.KindRemove && !forward);
+            bool dropNow = (c.Kind == UndoChange.KindAdd && !forward) || (c.Kind == UndoChange.KindRemove && forward);
+            if (dropNow) {
+                if (!drop.ContainsKey(c.Id)) { drop.Add(c.Id, true); }
+                if (replace.ContainsKey(c.Id)) { replace.Remove(c.Id); }
+                if (insertPos.ContainsKey(c.Id)) {
+                    inserts[insertPos[c.Id]] = null;
+                    insertPos.Remove(c.Id);
+                    insertEnt.Remove(c.Id);
+                }
+            } else if (addNow) {
+                Entity src = c.Kind == UndoChange.KindAdd ? c.After : c.Before;
+                if (drop.ContainsKey(c.Id)) { drop.Remove(c.Id); }
+                if (insertPos.ContainsKey(c.Id)) {
+                    int pos = insertPos[c.Id];
+                    inserts[pos] = c;
+                    if (src != null) { insertEnt[c.Id] = src; }
+                } else {
+                    insertPos.Add(c.Id, inserts.Count);
+                    inserts.Add(c);
+                    if (src != null) { insertEnt.Add(c.Id, src); }
+                }
+            } else {
+                Entity src = forward ? c.After : c.Before;
+                if (src != null) {
+                    if (insertPos.ContainsKey(c.Id)) {
+                        insertEnt[c.Id] = src;
+                    } else {
+                        if (replace.ContainsKey(c.Id)) { replace.Remove(c.Id); }
+                        replace.Add(c.Id, src);
+                    }
+                }
+            }
+        }
+        bool fastInPlace = drop.Count == 0 && inserts.Count == 0 && t.OrderBefore == null;
+        if (fastInPlace) {
+            foreach (int rid in replace.Keys) {
+                if (!orderById.ContainsKey(rid)) { fastInPlace = false; break; }
+                int idx = orderById[rid];
+                if (idx < 0 || idx >= Entities.Count || Entities[idx].Id != rid) { fastInPlace = false; break; }
+            }
+        }
+        if (fastInPlace) {
+            foreach (int rid in replace.Keys) {
+                int idx = orderById[rid];
+                Entity oldE = Entities[idx];
+                Entity r = replace[rid].Clone();
+                bool wasSel = oldE.Selected;
+                oldE.SetOwnerDoc(null);
+                r.SetOwnerDoc(this);
+                r.SetSelectedRaw(wasSel);
+                r.OrderIndex = idx;
+                index.Remove(oldE);
+                byId[rid] = r;
+                index.Insert(r);
+                Entities[idx] = r;
+                if (wasSel) { AddToSelCache(r); } else { RemoveFromSelCache(rid); }
+                if (r is XlineEnt) {
+                    for (int xi = 0; xi < infinite.Count; xi = xi + 1) {
+                        if (infinite[xi].Id == rid) { infinite[xi] = r; break; }
+                    }
+                }
+                if (assocDimIds.ContainsKey(rid)) { assocDimIds.Remove(rid); }
+                if (r is DimBase) { assocDimIds.Add(rid, true); }
+                if (assocHatchIds.ContainsKey(rid)) { assocHatchIds.Remove(rid); }
+                if (r is HatchEnt) { assocHatchIds.Add(rid, true); }
+            }
+        } else {
+            // 大批量增删时一次 STR 建树，避免逐项重新拆分或合并 R 树节点。
+            bool bulk = drop.Count + inserts.Count > Entities.Count / 4;
+            if (bulk) { byId = new Dictionary<int, Entity>(); }
+            List<Entity> kept = new List<Entity>();
+            for (int i = 0; i < Entities.Count; i = i + 1) {
+                Entity e = Entities[i];
+                if (drop.ContainsKey(e.Id)) {
+                    if (!bulk) { index.Remove(e); byId.Remove(e.Id); }
+                    RemoveFromSelCache(e.Id);
+                    e.SetOwnerDoc(null);
+                    continue;
+                }
+                if (replace.ContainsKey(e.Id)) {
+                    Entity r = replace[e.Id].Clone();
+                    bool wasSel = e.Selected;
+                    e.SetOwnerDoc(null);
+                    r.SetOwnerDoc(this);
+                    r.SetSelectedRaw(wasSel);
+                    if (!bulk) { index.Remove(e); byId.Remove(e.Id); }
+                    byId.Add(r.Id, r);
+                    if (!bulk) { index.Insert(r); }
+                    if (wasSel) { AddToSelCache(r); } else { RemoveFromSelCache(r.Id); }
+                    kept.Add(r);
+                    continue;
+                }
+                if (bulk) { byId.Add(e.Id, e); }
+                kept.Add(e);
+            }
+            // 新图元总是追加。撤销删除时按前驱链还原，显式重排则使用事务两端的顺序。
+            List<int> order = forward ? t.OrderAfter : t.OrderBefore;
+            if (!forward && order == null && inserts.Count > 0) { order = t.OriginalOrder(kept); }
+            for (int i = 0; i < inserts.Count; i = i + 1) {
+                UndoChange c = inserts[i];
+                if (c == null || !insertEnt.ContainsKey(c.Id) || byId.ContainsKey(c.Id)) { continue; }
+                Entity e = insertEnt[c.Id].Clone();
+                e.SetOwnerDoc(this);
+                e.SetSelectedRaw(false);
+                byId.Add(e.Id, e);
+                if (!bulk) { index.Insert(e); }
+                if (order == null) { kept.Add(e); }
+                if (e.Id >= NextId) { NextId = e.Id + 1; }
+            }
+            if (order != null) {
+                kept = new List<Entity>();
+                for (int i = 0; i < order.Count; i = i + 1) { kept.Add(byId[order[i]]); }
+            }
+            Entities = kept;
+            if (bulk) { index.BulkLoad(Entities); }
+            RebuildOrderMap();
+        }
+        RestoreLayerState(forward ? t.LayersAfter : t.LayersBefore);
+        if (t.RenameKind == "block") {
+            string fromName = forward ? t.RenameOld : t.RenameNew;
+            string toName = forward ? t.RenameNew : t.RenameOld;
+            BlockDef bd = FindBlock(fromName);
+            if (bd != null) { bd.Name = toName; }
+        } else if (t.RenameKind == "style") {
+            string fromName = forward ? t.RenameOld : t.RenameNew;
+            string toName = forward ? t.RenameNew : t.RenameOld;
+            TextStyle ts = FindTextStyle(fromName);
+            if (ts != null) { ts.Name = toName; }
+            if (CurrentTextStyle.ToLower() == fromName.ToLower()) { CurrentTextStyle = toName; }
+        }
+        SceneVersion = SceneVersion + 1;
+    }
+
+    string LayerStateJson() {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("current", CurrentLayer);
+        root.PutDouble("lts", LtScale);
+        if (PdMode != 0) { root.PutInt("pdmode", PdMode); }
+        if (PdSize != 0.0) { root.PutDouble("pdsize", PdSize); }
+        root.PutDouble("ucsX", UcsOrigin.X);
+        root.PutDouble("ucsY", UcsOrigin.Y);
+        root.PutDouble("ucsA", UcsAngle);
+        JsonValue layers = JsonValue.NewArray();
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            CadLayer l = Layers[i];
+            JsonValue lo = JsonValue.NewObject();
+            lo.PutStr("name", l.Name);
+            lo.PutInt("color", l.Color);
+            lo.PutBool("visible", l.Visible);
+            if (l.Frozen) { lo.PutBool("frozen", true); }
+            lo.PutBool("locked", l.Locked);
+            lo.PutBool("plottable", l.Plottable);
+            lo.PutStr("lt", l.LineType);
+            lo.PutInt("lw", l.LineWeight);
+            layers.Append(lo);
+        }
+        root.Put("layers", layers);
+        if (Constraints.Count > 0) {
+            JsonValue ca = JsonValue.NewArray();
+            for (int i = 0; i < Constraints.Count; i = i + 1) {
+                JsonValue co = JsonValue.NewObject();
+                Constraints[i].Write(co);
+                ca.Append(co);
+            }
+            root.Put("constraints", ca);
+            root.PutInt("nextConstraintId", NextConstraintId);
+        }
+        if (Parameters.Count > 0) {
+            JsonValue pa = JsonValue.NewArray();
+            for (int i = 0; i < Parameters.Count; i = i + 1) {
+                JsonValue po = JsonValue.NewObject();
+                Parameters[i].Write(po);
+                pa.Append(po);
+            }
+            root.Put("parameters", pa);
+        }
+        PlateLink.Write(PlateLinks, root);
+        if (DimStyles.Count > 0) {
+            JsonValue dsa = JsonValue.NewArray();
+            for (int i = 0; i < DimStyles.Count; i = i + 1) {
+                JsonValue dso = JsonValue.NewObject();
+                DimStyles[i].Write(dso);
+                dsa.Append(dso);
+            }
+            root.Put("dimStyles", dsa);
+            root.PutStr("currentDimStyle", CurrentDimStyle);
+        }
+        if (LayerStates.Count > 0) {
+            JsonValue lsa = JsonValue.NewArray();
+            for (int i = 0; i < LayerStates.Count; i = i + 1) {
+                JsonValue lso = JsonValue.NewObject();
+                LayerStates[i].Write(lso);
+                lsa.Append(lso);
+            }
+            root.Put("layerStates", lsa);
+        }
+        return root.ToJson();
+    }
+
+    void RestoreLayerState(string text) {
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); }
+        catch (Exception) { root = null; }
+        if (root == null || !root.IsObject()) { return; }
+        List<CadLayer> layers = new List<CadLayer>();
+        JsonValue la = root.Get("layers");
+        if (la != null && la.IsArray()) {
+            for (int i = 0; i < la.Count(); i = i + 1) {
+                JsonValue lo = la.At(i);
+                if (lo == null || !lo.IsObject()) { continue; }
+                CadLayer l = new CadLayer(lo.Str("name", "0"), (int)lo.Long("color", (long)Palette.ColorAt(0)));
+                l.Visible = lo.Bool("visible", true);
+                l.Frozen = lo.Bool("frozen", false);
+                l.Locked = lo.Bool("locked", false);
+                l.Plottable = lo.Bool("plottable", l.Name.ToLower() != "defpoints");
+                l.LineType = lo.Str("lt", "Continuous");
+                l.LineWeight = lo.Int("lw", 25);
+                layers.Add(l);
+            }
+        }
+        if (layers.Count == 0) { layers.Add(new CadLayer("0", Palette.ColorAt(0))); }
+        Layers = layers;
+        layerByName.Clear();
+        LtScale = root.Double("lts", 1.0);
+        PdMode = root.Int("pdmode", 0);
+        PdSize = root.Double("pdsize", 0.0);
+        UcsOrigin = new P2(root.Double("ucsX", 0.0), root.Double("ucsY", 0.0));
+        UcsAngle = Geo.NormDeg(root.Double("ucsA", 0.0));
+        CurrentLayer = root.Str("current", "0");
+        if (FindLayer(CurrentLayer) == null) { CurrentLayer = Layers[0].Name; }
+        Constraints = new List<Constraint2D>();
+        JsonValue ca = root.Get("constraints");
+        if (ca != null && ca.IsArray()) {
+            for (int i = 0; i < ca.Count(); i = i + 1) {
+                JsonValue co = ca.At(i);
+                if (co != null && co.IsObject()) { Constraints.Add(Constraint2D.Read(co)); }
+            }
+        }
+        NextConstraintId = root.Int("nextConstraintId", NextConstraintId);
+        PlateLinks = PlateLink.Read(this,root);
+        Parameters = new List<ParamVar>();
+        JsonValue pa = root.Get("parameters");
+        if (pa != null && pa.IsArray()) {
+            for (int i = 0; i < pa.Count(); i = i + 1) {
+                JsonValue po = pa.At(i);
+                if (po != null && po.IsObject()) { Parameters.Add(ParamVar.Read(po)); }
+            }
+        }
+        JsonValue dsa = root.Get("dimStyles");
+        if (dsa != null && dsa.IsArray() && dsa.Count() > 0) {
+            List<DimStyle> dst = new List<DimStyle>();
+            for (int i = 0; i < dsa.Count(); i = i + 1) {
+                JsonValue dso = dsa.At(i);
+                if (dso != null && dso.IsObject()) {
+                    DimStyle st = new DimStyle();
+                    st.Read(dso);
+                    dst.Add(st);
+                }
+            }
+            if (dst.Count > 0) {
+                DimStyles = dst;
+                CurrentDimStyle = root.Str("currentDimStyle", DimStyles[0].Name);
+                DimStyle cur = FindDimStyle(CurrentDimStyle);
+                if (cur == null) { cur = DimStyles[0]; CurrentDimStyle = cur.Name; }
+                Dim = cur;
+            }
+        }
+        LayerStates = new List<LayerState>();
+        JsonValue lsa = root.Get("layerStates");
+        if (lsa != null && lsa.IsArray()) {
+            for (int i = 0; i < lsa.Count(); i = i + 1) {
+                JsonValue lso = lsa.At(i);
+                if (lso != null && lso.IsObject()) { LayerStates.Add(LayerState.Read(lso)); }
+            }
+        }
+    }
+
+    // ---- 序列化（.zcad = JSON） ----
+
+    public string ToJson() {
+        TextSink sink = TextSink.ToMemory();
+        WriteTo(sink);
+        return sink.Text();
+    }
+
+    // 流式写出 .zcad：每个图元单独序列化成小字符串再写入 sink，
+    // 不构造整份文档的 JSON 树，也不在内存中拼接整份大字符串。
+    public void WriteTo(TextSink sink) {
+        DrawingWriter writer = new DrawingWriter();
+        while (!writer.Step(this, sink, 4096)) { }
+    }
+
+    public void WriteHeader(TextSink sink) {
+        JsonValue head = JsonValue.NewObject();
+        head.PutStr("format", "ZanCAD");
+        head.PutInt("version", 1);
+        head.PutStr("currentLayer", CurrentLayer);
+        head.PutInt("nextId", NextId);
+        head.PutDouble("ltscale", LtScale);
+        if (Math.Abs(AnnoScale - 1.0) > 1e-9) { head.PutDouble("annoScale", AnnoScale); }
+        if (PdMode != 0) { head.PutInt("pdmode", PdMode); }
+        if (PdSize != 0.0) { head.PutDouble("pdsize", PdSize); }
+        if (!IsWorldUcs()) {
+            head.Put("ucsOrigin", Entity.PointJson(UcsOrigin));
+            head.PutDouble("ucsAngle", UcsAngle);
+        }
+        JsonValue ds = JsonValue.NewObject();
+        Dim.Write(ds);
+        head.Put("dimstyle", ds);
+        JsonValue dss = JsonValue.NewArray();
+        for (int i = 0; i < DimStyles.Count; i = i + 1) {
+            JsonValue dso = JsonValue.NewObject();
+            DimStyles[i].Write(dso);
+            dss.Append(dso);
+        }
+        head.Put("dimStyles", dss);
+        head.PutStr("currentDimStyle", CurrentDimStyle);
+        if (LayerStates.Count > 0) {
+            JsonValue lss = JsonValue.NewArray();
+            for (int i = 0; i < LayerStates.Count; i = i + 1) {
+                JsonValue lso = JsonValue.NewObject();
+                LayerStates[i].Write(lso);
+                lss.Append(lso);
+            }
+            head.Put("layerStates", lss);
+        }
+        JsonValue sh = JsonValue.NewArray();
+        for (int i = 0; i < Sheets.Count; i = i + 1) {
+            JsonValue so = JsonValue.NewObject();
+            Sheets[i].Write(so);
+            sh.Append(so);
+        }
+        head.Put("sheets", sh);
+        head.PutInt("currentSheet", CurrentSheetIndex);
+        JsonValue ctbs = JsonValue.NewArray();
+        for (int i = 0; i < CtbTables.Count; i = i + 1) {
+            JsonValue co = JsonValue.NewObject();
+            CtbTables[i].Write(co);
+            ctbs.Append(co);
+        }
+        head.Put("ctbs", ctbs);
+        if (Xrefs.Count > 0) {
+            JsonValue xrs = JsonValue.NewArray();
+            for (int i = 0; i < Xrefs.Count; i = i + 1) {
+                JsonValue xo = JsonValue.NewObject();
+                Xrefs[i].Write(xo);
+                xrs.Append(xo);
+            }
+            head.Put("xrefs", xrs);
+        }
+        JsonValue tss = JsonValue.NewArray();
+        for (int i = 0; i < TextStyles.Count; i = i + 1) {
+            JsonValue tso = JsonValue.NewObject();
+            TextStyles[i].Write(tso);
+            tss.Append(tso);
+        }
+        head.Put("textStyles", tss);
+        head.PutStr("currentTextStyle", CurrentTextStyle);
+        if (Constraints.Count > 0) {
+            JsonValue ca = JsonValue.NewArray();
+            for (int i = 0; i < Constraints.Count; i = i + 1) {
+                JsonValue co = JsonValue.NewObject();
+                Constraints[i].Write(co);
+                ca.Append(co);
+            }
+            head.Put("constraints", ca);
+            head.PutInt("nextConstraintId", NextConstraintId);
+        }
+        if (Parameters.Count > 0) {
+            JsonValue pa = JsonValue.NewArray();
+            for (int i = 0; i < Parameters.Count; i = i + 1) {
+                JsonValue po = JsonValue.NewObject();
+                Parameters[i].Write(po);
+                pa.Append(po);
+            }
+            head.Put("parameters", pa);
+        }
+        PlateLink.Write(PlateLinks, head);
+        if (SavedWorkPlane != null && SavedWorkPlane.Active) {
+            head.Put("workPlane3d", SavedWorkPlane.ToJson());
+        }
+        if (SavedSectionPlanes != null && SavedSectionPlanes.Count > 0) {
+            JsonValue spa = JsonValue.NewArray();
+            for (int i = 0; i < SavedSectionPlanes.Count; i = i + 1) {
+                if (SavedSectionPlanes[i] != null) { spa.Append(SavedSectionPlanes[i].ToJson()); }
+            }
+            head.Put("sectionPlanes3d", spa);
+        }
+        if (Mates3D != null && Mates3D.Count > 0) {
+            JsonValue ma = JsonValue.NewArray();
+            for (int i = 0; i < Mates3D.Count; i = i + 1) {
+                if (Mates3D[i] != null) { ma.Append(Mates3D[i].ToJson()); }
+            }
+            head.Put("mates3d", ma);
+            head.PutInt("nextMate3dId", NextMate3DId);
+        }
+        JsonValue layers = JsonValue.NewArray();
+        for (int i = 0; i < Layers.Count; i = i + 1) {
+            CadLayer l = Layers[i];
+            JsonValue lo = JsonValue.NewObject();
+            lo.PutStr("name", l.Name);
+            lo.PutInt("color", l.Color);
+            lo.PutBool("visible", l.Visible);
+            if (l.Frozen) { lo.PutBool("frozen", true); }
+            lo.PutBool("locked", l.Locked);
+            lo.PutBool("plottable", l.Plottable);
+            lo.PutStr("lt", l.LineType);
+            lo.PutInt("lw", l.LineWeight);
+            layers.Append(lo);
+        }
+        head.Put("layers", layers);
+        string h = head.ToJson();
+        // 去掉结尾的 "}"，接着写 blocks 与 entities 数组
+        sink.Write(h.Substring(0, h.Length - 1));
+        sink.Write(",\"blocks\":[");
+    }
+
+    public void WriteBlockHeader(TextSink sink, int bi) {
+        BlockDef def = Blocks[bi];
+        if (bi > 0) { sink.Write(","); }
+        JsonValue bh = JsonValue.NewObject();
+        bh.PutStr("name", def.Name);
+        bh.Put("base", Entity.PointJson(def.Base));
+        if (def.IsXref) {
+            bh.PutBool("isXref", true);
+            bh.PutStr("xrefName", def.XrefName);
+        }
+        if (def.DynParams.Count > 0) {
+            JsonValue dpa = JsonValue.NewArray();
+            for (int pi = 0; pi < def.DynParams.Count; pi = pi + 1) {
+                JsonValue po = JsonValue.NewObject();
+                def.DynParams[pi].Write(po);
+                dpa.Append(po);
+            }
+            bh.Put("dynParams", dpa);
+        }
+        if (def.VisStates.Count > 0) {
+            JsonValue vsa = JsonValue.NewArray();
+            for (int vi = 0; vi < def.VisStates.Count; vi = vi + 1) {
+                JsonValue vo = JsonValue.NewObject();
+                def.VisStates[vi].Write(vo);
+                vsa.Append(vo);
+            }
+            bh.Put("visStates", vsa);
+        }
+        string bs = bh.ToJson();
+        sink.Write(bs.Substring(0, bs.Length - 1));
+        sink.Write(",\"ents\":[");
+    }
+
+    // 解析 JSON 并替换当前内容（不动撤销栈）。格式不对返回 false 且不改动文档。
+    public bool LoadState(string text) {
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); }
+        catch (Exception) { root = null; }
+        if (root == null || !root.IsObject()) { return false; }
+        if (root.Str("format", "") != "ZanCAD") { return false; }
+        List<CadLayer> layers = new List<CadLayer>();
+        JsonValue la = root.Get("layers");
+        if (la != null && la.IsArray()) {
+            for (int i = 0; i < la.Count(); i = i + 1) {
+                JsonValue lo = la.At(i);
+                if (lo == null || !lo.IsObject()) { continue; }
+                CadLayer l = new CadLayer(lo.Str("name", "0"), (int)lo.Long("color", (long)Palette.ColorAt(0)));
+                l.Visible = lo.Bool("visible", true);
+                l.Frozen = lo.Bool("frozen", false);
+                l.Locked = lo.Bool("locked", false);
+                l.Plottable = lo.Bool("plottable", l.Name.ToLower() != "defpoints");
+                l.LineType = lo.Str("lt", "Continuous");
+                l.LineWeight = lo.Int("lw", 25);
+                layers.Add(l);
+            }
+        }
+        // 块：先建好全部定义（空），再填内容，嵌套插入按名字解析
+        List<BlockDef> blocks = new List<BlockDef>();
+        JsonValue blk = root.Get("blocks");
+        if (blk != null && blk.IsArray()) {
+            for (int i = 0; i < blk.Count(); i = i + 1) {
+                JsonValue bo = blk.At(i);
+                if (bo == null || !bo.IsObject()) { continue; }
+                BlockDef bd = new BlockDef(bo.Str("name", "B" + Convert.ToString(i)), Entity.ReadPoint(bo, "base"));
+                bd.IsXref = bo.Bool("isXref", false);
+                bd.XrefName = bo.Str("xrefName", "");
+                JsonValue dpa = bo.Get("dynParams");
+                if (dpa != null && dpa.IsArray()) {
+                    for (int pi = 0; pi < dpa.Count(); pi = pi + 1) {
+                        JsonValue po = dpa.At(pi);
+                        if (po != null && po.IsObject()) { bd.DynParams.Add(DynParam.Read(po)); }
+                    }
+                }
+                JsonValue vsa = bo.Get("visStates");
+                if (vsa != null && vsa.IsArray()) {
+                    for (int vi = 0; vi < vsa.Count(); vi = vi + 1) {
+                        JsonValue vo = vsa.At(vi);
+                        if (vo != null && vo.IsObject()) { bd.VisStates.Add(DynVisibilityState.Read(vo)); }
+                    }
+                }
+                blocks.Add(bd);
+            }
+            Blocks = blocks;
+            for (int i = 0; i < blk.Count() && i < blocks.Count; i = i + 1) {
+                JsonValue bo = blk.At(i);
+                if (bo == null) { continue; }
+                JsonValue be = bo.Get("ents");
+                if (be == null || !be.IsArray()) { continue; }
+                for (int k = 0; k < be.Count(); k = k + 1) {
+                    JsonValue eo = be.At(k);
+                    if (eo == null || !eo.IsObject()) { continue; }
+                    Entity e = EntityIO.FromJson(eo, this);
+                    if (e != null) { blocks[i].Ents.Add(e); }
+                }
+            }
+        } else {
+            Blocks = blocks;
+        }
+        List<Entity> ents = new List<Entity>();
+        JsonValue ea = root.Get("entities");
+        int maxId = 0;
+        if (ea != null && ea.IsArray()) {
+            for (int i = 0; i < ea.Count(); i = i + 1) {
+                JsonValue eo = ea.At(i);
+                if (eo == null || !eo.IsObject()) { continue; }
+                Entity e = EntityIO.FromJson(eo, this);
+                if (e == null) { continue; }
+                if (e.Id > maxId) { maxId = e.Id; }
+                ents.Add(e);
+            }
+        }
+        Layers = layers;
+        if (FindLayer("0") == null) { Layers.Insert(0, new CadLayer("0", Palette.ColorAt(0))); }
+        Entities = ents;
+        for (int i = 0; i < Entities.Count; i = i + 1) {
+            if (FindLayer(Entities[i].Layer) == null) { EnsureLayer(Entities[i].Layer, Palette.ColorAt(0)); }
+        }
+        LtScale = root.Double("ltscale", 1.0);
+        if (LtScale <= 0.0) { LtScale = 1.0; }
+        AnnoScale = root.Double("annoScale", 1.0);
+        if (AnnoScale <= 0.0) { AnnoScale = 1.0; }
+        PdMode = root.Int("pdmode", 0);
+        PdSize = root.Double("pdsize", 0.0);
+        JsonValue uo = root.Get("ucsOrigin");
+        UcsOrigin = (uo != null && uo.IsArray() && uo.Count() >= 2) ? Entity.ReadPoint(root, "ucsOrigin") : new P2(0.0, 0.0);
+        UcsAngle = Geo.NormDeg(root.Double("ucsAngle", 0.0));
+        DimStyles = new List<DimStyle>();
+        JsonValue dsa = root.Get("dimStyles");
+        if (dsa != null && dsa.IsArray()) {
+            for (int i = 0; i < dsa.Count(); i = i + 1) {
+                JsonValue dsItem = dsa.At(i);
+                if (dsItem != null && dsItem.IsObject()) {
+                    DimStyle st = new DimStyle();
+                    st.Read(dsItem);
+                    DimStyles.Add(st);
+                }
+            }
+        }
+        JsonValue dso = root.Get("dimstyle");
+        if (DimStyles.Count == 0) {
+            DimStyle defSt = new DimStyle();
+            if (dso != null && dso.IsObject()) { defSt.Read(dso); }
+            if (defSt.Name == null || defSt.Name == "") { defSt.Name = "ISO-25"; }
+            DimStyles.Add(defSt);
+            CurrentDimStyle = defSt.Name;
+            Dim = defSt;
+        } else {
+            CurrentDimStyle = root.Str("currentDimStyle", DimStyles[0].Name);
+            DimStyle curDim = FindDimStyle(CurrentDimStyle);
+            if (curDim == null) { curDim = DimStyles[0]; CurrentDimStyle = curDim.Name; }
+            Dim = curDim;
+        }
+        LayerStates = new List<LayerState>();
+        JsonValue lsa = root.Get("layerStates");
+        if (lsa != null && lsa.IsArray()) {
+            for (int i = 0; i < lsa.Count(); i = i + 1) {
+                JsonValue lso = lsa.At(i);
+                if (lso != null && lso.IsObject()) { LayerStates.Add(LayerState.Read(lso)); }
+            }
+        }
+        Sheets = new List<PlotSettings>();
+        JsonValue sha = root.Get("sheets");
+        if (sha != null && sha.IsArray()) {
+            for (int i = 0; i < sha.Count(); i = i + 1) {
+                JsonValue so = sha.At(i);
+                if (so != null && so.IsObject()) { Sheets.Add(PlotSettings.ReadWithDoc(so, this)); }
+            }
+        }
+        if (Sheets.Count == 0) { Sheets.Add(new PlotSettings()); }
+        CurrentSheetIndex = root.Int("currentSheet", 0);
+        CtbTables = new List<CtbTable>();
+        JsonValue ctba = root.Get("ctbs");
+        if (ctba != null && ctba.IsArray()) {
+            for (int i = 0; i < ctba.Count(); i = i + 1) {
+                JsonValue co = ctba.At(i);
+                if (co != null && co.IsObject()) { CtbTables.Add(CtbTable.Read(co)); }
+            }
+        }
+        EnsurePresetCtbs();
+        Xrefs = new List<XrefDef>();
+        JsonValue xra = root.Get("xrefs");
+        if (xra != null && xra.IsArray()) {
+            for (int i = 0; i < xra.Count(); i = i + 1) {
+                JsonValue xo = xra.At(i);
+                if (xo != null && xo.IsObject()) { Xrefs.Add(XrefDef.Read(xo)); }
+            }
+        }
+        TextStyles = new List<TextStyle>();
+        JsonValue tsa = root.Get("textStyles");
+        if (tsa != null && tsa.IsArray()) {
+            for (int i = 0; i < tsa.Count(); i = i + 1) {
+                JsonValue tso = tsa.At(i);
+                if (tso != null && tso.IsObject()) { TextStyles.Add(TextStyle.Read(tso)); }
+            }
+        }
+        if (TextStyles.Count == 0) { TextStyles.Add(new TextStyle("Standard", "txt", 0.0, 1.0, 0.0)); }
+        CurrentTextStyle = root.Str("currentTextStyle", "Standard");
+        if (FindTextStyle(CurrentTextStyle) == null) { CurrentTextStyle = TextStyles[0].Name; }
+        CurrentLayer = root.Str("currentLayer", "0");
+        if (FindLayer(CurrentLayer) == null) { CurrentLayer = "0"; }
+        Constraints = new List<Constraint2D>();
+        int maxCid = 0;
+        JsonValue ca = root.Get("constraints");
+        if (ca != null && ca.IsArray()) {
+            for (int i = 0; i < ca.Count(); i = i + 1) {
+                JsonValue co = ca.At(i);
+                if (co != null && co.IsObject()) {
+                    Constraint2D c = Constraint2D.Read(co);
+                    if (c.Id > maxCid) { maxCid = c.Id; }
+                    Constraints.Add(c);
+                }
+            }
+        }
+        NextConstraintId = root.Int("nextConstraintId", maxCid + 1);
+        if (NextConstraintId <= maxCid) { NextConstraintId = maxCid + 1; }
+        Parameters = new List<ParamVar>();
+        JsonValue pa = root.Get("parameters");
+        if (pa != null && pa.IsArray()) {
+            for (int i = 0; i < pa.Count(); i = i + 1) {
+                JsonValue po = pa.At(i);
+                if (po != null && po.IsObject()) { Parameters.Add(ParamVar.Read(po)); }
+            }
+        }
+        JsonValue wpo = root.Get("workPlane3d");
+        SavedWorkPlane = (wpo != null && wpo.IsObject()) ? WorkPlane3D.FromJson(wpo) : new WorkPlane3D();
+        SavedSectionPlanes = new List<SectionPlane3D>();
+        JsonValue spa = root.Get("sectionPlanes3d");
+        if (spa != null && spa.IsArray()) {
+            for (int i = 0; i < spa.Count(); i = i + 1) {
+                JsonValue spo = spa.At(i);
+                if (spo != null && spo.IsObject()) { SavedSectionPlanes.Add(SectionPlane3D.FromJson(spo)); }
+            }
+        }
+        Mates3D = new List<AssemblyMate3D>();
+        int maxMid = 0;
+        JsonValue ma3 = root.Get("mates3d");
+        if (ma3 != null && ma3.IsArray()) {
+            for (int i = 0; i < ma3.Count(); i = i + 1) {
+                JsonValue mo = ma3.At(i);
+                AssemblyMate3D m3 = AssemblyMate3D.FromJson(mo);
+                if (m3 != null) {
+                    if (m3.Id > maxMid) { maxMid = m3.Id; }
+                    Mates3D.Add(m3);
+                }
+            }
+        }
+        NextMate3DId = root.Int("nextMate3dId", maxMid + 1);
+        if (NextMate3DId <= maxMid) { NextMate3DId = maxMid + 1; }
+        LastSolve = new SolveResult();
+        NextId = root.Int("nextId", maxId + 1);
+        if (NextId <= maxId) { NextId = maxId + 1; }
+        RebuildIndex();
+        PlateLinks = PlateLink.Read(this,root);
+        return true;
+    }
+
+    // 打开文件（.zcad 或 .dxf）。失败返回错误信息键（英文原文），成功返回 ""。
+    public string Open(string path) {
+        return OpenInternal(path, 0);
+    }
+
+    public string OpenInternal(string path, int xrefDepth) {
+        if (!File.Exists(path)) { return "File not found"; }
+        string text = "";
+        string lower = path.ToLower();
+        try {
+            if (lower.EndsWith(".dxf")) { text = DxfIO.DecodeBytes(File.ReadAllBytes(path)); }
+            else { text = File.ReadAllText(path); }
+        } catch (Exception) { return "Cannot read file"; }
+        if (lower.EndsWith(".dxf")) {
+            Document tmp = new Document();
+            if (!DxfIO.Import(text, tmp)) { return "Invalid DXF file"; }
+            Reset();
+            Layers = tmp.Layers;
+            Entities = tmp.Entities;
+            Blocks = tmp.Blocks;
+            TextStyles = tmp.TextStyles;
+            CurrentTextStyle = tmp.CurrentTextStyle;
+            Sheets = tmp.Sheets;
+            DxfExtras = tmp.DxfExtras;
+            Xrefs = tmp.Xrefs;
+            LtScale = tmp.LtScale;
+            LineTypePatterns = tmp.LineTypePatterns;
+            LineTypeDescs = tmp.LineTypeDescs;
+            PdMode = tmp.PdMode;
+            PdSize = tmp.PdSize;
+            UcsOrigin = tmp.UcsOrigin;
+            UcsAngle = tmp.UcsAngle;
+            DimStyles = tmp.DimStyles;
+            CurrentDimStyle = tmp.CurrentDimStyle;
+            Dim = tmp.Dim;
+            NextId = tmp.NextId;
+            CurrentLayer = "0";
+            RebuildIndex();
+        } else {
+            if (!LoadState(text)) { return "Invalid drawing file"; }
+        }
+        ClearHistory();
+        FilePath = path;
+        if (xrefDepth <= 6 && Xrefs.Count > 0) {
+            for (int i = 0; i < Xrefs.Count; i = i + 1) {
+                XrefDef xr = Xrefs[i];
+                if (!xr.Loaded) { continue; }
+                BlockDef def = FindBlock(xr.Name);
+                if (def == null) {
+                    def = new BlockDef(xr.Name, new P2(0.0, 0.0));
+                    def.IsXref = true;
+                    def.XrefName = xr.Name;
+                    Blocks.Add(def);
+                }
+                PopulateXrefBlock(xr, def, xrefDepth);
+                RefreshInserts(def);
+            }
+        }
+        Dirty = false;
+        return "";
+    }
+
+    // 字段求值可能改变文字范围。延迟刷新命中索引，不另外创建撤销事务。
+    public void FieldGeometryChanged(Entity e) {
+        e.GeometryChanged();
+        if (!pending.ContainsKey(e.Id)) { pending.Add(e.Id, e); }
+        SceneVersion = SceneVersion + 1;
+    }
+
+    public string Save(string path) {
+        string prevPath = FilePath;
+        List<Action> rollback = new List<Action>();
+        string error = "Cannot write file";
+        try {
+            FilePath = path;
+            FieldEvaluator.UpdateAll(this, rollback);
+            error = SaveCopy(path);
+        } catch (Exception) { error = "Cannot write file"; }
+        if (error != "") {
+            FilePath = prevPath;
+            for (int i = rollback.Count - 1; i >= 0; i = i - 1) { rollback[i](); }
+            return error;
+        }
+        Dirty = false;
+        return "";
+    }
+
+    // 保存与自动保存共用写出、校验、替换流程。副本保留当前文档的路径和字段。
+    public string SaveCopy(string path) {
+        if (path == null || path == "") { return "Cannot write file"; }
+        string tmp = SafeFile.TempPath(path);
+        try {
+            Document.EnsureParentDir(path);
+            TextSink sink = TextSink.ToFile(tmp);
+            WriteTo(sink);
+            string error = Document.VerifyFile(tmp, Entities.Count, Layers.Count);
+            if (error != "") {
+                SafeFile.DeleteQuiet(tmp);
+                return error;
+            }
+            SafeFile.Replace(tmp, path);
+        } catch (Exception) {
+            SafeFile.DeleteQuiet(tmp);
+            return "Cannot write file";
+        }
+        return "";
+    }
+
+    // 轻量结构读回校验：验证 JSON 完整性与图元/图层计数，不再构造临时 Document 与重建 R 树。
+    public static string VerifyFile(string path, int entityCount, int layerCount) {
+        string text = "";
+        try { text = File.ReadAllText(path); }
+        catch (Exception) { return "Save verification failed"; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); }
+        catch (Exception) { return "Save verification failed"; }
+        if (root == null || !root.IsObject()) { return "Save verification failed"; }
+        JsonValue ents = root.Get("entities");
+        JsonValue lays = root.Get("layers");
+        if (ents == null || !ents.IsArray() || lays == null || !lays.IsArray()) { return "Save verification failed"; }
+        if (ents.Count() != entityCount || lays.Count() != layerCount) { return "Save verification failed"; }
+        return "";
+    }
+
+    public void ClearHistory() {
+        undoStack.Clear();
+        redoStack.Clear();
+        open = null;
+    }
+
+    public int UndoDepth() { return undoStack.Count; }
+
+    public static void EnsureParentDir(string path) {
+        int a = path.LastIndexOf("/");
+        int b = path.LastIndexOf("\\");
+        int slash = a > b ? a : b;
+        if (slash > 0) {
+            string dir = path.Substring(0, slash);
+            if (!Directory.Exists(dir)) { Directory.CreateDirectoryRecursive(dir); }
+        }
+    }
+}
+
+// 撤销记录中的一项变化。
+public class UndoChange {
+    public const int KindAdd = 0;
+    public const int KindRemove = 1;
+    public const int KindModify = 2;
+    public int Kind;
+    public int Id;
+    public int PreviousId;   // 删除时仍在列表中的前驱，0 表示表头
+    public Entity Before;    // 删除：被删的图元；修改：修改前副本
+    public Entity After;     // 新增/修改：事务结束时的副本
+
+    public static UndoChange Added(int id) {
+        UndoChange c = new UndoChange();
+        c.Kind = UndoChange.KindAdd; c.Id = id;
+        return c;
+    }
+
+    public static UndoChange Removed(Entity e, int previousId) {
+        UndoChange c = new UndoChange();
+        c.Kind = UndoChange.KindRemove; c.Id = e.Id; c.PreviousId = previousId; c.Before = e;
+        return c;
+    }
+
+    public static UndoChange Modified(int id, Entity before) {
+        UndoChange c = new UndoChange();
+        c.Kind = UndoChange.KindModify; c.Id = id; c.Before = before;
+        return c;
+    }
+}
+
+// 一个撤销事务。
+public class UndoTx {
+    public List<UndoChange> Changes;
+    public Dictionary<int, bool> Touched;   // 本事务已记录修改前状态的 Id
+    public Dictionary<int, bool> AutoDims;  // 由关联标注自动刷新的标注 Id（允许多次刷新但只保留初始 Before）
+    public bool UpdatingDims = false;
+    public string LayersBefore;
+    public string LayersAfter;
+    public List<int> OrderBefore;
+    public List<int> OrderAfter;
+    public string RenameKind = "";
+    public string RenameOld = "";
+    public string RenameNew = "";
+
+    // 首次调整绘制顺序前或撤销删除时调用。按删除的逆序把图元挂回前驱之后，
+    // 再顺序展开。连续删除的下标会漂移，但前驱 Id 不变。只为改动分配链接。
+    public List<int> OriginalOrder(List<Entity> survivors) {
+        Dictionary<int, int> next = new Dictionary<int, int>();
+        Dictionary<int, bool> added = new Dictionary<int, bool>();
+        for (int i = Changes.Count - 1; i >= 0; i = i - 1) {
+            UndoChange c = Changes[i];
+            if (c.Kind == UndoChange.KindAdd) { added.Add(c.Id, true); }
+            if (c.Kind != UndoChange.KindRemove) { continue; }
+            int prev = c.PreviousId;
+            if (next.ContainsKey(prev)) {
+                next.Add(c.Id, next[prev]);
+                next[prev] = c.Id;
+            } else { next.Add(prev, c.Id); }
+        }
+        List<int> ids = new List<int>();
+        for (int i = -1; i < survivors.Count; i = i + 1) {
+            int id = i < 0 ? 0 : survivors[i].Id;
+            if (i >= 0 && !added.ContainsKey(id)) { ids.Add(id); }
+            while (next.ContainsKey(id)) {
+                id = next[id];
+                if (!added.ContainsKey(id)) { ids.Add(id); }
+            }
+        }
+        return ids;
+    }
+
+    public UndoTx(string layersBefore) {
+        Changes = new List<UndoChange>();
+        Touched = new Dictionary<int, bool>();
+        AutoDims = new Dictionary<int, bool>();
+        LayersBefore = layersBefore;
+        LayersAfter = layersBefore;
+    }
+}
+
+// Shared by synchronous saves and incremental recovery. A block header costs
+// one work item, including empty blocks and externally referenced definitions.
+public class DrawingWriter {
+    bool started;
+    bool topLevel;
+    int block;
+    int index;
+    bool inBlock;
+
+    public bool Step(Document doc, TextSink sink, int remaining) {
+        if (!started) { doc.WriteHeader(sink); started = true; }
+        while (block < doc.Blocks.Count) {
+            if (remaining <= 0) { return false; }
+            BlockDef def = doc.Blocks[block];
+            if (!inBlock) {
+                doc.WriteBlockHeader(sink, block);
+                inBlock = true; remaining = remaining - 1;
+            }
+            if (!def.IsXref) {
+                int before = index;
+                WriteBatch(sink, def.Ents, remaining);
+                remaining = remaining - (index - before);
+                if (index < def.Ents.Count) { return false; }
+            }
+            sink.Write("]}");
+            block = block + 1; index = 0; inBlock = false;
+        }
+        if (!topLevel) { sink.Write("],\"entities\":["); topLevel = true; }
+        WriteBatch(sink, doc.Entities, remaining);
+        if (index < doc.Entities.Count) { return false; }
+        sink.Write("]}"); sink.Flush();
+        return true;
+    }
+    void WriteBatch(TextSink sink, List<Entity> items, int limit) {
+        int end = index + limit;
+        while (index < items.Count && index < end) {
+            if (index > 0) { sink.Write(","); }
+            JsonValue eo = JsonValue.NewObject();
+            items[index].WriteJson(eo);
+            sink.Write(eo.ToJson());
+            index = index + 1;
+        }
+    }
+}

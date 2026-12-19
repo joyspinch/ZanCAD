@@ -1,0 +1,117 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// User-local presets only contain panel values. Coordinates, object IDs, the
+// current minimum web and any model context stay with the target document.
+public class PlateTemplates {
+    public const int Capacity = 64;
+    public List<JsonValue> Entries = new List<JsonValue>();
+    string path;
+    string snapshot = "";
+    bool ready;
+    public PlateTemplates(string file) { path = file; }
+
+    public static bool ValidName(string name) {
+        return name != null && name.Trim() == name && name != "" && name.Length <= 96
+            && !name.Contains("\n") && !name.Contains("\r") && !name.Contains("\t");
+    }
+    public static int Axis(JsonValue fields) {
+        if (!fields.Has("angle")) { return 0; }
+        double angle = 0.0;
+        if (!double.TryParse(fields.Str("angle","").Trim(),out angle) || !(Math.Abs(angle) <= 360.0)) { return -1; }
+        return SlotShape.Normalize(angle) == 90.0 ? 2 : 1;
+    }
+    // Structural checks on disk. Formula evaluation, reference protection and
+    // geometry validation run against the actual plate before preview or save.
+    static bool ValidFields(JsonValue f) {
+        if (f == null || !f.IsObject() || !f.Has("w") || !f.Has("h") || !f.Has("diameter") || !f.Has("margin")
+            || f.Has("length") != f.Has("angle") || PlateTemplates.Axis(f) < 0) { return false; }
+        int rows = 0; int cols = 0;
+        if (!int.TryParse(f.Str("rows","").Trim(),out rows) || !int.TryParse(f.Str("columns","").Trim(),out cols)
+            || !PlateGrid.Valid(rows,cols) || f.Count() != 6 + (f.Has("corner") ? 1 : 0) + (f.Has("length") ? 2 : 0)) { return false; }
+        for (int i = 0; i < f.Count(); i = i+1) {
+            string key = f.KeyAt(i); JsonValue v = f.Get(key); string text = f.Str(key,"");
+            if (v == null || !v.IsString() || text.Trim() == "" || text.Length > 96 || text.Contains("\n") || text.Contains("\r")) { return false; }
+            if (!PlateLink.Dimension(key) && key != "angle" && key != "rows" && key != "columns") { return false; }
+        }
+        return true;
+    }
+    public int Find(string name) {
+        for (int i = 0; i < Entries.Count; i = i+1) {
+            if (Entries[i].Str("name","").ToLower() == name.ToLower()) { return i; }
+        }
+        return -1;
+    }
+    public bool Load() {
+        ready = false; snapshot = ""; Entries = new List<JsonValue>();
+        try {
+            if (!File.Exists(path)) { ready = true; return true; }
+            string raw = File.ReadAllText(path);
+            if (raw.Length == 0 || raw.Length > 524288) { return false; }
+            JsonValue root = JsonValue.Parse(raw);
+            if (root == null || !root.IsObject() || root.Count() != 2 || root.Str("format","") != "plate-1") { return false; }
+            JsonValue rows = root.Get("templates");
+            if (rows == null || !rows.IsArray() || rows.Count() > PlateTemplates.Capacity) { return false; }
+            List<JsonValue> checkedRows = new List<JsonValue>();
+            for (int i = 0; i < rows.Count(); i = i+1) {
+                JsonValue row = rows.At(i);
+                if (row == null || !row.IsObject() || row.Count() != (row.Has("previous") ? 4 : 3)) { return false; }
+                string name = row.Str("name",""); JsonValue pin = row.Get("favorite");
+                if (!PlateTemplates.ValidName(name) || pin == null || (pin.ToJson() != "true" && pin.ToJson() != "false")
+                    || !PlateTemplates.ValidFields(row.Get("fields")) || (row.Has("previous") && !PlateTemplates.ValidFields(row.Get("previous")))) { return false; }
+                for (int j = 0; j < i; j = j+1) {
+                    if (checkedRows[j].Str("name","").ToLower() == name.ToLower()) { return false; }
+                }
+                checkedRows.Add(row);
+            }
+            Entries = checkedRows; snapshot = raw; ready = true; return true;
+        } catch (Exception) { return false; }
+    }
+    public bool Save(string name, JsonValue fields, bool replace) {
+        if (!PlateTemplates.ValidName(name) || !PlateTemplates.ValidFields(fields)) { return false; }
+        int index = Find(name);
+        if ((index >= 0) != replace || (index < 0 && Entries.Count >= PlateTemplates.Capacity)) { return false; }
+        JsonValue row = JsonValue.NewObject(); row.PutStr("name",name);
+        row.PutBool("favorite",index >= 0 && Entries[index].Bool("favorite",false));
+        JsonValue copy = JsonValue.Parse(fields.ToJson());
+        if (copy == null) { return false; }
+        row.Put("fields",copy);
+        if (index >= 0) {
+            JsonValue old = Entries[index]; JsonValue prior = old.Get("fields");
+            if (prior.ToJson() != copy.ToJson()) { row.Put("previous",prior); }
+            else if (old.Has("previous")) { row.Put("previous",old.Get("previous")); }
+        }
+        return Write(index,row);
+    }
+    public bool Favorite(int index) {
+        if (index < 0 || index >= Entries.Count) { return false; }
+        JsonValue old = Entries[index]; JsonValue row = JsonValue.NewObject();
+        row.PutStr("name",old.Str("name","")); row.PutBool("favorite",!old.Bool("favorite",false)); row.Put("fields",old.Get("fields"));
+        if (old.Has("previous")) { row.Put("previous",old.Get("previous")); }
+        return Write(index,row);
+    }
+    public bool Remove(int index) {
+        if (index < 0 || index >= Entries.Count) { return false; }
+        return Write(index,null);
+    }
+    bool Write(int index, JsonValue replacement) {
+        if (!ready) { return false; }
+        List<JsonValue> next = new List<JsonValue>(); JsonValue rows = JsonValue.NewArray();
+        for (int group = 0; group < 2; group = group+1) {
+            if (replacement != null && replacement.Bool("favorite",false) == (group == 0)) { next.Add(replacement); rows.Append(replacement); }
+            for (int i = 0; i < Entries.Count; i = i+1) {
+                if (i == index || Entries[i].Bool("favorite",false) != (group == 0)) { continue; }
+                next.Add(Entries[i]); rows.Append(Entries[i]);
+            }
+        }
+        JsonValue root = JsonValue.NewObject(); root.PutStr("format","plate-1"); root.Put("templates",rows);
+        string text = root.ToJson(); string tmp = SafeFile.TempPath(path);
+        try {
+            Document.EnsureParentDir(path); File.WriteAllText(tmp,text);
+            if (text.Length > 524288 || File.ReadAllText(tmp) != text || File.Exists(path) != (snapshot != "")
+                || (snapshot != "" && File.ReadAllText(path) != snapshot)) { SafeFile.DeleteQuiet(tmp); return false; }
+            SafeFile.Replace(tmp,path); snapshot = text; Entries = next; return true;
+        } catch (Exception) { SafeFile.DeleteQuiet(tmp); return false; }
+    }
+}

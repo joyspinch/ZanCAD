@@ -1,0 +1,589 @@
+// Phase 5 商业级三维阵列/镜像、实时工程剖面实心封口(含45°剖面线)与工业 STL 双格式互操作内核。
+
+// ---- 1. 三维阵列（矩形阵列 / 环形阵列）与任意平面三维镜像 ----
+public class Pattern3D {
+    public static Mat4D MirrorMatrix(P3 planeOrigin, P3 planeNormal) {
+        P3 n = planeNormal.Norm();
+        if (n.LenSq() < 1e-20) { n = new P3(1.0, 0.0, 0.0); }
+        // Householder 反射: p' = p - 2 * ((p - o)·n) * n = (I - 2 n n^T) p + 2 (o·n) n
+        double nx = n.X; double ny = n.Y; double nz = n.Z;
+        double d2 = 2.0 * planeOrigin.Dot(n);
+        Mat4D m = new Mat4D();
+        m.M[0]  = 1.0 - 2.0 * nx * nx;
+        m.M[1]  = -2.0 * ny * nx;
+        m.M[2]  = -2.0 * nz * nx;
+        m.M[4]  = -2.0 * nx * ny;
+        m.M[5]  = 1.0 - 2.0 * ny * ny;
+        m.M[6]  = -2.0 * nz * ny;
+        m.M[8]  = -2.0 * nx * nz;
+        m.M[9]  = -2.0 * ny * nz;
+        m.M[10] = 1.0 - 2.0 * nz * nz;
+        m.M[12] = d2 * nx;
+        m.M[13] = d2 * ny;
+        m.M[14] = d2 * nz;
+        m.M[15] = 1.0;
+        return m;
+    }
+
+    // 三维矩形阵列：返回新生成的 (nx*ny*nz - 1) * src.Count 个实体（原件保持原位）
+    public static List<Solid3DEnt> LinearArray(List<Solid3DEnt> src, int nx, int ny, int nz, double dx, double dy, double dz) {
+        List<Solid3DEnt> created = new List<Solid3DEnt>();
+        if (src == null || src.Count == 0) { return created; }
+        if (nx < 1) { nx = 1; }
+        if (ny < 1) { ny = 1; }
+        if (nz < 1) { nz = 1; }
+        if (nx * ny * nz > 512) { return created; }
+
+        for (int iz = 0; iz < nz; iz = iz + 1) {
+            for (int iy = 0; iy < ny; iy = iy + 1) {
+                for (int ix = 0; ix < nx; ix = ix + 1) {
+                    if (ix == 0 && iy == 0 && iz == 0) { continue; }
+                    double ox = (double)ix * dx;
+                    double oy = (double)iy * dy;
+                    double oz = (double)iz * dz;
+                    Mat4D tr = Mat4D.Translate(ox, oy, oz);
+                    for (int s = 0; s < src.Count; s = s + 1) {
+                        Solid3DEnt copy = (Solid3DEnt)src[s].Clone();
+                        copy.Mesh.Transform(tr);
+                        copy.GeometryChanged();
+                        if (copy.CanRebuildParametric()) {
+                            copy.RecordFeature(FeatureOp3D.MakeMove(ox, oy, oz));
+                        }
+                        if (copy.Label != "") {
+                            copy.Label = copy.Label + " [" + Convert.ToString(ix + 1) + "," + Convert.ToString(iy + 1) + "," + Convert.ToString(iz + 1) + "]";
+                        }
+                        created.Add(copy);
+                    }
+                }
+            }
+        }
+        return created;
+    }
+
+    // 三维环形阵列：绕任意轴 (axisOrigin, axisDir) 生成 count 个等分实例（返回新增的 count-1 组副本）
+    public static List<Solid3DEnt> PolarArray(List<Solid3DEnt> src, P3 axisOrigin, P3 axisDir, int count, double fillDeg) {
+        List<Solid3DEnt> created = new List<Solid3DEnt>();
+        if (src == null || src.Count == 0 || count < 2) { return created; }
+        if (count > 360) { count = 360; }
+        P3 ax = axisDir.Norm();
+        if (ax.LenSq() < 1e-20) { ax = new P3(0.0, 0.0, 1.0); }
+        bool fullCircle = Math.Abs(Math.Abs(fillDeg) - 360.0) < 1e-4 || Math.Abs(fillDeg) < 1e-6;
+        double stepDeg = fullCircle ? (360.0 / (double)count) : (fillDeg / (double)(count - 1));
+
+        // 若旋转轴与世界主轴重合，则可保留参数化重建链（自转 + 质心平移）
+        int worldAx = -1;
+        double worldSign = 1.0;
+        if (Math.Abs(Math.Abs(ax.X) - 1.0) < 1e-6) { worldAx = 0; worldSign = ax.X > 0.0 ? 1.0 : -1.0; }
+        else if (Math.Abs(Math.Abs(ax.Y) - 1.0) < 1e-6) { worldAx = 1; worldSign = ax.Y > 0.0 ? 1.0 : -1.0; }
+        else if (Math.Abs(Math.Abs(ax.Z) - 1.0) < 1e-6) { worldAx = 2; worldSign = ax.Z > 0.0 ? 1.0 : -1.0; }
+
+        for (int k = 1; k < count; k = k + 1) {
+            double ang = stepDeg * (double)k;
+            Mat4D rot = Mat4D.RotateAboutAxis(axisOrigin, ax, ang);
+            for (int s = 0; s < src.Count; s = s + 1) {
+                P3 cBefore = src[s].Bounds3().Center();
+                Solid3DEnt copy = (Solid3DEnt)src[s].Clone();
+                copy.Mesh.Transform(rot);
+                copy.GeometryChanged();
+                if (worldAx >= 0 && copy.CanRebuildParametric()) {
+                    P3 cAfter = rot.TransformPoint(cBefore);
+                    P3 dc = cAfter.Sub(cBefore);
+                    copy.RecordFeature(FeatureOp3D.MakeRotate(worldAx, ang * worldSign));
+                    if (dc.LenSq() > 1e-10) {
+                        copy.RecordFeature(FeatureOp3D.MakeMove(dc.X, dc.Y, dc.Z));
+                    }
+                } else {
+                    copy.Features.Clear();
+                }
+                if (copy.Label != "") {
+                    string baseLbl = copy.Label.EndsWith(" #1") ? copy.Label.Substring(0, copy.Label.Length - 3).Trim() : copy.Label;
+                    copy.Label = baseLbl + " #" + Convert.ToString(k + 1);
+                }
+                created.Add(copy);
+            }
+        }
+        return created;
+    }
+
+    // 任意平面三维镜像：严格保持正有符号体积与外向法线
+    public static List<Solid3DEnt> MirrorSolids(List<Solid3DEnt> src, P3 planeOrigin, P3 planeNormal) {
+        List<Solid3DEnt> outList = new List<Solid3DEnt>();
+        if (src == null || src.Count == 0) { return outList; }
+        Mat4D mir = MirrorMatrix(planeOrigin, planeNormal);
+        for (int i = 0; i < src.Count; i = i + 1) {
+            Solid3DEnt copy = (Solid3DEnt)src[i].Clone();
+            copy.Mesh.Transform(mir);
+            Features3D.EnsurePositiveVolume(copy.Mesh);
+            if (copy.CanRebuildParametric()) {
+                copy.RecordFeature(FeatureOp3D.MakeMirror(planeOrigin, planeNormal));
+            } else {
+                copy.Features.Clear();
+            }
+            copy.GeometryChanged();
+            if (copy.Label != "") { copy.Label = copy.Label + " (Mirrored)"; }
+            outList.Add(copy);
+        }
+        return outList;
+    }
+}
+
+// ---- 2. 实时三维工程剖面实心封口 + 45° 等距剖面阴影线（Section Cap & Cross-Hatch） ----
+public class SectionCapData3D {
+    public List<P3> CapTris;      // 每 3 个点为一个实心封口三角形（逆时针朝向剖切观察侧）
+    public List<P3> CapNormals;   // 每个封口三角形对应的外向法向量
+    public List<int> CapColors;   // 每个封口三角形对应的颜色（跟零件材质协调）
+    public List<P3> HatchSegs;    // 每 2 个点为一条 45° 工程剖面阴影线段或剖面外轮廓边
+    public List<int> HatchColors; // 每条线段的 ARGB 颜色
+
+    public SectionCapData3D() {
+        CapTris = new List<P3>();
+        CapNormals = new List<P3>();
+        CapColors = new List<int>();
+        HatchSegs = new List<P3>();
+        HatchColors = new List<int>();
+    }
+
+    public bool HasGeometry() {
+        return CapTris.Count >= 3 || HatchSegs.Count >= 2;
+    }
+}
+
+public class SectionCap3D {
+    public static SectionCapData3D Build(List<Solid3DEnt> solids, List<SectionPlane3D> planes) {
+        SectionCapData3D res = new SectionCapData3D();
+        if (solids == null || planes == null || solids.Count == 0 || planes.Count == 0) { return res; }
+
+        List<SectionPlane3D> active = new List<SectionPlane3D>();
+        for (int i = 0; i < planes.Count && active.Count < 6; i = i + 1) {
+            if (planes[i] != null && planes[i].Enabled) { active.Add(planes[i]); }
+        }
+        if (active.Count == 0) { return res; }
+
+        for (int pi = 0; pi < active.Count; pi = pi + 1) {
+            SectionPlane3D sp = active[pi];
+            // sp 定义保留侧: sp.N · P + sp.D >= 0；剖面朝向被裁切侧的外法向为 -sp.N
+            P3 planeN = new P3(sp.Nx, sp.Ny, sp.Nz).Norm();
+            P3 capNormal = planeN.Neg();
+            P3 origin = planeN.Scale(-sp.D);
+            P3 uAxis; P3 vAxis;
+            BuildOrthoBasis(capNormal, out uAxis, out vAxis);
+            // 微抬升防止与实体剖切边缘 Z-fighting
+            P3 lift = capNormal.Scale(0.035);
+
+            for (int si = 0; si < solids.Count; si = si + 1) {
+                Solid3DEnt sol = solids[si];
+                if (sol == null || sol.Mesh == null || sol.Mesh.TriCount() == 0) { continue; }
+                BBox3 bb = sol.Bounds3();
+                if (!PlaneIntersectsBox(planeN, sp.D, bb)) { continue; }
+
+                List<P2> segA = new List<P2>();
+                List<P2> segB = new List<P2>();
+                ExtractOrientedCutSegments(sol.Mesh, planeN, sp.D, origin, uAxis, vAxis, capNormal, segA, segB);
+                if (segA.Count < 3) { continue; }
+
+                double diag = Math.Max(1.0, bb.Diagonal());
+                double weldTol = Math.Max(1e-3, diag * 1e-4);
+                List<List<P2>> loops = StitchLoops(segA, segB, weldTol);
+                if (loops.Count == 0) { continue; }
+
+                int capCol = TintCapColor(sol.Color);
+                int borderCol = unchecked((int)0xFFFFF3BF); // 亮暖白剖切轮廓边
+                int hatchCol = unchecked((int)0xFFFF922B);  // 商业工程橙金 45° 剖面线
+
+                // 1) 耳切三角化实心封口面（天然支持内孔与薄壁腔体），并对其余激活剖切面裁剪
+                List<double> tris2 = Geo.TriangulateLoops(loops);
+                for (int t = 0; t + 5 < tris2.Count; t = t + 6) {
+                    P3 p0 = origin.Add(uAxis.Scale(tris2[t + 0])).Add(vAxis.Scale(tris2[t + 1]));
+                    P3 p1 = origin.Add(uAxis.Scale(tris2[t + 2])).Add(vAxis.Scale(tris2[t + 3]));
+                    P3 p2 = origin.Add(uAxis.Scale(tris2[t + 4])).Add(vAxis.Scale(tris2[t + 5]));
+                    EmitClippedCapTri(res, p0, p1, p2, capNormal, lift, capCol, active, pi);
+                }
+
+                // 2) 剖面闭合外/内轮廓高亮边
+                for (int li = 0; li < loops.Count; li = li + 1) {
+                    List<P2> lp = loops[li];
+                    for (int k = 0; k < lp.Count; k = k + 1) {
+                        P2 a2 = lp[k];
+                        P2 b2 = lp[(k + 1) % lp.Count];
+                        P3 a3 = origin.Add(uAxis.Scale(a2.X)).Add(vAxis.Scale(a2.Y));
+                        P3 b3 = origin.Add(uAxis.Scale(b2.X)).Add(vAxis.Scale(b2.Y));
+                        EmitClippedSeg(res, a3, b3, lift.Scale(1.6), borderCol, active, pi);
+                    }
+                }
+
+                // 3) 45° 等距工程剖面阴影线（奇偶扫描线裁剪，支持任意多孔与凹轮廓）
+                double hatchStep = Math.Max(2.2, diag * 0.045);
+                List<P2> hA = new List<P2>();
+                List<P2> hB = new List<P2>();
+                Generate45HatchSegments(loops, hatchStep, hA, hB);
+                for (int hi = 0; hi < hA.Count; hi = hi + 1) {
+                    P3 a3 = origin.Add(uAxis.Scale(hA[hi].X)).Add(vAxis.Scale(hA[hi].Y));
+                    P3 b3 = origin.Add(uAxis.Scale(hB[hi].X)).Add(vAxis.Scale(hB[hi].Y));
+                    EmitClippedSeg(res, a3, b3, lift.Scale(1.5), hatchCol, active, pi);
+                }
+            }
+        }
+        return res;
+    }
+
+    static int TintCapColor(int solidCol) {
+        int r = (solidCol >> 16) & 0xFF;
+        int g = (solidCol >> 8) & 0xFF;
+        int b = solidCol & 0xFF;
+        if (r == 0 && g == 0 && b == 0) { r = 160; g = 175; b = 195; }
+        // 混合暖琥珀工程剖面色调，使剖切截面与外表面一眼区分且保有零件材质色彩特征
+        int nr = (r * 55 + 235 * 45) / 100;
+        int ng = (g * 55 + 178 * 45) / 100;
+        int nb = (b * 55 + 105 * 45) / 100;
+        return unchecked((int)0xFF000000) | (nr << 16) | (ng << 8) | nb;
+    }
+
+    public static List<List<P2>> SliceMeshToLoops2D(TriMesh3D mesh, P3 planeN, double planeD, P3 origin, P3 uAxis, P3 vAxis) {
+        List<List<P2>> empty = new List<List<P2>>();
+        if (mesh == null || mesh.TriCount() == 0) { return empty; }
+        BBox3 bb = mesh.Bounds3();
+        if (!PlaneIntersectsBox(planeN, planeD, bb)) { return empty; }
+        P3 capNormal = planeN.Neg();
+        List<P2> segA = new List<P2>();
+        List<P2> segB = new List<P2>();
+        ExtractOrientedCutSegments(mesh, planeN, planeD, origin, uAxis, vAxis, capNormal, segA, segB);
+        if (segA.Count < 3) { return empty; }
+        double diag = Math.Max(1.0, bb.Diagonal());
+        return StitchLoops(segA, segB, Math.Max(1e-3, diag * 2e-4));
+    }
+
+    static bool PlaneIntersectsBox(P3 n, double d, BBox3 bb) {
+        if (bb.Empty) { return false; }
+        double minS = 1e300;
+        double maxS = -1e300;
+        for (int ix = 0; ix < 2; ix = ix + 1) {
+            double x = ix == 0 ? bb.MinX : bb.MaxX;
+            for (int iy = 0; iy < 2; iy = iy + 1) {
+                double y = iy == 0 ? bb.MinY : bb.MaxY;
+                for (int iz = 0; iz < 2; iz = iz + 1) {
+                    double z = iz == 0 ? bb.MinZ : bb.MaxZ;
+                    double s = n.X * x + n.Y * y + n.Z * z + d;
+                    if (s < minS) { minS = s; }
+                    if (s > maxS) { maxS = s; }
+                }
+            }
+        }
+        return minS <= 1e-5 && maxS >= -1e-5;
+    }
+
+    static void BuildOrthoBasis(P3 n, out P3 u, out P3 v) {
+        P3 up = Math.Abs(n.Z) < 0.9 ? new P3(0.0, 0.0, 1.0) : new P3(1.0, 0.0, 0.0);
+        u = up.Cross(n).Norm();
+        v = n.Cross(u).Norm();
+    }
+
+    static void ExtractOrientedCutSegments(TriMesh3D m, P3 planeN, double planeD, P3 origin, P3 uAxis, P3 vAxis, P3 capNormal, List<P2> outA, List<P2> outB) {
+        int nt = m.Tris.Count / 3;
+        double eps = 1e-8;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 v0 = m.Verts[m.Tris[k + 0]];
+            P3 v1 = m.Verts[m.Tris[k + 1]];
+            P3 v2 = m.Verts[m.Tris[k + 2]];
+
+            double d0 = planeN.Dot(v0) + planeD;
+            double d1 = planeN.Dot(v1) + planeD;
+            double d2 = planeN.Dot(v2) + planeD;
+            // Symbolic Perturbation：消除顶点恰好落在剖切面上的退化裂缝
+            if (Math.Abs(d0) < eps) { d0 = eps; }
+            if (Math.Abs(d1) < eps) { d1 = eps; }
+            if (Math.Abs(d2) < eps) { d2 = eps; }
+
+            bool s0 = d0 > 0.0;
+            bool s1 = d1 > 0.0;
+            bool s2 = d2 > 0.0;
+            if ((s0 && s1 && s2) || (!s0 && !s1 && !s2)) { continue; }
+
+            List<P3> hits = new List<P3>();
+            if (s0 != s1) { hits.Add(LerpEdge(v0, v1, d0, d1)); }
+            if (s1 != s2) { hits.Add(LerpEdge(v1, v2, d1, d2)); }
+            if (s2 != s0) { hits.Add(LerpEdge(v2, v0, d2, d0)); }
+            if (hits.Count != 2) { continue; }
+
+            P3 pA = hits[0];
+            P3 pB = hits[1];
+            P3 seg = pB.Sub(pA);
+            if (seg.LenSq() < 1e-16) { continue; }
+
+            P3 triN = v1.Sub(v0).Cross(v2.Sub(v0));
+            // 外边界绕 capNormal 逆时针、内孔顺时针：切向与 (capNormal × triN) 同向
+            P3 tangentDir = capNormal.Cross(triN);
+            if (seg.Dot(tangentDir) < 0.0) {
+                P3 tmp = pA; pA = pB; pB = tmp;
+            }
+            P3 da = pA.Sub(origin);
+            P3 db = pB.Sub(origin);
+            outA.Add(new P2(da.Dot(uAxis), da.Dot(vAxis)));
+            outB.Add(new P2(db.Dot(uAxis), db.Dot(vAxis)));
+        }
+    }
+
+    static P3 LerpEdge(P3 a, P3 b, double da, double db) {
+        double t = da / (da - db);
+        return new P3(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t);
+    }
+
+    static List<List<P2>> StitchLoops(List<P2> segA, List<P2> segB, double tol) {
+        List<List<P2>> loops = new List<List<P2>>();
+        int n = segA.Count;
+        bool[] used = new bool[n];
+        double tolSq = tol * tol;
+
+        for (int i = 0; i < n; i = i + 1) {
+            if (used[i]) { continue; }
+            used[i] = true;
+            List<P2> pts = new List<P2>();
+            P2 startPt = segA[i];
+            P2 curEnd = segB[i];
+            pts.Add(startPt);
+
+            int guard = 0;
+            while (guard < n + 2) {
+                guard = guard + 1;
+                if (DistSq2(curEnd, startPt) <= tolSq && pts.Count >= 3) {
+                    break;
+                }
+                int bestIdx = -1;
+                double bestD = tolSq * 16.0;
+                for (int j = 0; j < n; j = j + 1) {
+                    if (used[j]) { continue; }
+                    double d = DistSq2(curEnd, segA[j]);
+                    if (d < bestD) {
+                        bestD = d;
+                        bestIdx = j;
+                    }
+                }
+                if (bestIdx < 0) { break; }
+                used[bestIdx] = true;
+                pts.Add(curEnd);
+                curEnd = segB[bestIdx];
+            }
+
+            if (pts.Count >= 3 && Math.Abs(SignedArea2D(pts)) > 1e-4) {
+                loops.Add(SimplifyCollinear(pts, tol * 0.25));
+            }
+        }
+        return loops;
+    }
+
+    static List<P2> SimplifyCollinear(List<P2> pts, double eps) {
+        if (pts.Count <= 4) { return pts; }
+        List<P2> res = new List<P2>();
+        int n = pts.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 prev = pts[(i + n - 1) % n];
+            P2 cur = pts[i];
+            P2 next = pts[(i + 1) % n];
+            double dx1 = cur.X - prev.X; double dy1 = cur.Y - prev.Y;
+            double dx2 = next.X - cur.X; double dy2 = next.Y - cur.Y;
+            double l1 = Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+            double l2 = Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+            if (l1 < eps) { continue; }
+            double cross = Math.Abs(dx1 * dy2 - dy1 * dx2);
+            if (l2 > eps && cross < eps * (l1 + l2)) { continue; }
+            res.Add(cur);
+        }
+        return res.Count >= 3 ? res : pts;
+    }
+
+    static double DistSq2(P2 a, P2 b) {
+        double dx = a.X - b.X;
+        double dy = a.Y - b.Y;
+        return dx * dx + dy * dy;
+    }
+
+    static double SignedArea2D(List<P2> pts) {
+        double s = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            P2 a = pts[i];
+            P2 b = pts[(i + 1) % pts.Count];
+            s = s + (a.X * b.Y - b.X * a.Y);
+        }
+        return s * 0.5;
+    }
+
+    static void Generate45HatchSegments(List<List<P2>> loops, double step, List<P2> outA, List<P2> outB) {
+        double invSqrt2 = 0.7071067811865475;
+        double minEta = 1e300;
+        double maxEta = -1e300;
+        for (int li = 0; li < loops.Count; li = li + 1) {
+            List<P2> lp = loops[li];
+            for (int k = 0; k < lp.Count; k = k + 1) {
+                double eta = (lp[k].X + lp[k].Y) * invSqrt2;
+                if (eta < minEta) { minEta = eta; }
+                if (eta > maxEta) { maxEta = eta; }
+            }
+        }
+        if (minEta >= maxEta || step <= 1e-4) { return; }
+        int iStart = (int)Math.Floor(minEta / step) + 1;
+        int iEnd = (int)Math.Ceiling(maxEta / step) - 1;
+        if (iEnd - iStart > 240) {
+            step = (maxEta - minEta) / 120.0;
+            iStart = (int)Math.Floor(minEta / step) + 1;
+            iEnd = (int)Math.Ceiling(maxEta / step) - 1;
+        }
+
+        List<double> xis = new List<double>();
+        for (int idx = iStart; idx <= iEnd; idx = idx + 1) {
+            double eta = (double)idx * step + step * 0.37;
+            xis.Clear();
+            for (int li = 0; li < loops.Count; li = li + 1) {
+                List<P2> lp = loops[li];
+                int m = lp.Count;
+                for (int k = 0; k < m; k = k + 1) {
+                    P2 a = lp[k];
+                    P2 b = lp[(k + 1) % m];
+                    double e0 = (a.X + a.Y) * invSqrt2;
+                    double e1 = (b.X + b.Y) * invSqrt2;
+                    if ((e0 <= eta && e1 > eta) || (e1 <= eta && e0 > eta)) {
+                        double t = (eta - e0) / (e1 - e0);
+                        double x0 = (a.X - a.Y) * invSqrt2;
+                        double x1 = (b.X - b.Y) * invSqrt2;
+                        xis.Add(x0 + (x1 - x0) * t);
+                    }
+                }
+            }
+            // 插入排序交点参数 xi
+            for (int a = 1; a < xis.Count; a = a + 1) {
+                double v = xis[a];
+                int b = a - 1;
+                while (b >= 0 && xis[b] > v) {
+                    xis[b + 1] = xis[b];
+                    b = b - 1;
+                }
+                xis[b + 1] = v;
+            }
+            for (int k = 0; k + 1 < xis.Count; k = k + 2) {
+                double xi0 = xis[k];
+                double xi1 = xis[k + 1];
+                if (xi1 - xi0 < 1e-4) { continue; }
+                outA.Add(new P2((eta + xi0) * invSqrt2, (eta - xi0) * invSqrt2));
+                outB.Add(new P2((eta + xi1) * invSqrt2, (eta - xi1) * invSqrt2));
+            }
+        }
+    }
+
+    static void EmitClippedCapTri(SectionCapData3D dst, P3 a, P3 b, P3 c, P3 capN, P3 lift, int col, List<SectionPlane3D> planes, int selfIdx) {
+        List<P3> poly = new List<P3>();
+        poly.Add(a); poly.Add(b); poly.Add(c);
+        for (int i = 0; i < planes.Count; i = i + 1) {
+            if (i == selfIdx) { continue; }
+            poly = ClipPolyByPlane(poly, planes[i]);
+            if (poly.Count < 3) { return; }
+        }
+        P3 p0 = poly[0].Add(lift);
+        for (int k = 1; k + 1 < poly.Count; k = k + 1) {
+            dst.CapTris.Add(p0);
+            dst.CapTris.Add(poly[k].Add(lift));
+            dst.CapTris.Add(poly[k + 1].Add(lift));
+            dst.CapNormals.Add(capN);
+            dst.CapColors.Add(col);
+        }
+    }
+
+    static List<P3> ClipPolyByPlane(List<P3> poly, SectionPlane3D sp) {
+        List<P3> outPts = new List<P3>();
+        int n = poly.Count;
+        if (n == 0) { return outPts; }
+        for (int i = 0; i < n; i = i + 1) {
+            P3 cur = poly[i];
+            P3 nxt = poly[(i + 1) % n];
+            double dc = sp.Nx * cur.X + sp.Ny * cur.Y + sp.Nz * cur.Z + sp.D;
+            double dn = sp.Nx * nxt.X + sp.Ny * nxt.Y + sp.Nz * nxt.Z + sp.D;
+            bool inC = dc >= -1e-6;
+            bool inN = dn >= -1e-6;
+            if (inC) { outPts.Add(cur); }
+            if (inC != inN && Math.Abs(dc - dn) > 1e-12) {
+                outPts.Add(LerpEdge(cur, nxt, dc, dn));
+            }
+        }
+        return outPts;
+    }
+
+    static void EmitClippedSeg(SectionCapData3D dst, P3 a, P3 b, P3 lift, int col, List<SectionPlane3D> planes, int selfIdx) {
+        P3 p0 = a; P3 p1 = b;
+        for (int i = 0; i < planes.Count; i = i + 1) {
+            if (i == selfIdx) { continue; }
+            SectionPlane3D sp = planes[i];
+            double d0 = sp.Nx * p0.X + sp.Ny * p0.Y + sp.Nz * p0.Z + sp.D;
+            double d1 = sp.Nx * p1.X + sp.Ny * p1.Y + sp.Nz * p1.Z + sp.D;
+            if (d0 < -1e-6 && d1 < -1e-6) { return; }
+            if (d0 < -1e-6) { p0 = LerpEdge(p0, p1, d0, d1); }
+            else if (d1 < -1e-6) { p1 = LerpEdge(p0, p1, d0, d1); }
+        }
+        if (p0.Sub(p1).LenSq() < 1e-10) { return; }
+        dst.HatchSegs.Add(p0.Add(lift));
+        dst.HatchSegs.Add(p1.Add(lift));
+        dst.HatchColors.Add(col);
+    }
+}
+
+// ---- 3. 工业增材制造 Binary STL 紧凑导出内核（导入与 ASCII 导出直接复用 Exchange3D） ----
+public class Stl3D {
+    // 80 字节文件头 + uint32 三角形数 + 每三角 50 字节（法向 12B + 三顶点 36B + 属性 2B）
+    public static byte[] ExportBinaryStl(List<Solid3DEnt> solids) {
+        int totalTris = 0;
+        if (solids != null) {
+            for (int i = 0; i < solids.Count; i = i + 1) {
+                if (solids[i] != null && solids[i].Mesh != null) {
+                    totalTris = totalTris + solids[i].Mesh.TriCount();
+                }
+            }
+        }
+        byte[] buf = new byte[84 + totalTris * 50];
+        string hdr = "ZanCAD Binary STL Export (Units: mm)";
+        for (int i = 0; i < hdr.Length && i < 80; i = i + 1) {
+            buf[i] = (byte)((int)hdr[i] & 0x7F);
+        }
+        WriteInt32LE(buf, 80, totalTris);
+
+        int off = 84;
+        if (solids != null) {
+            for (int si = 0; si < solids.Count; si = si + 1) {
+                Solid3DEnt s = solids[si];
+                if (s == null || s.Mesh == null) { continue; }
+                TriMesh3D m = s.Mesh;
+                int nt = m.TriCount();
+                for (int ti = 0; ti < nt; ti = ti + 1) {
+                    int k = ti * 3;
+                    P3 a = m.Verts[m.Tris[k + 0]];
+                    P3 b = m.Verts[m.Tris[k + 1]];
+                    P3 c = m.Verts[m.Tris[k + 2]];
+                    P3 n = b.Sub(a).Cross(c.Sub(a)).Norm();
+                    WriteFloat32LE(buf, off + 0,  n.X);
+                    WriteFloat32LE(buf, off + 4,  n.Y);
+                    WriteFloat32LE(buf, off + 8,  n.Z);
+                    WriteFloat32LE(buf, off + 12, a.X);
+                    WriteFloat32LE(buf, off + 16, a.Y);
+                    WriteFloat32LE(buf, off + 20, a.Z);
+                    WriteFloat32LE(buf, off + 24, b.X);
+                    WriteFloat32LE(buf, off + 28, b.Y);
+                    WriteFloat32LE(buf, off + 32, b.Z);
+                    WriteFloat32LE(buf, off + 36, c.X);
+                    WriteFloat32LE(buf, off + 40, c.Y);
+                    WriteFloat32LE(buf, off + 44, c.Z);
+                    buf[off + 48] = 0;
+                    buf[off + 49] = 0;
+                    off = off + 50;
+                }
+            }
+        }
+        return buf;
+    }
+
+    static void WriteInt32LE(byte[] buf, int off, int val) {
+        buf[off + 0] = (byte)(val & 0xFF);
+        buf[off + 1] = (byte)((val >> 8) & 0xFF);
+        buf[off + 2] = (byte)((val >> 16) & 0xFF);
+        buf[off + 3] = (byte)((val >> 24) & 0xFF);
+    }
+
+    static void WriteFloat32LE(byte[] buf, int off, double val) {
+        WriteInt32LE(buf, off, Gltf3D.DoubleToFloat32Bits(val));
+    }
+}

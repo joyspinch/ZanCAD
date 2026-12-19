@@ -1,0 +1,2993 @@
+using System;
+using System.IO;
+using System.Text;
+
+// 商业级 3D 建模与视口命令集（供 Editor.Execute 委托，同时支持 GUI 与 Batch CLI / 自动化脚本）。
+public class Editor3D {
+    public static bool HasSelectedSolids(Document doc) {
+        int n = 0;
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.Entities[i].Selected && doc.Entities[i] is Solid3DEnt) { n = n + 1; }
+        }
+        return n >= 2;
+    }
+
+    public static bool TryExecute(Editor ed, string cmd, string arg) {
+        if (cmd == "3d" || cmd == "3dview") {
+            ed.Mode3D = true;
+            ed.Fit3DPending = true;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("3D real-time viewport enabled (" + ViewName(ed) + ", " + StyleName(ed.VisualStyle3D) + ")");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "2d" || cmd == "2dview" || cmd == "plan") {
+            ed.Mode3D = false;
+            ed.OrbitMode3D = false;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("Switched to 2D drafting viewport");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "3dorbit" || cmd == "orbit") {
+            List<string> toks = SplitArgs(arg);
+            if (toks.Count >= 2) {
+                double az = ed.OrbitAzDeg; double el = ed.OrbitElDeg;
+                if (double.TryParse(toks[0], out az) && double.TryParse(toks[1], out el)) {
+                    ed.Mode3D = true;
+                    ed.OrbitAzDeg = az;
+                    if (el > 89.0) { el = 89.0; }
+                    if (el < -89.0) { el = -89.0; }
+                    ed.OrbitElDeg = el;
+                    ed.View3DRev = ed.View3DRev + 1;
+                    ed.Say("3D Orbit: Az=" + Geo.Fmt(ed.OrbitAzDeg) + "° El=" + Geo.Fmt(ed.OrbitElDeg) + "°");
+                    ed.Touch();
+                    return true;
+                }
+            }
+            ed.Mode3D = true;
+            ed.OrbitMode3D = !ed.OrbitMode3D;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say(ed.OrbitMode3D ? "3D Orbit active (drag to orbit, Esc to exit)" : "3D Orbit off");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "view3d" || cmd == "vpoint" || cmd == "-view") {
+            return RunView3D(ed, arg);
+        }
+        if (cmd == "vscurrent" || cmd == "vs" || cmd == "shademode") {
+            return RunVisualStyle(ed, arg);
+        }
+        if (cmd == "regen3d") {
+            ed.Doc.Checkpoint();
+            int n = 0;
+            for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+                Entity e = ed.Doc.Entities[i];
+                if (e is Solid3DEnt) {
+                    Solid3DEnt s3 = (Solid3DEnt)e;
+                    if (s3.SketchEntIds != null && s3.SketchEntIds.Count > 0) {
+                        ed.Doc.NoteModify(s3);
+                        if (s3.RegenFromSketches(ed.Doc)) { n = n + 1; }
+                    }
+                }
+            }
+            ed.Doc.Commit();
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("REGEN3D rebuilt " + Convert.ToString(n) + " sketch-linked solid(s)");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "fix3d" || cmd == "groundpart") {
+            List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+            if (sel.Count == 0) { ed.Say("Select 3D solid(s) first"); return true; }
+            string ga = arg.Trim().ToLower();
+            ed.Doc.Checkpoint();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                ed.Doc.NoteModify(sel[i]);
+                if (ga == "on" || ga == "1" || ga == "true") { sel[i].Grounded = true; }
+                else if (ga == "off" || ga == "0" || ga == "false") { sel[i].Grounded = false; }
+                else { sel[i].Grounded = !sel[i].Grounded; }
+            }
+            ed.Doc.Commit();
+            ed.Say("Updated Grounded on " + Convert.ToString(sel.Count) + " solid(s)");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "rollback3d" && arg.Trim() != "") {
+            List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+            if (sel.Count == 0) { ed.Say("Select a parametric 3D solid first"); return true; }
+            string ra = arg.Trim().ToLower();
+            int cnt = 0;
+            if (ra == "all" || ra == "end" || ra == "none") {
+                cnt = sel[0].Features.Count;
+            } else if (!int.TryParse(ra, out cnt)) {
+                ed.Say("Usage: ROLLBACK3D <activeFeatureCount|all>");
+                return true;
+            }
+            ed.Doc.Checkpoint();
+            ed.Doc.NoteModify(sel[0]);
+            bool ok = sel[0].SetRollbackCount(cnt);
+            ed.Doc.Commit();
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say(ok ? ("Rollback bar set to " + Convert.ToString(cnt) + "/" + Convert.ToString(sel[0].Features.Count)) : "Invalid rollback count");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "perspective" || cmd == "persp") {
+            ed.Mode3D = true;
+            string a = arg.Trim().ToLower();
+            if (a == "1" || a == "on" || a == "true") { ed.Perspective3D = true; }
+            else if (a == "0" || a == "off" || a == "false") { ed.Perspective3D = false; }
+            else { ed.Perspective3D = !ed.Perspective3D; }
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say(ed.Perspective3D ? "3D Camera: Perspective" : "3D Camera: Orthographic");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "sectionplane" || cmd == "clip3d" || cmd == "section") {
+            return RunSectionPlane(ed, arg);
+        }
+        if (cmd == "box") { return RunBox(ed, arg); }
+        if (cmd == "cylinder" || cmd == "cyl") { return RunCylinder(ed, arg); }
+        if (cmd == "cone") { return RunCone(ed, arg); }
+        if (cmd == "sphere") { return RunSphere(ed, arg); }
+        if (cmd == "torus") { return RunTorus(ed, arg); }
+        if (cmd == "extrude" || cmd == "ext") { return RunExtrude(ed, arg); }
+        if (cmd == "revolve" || cmd == "rev") { return RunRevolve(ed, arg); }
+        if (cmd == "union3d") { return RunCsg3D(ed, Csg3D.Union); }
+        if (cmd == "subtract3d") { return RunCsg3D(ed, Csg3D.Subtract); }
+        if (cmd == "intersect3d") { return RunCsg3D(ed, Csg3D.Intersect); }
+        if (cmd == "3dmove" || cmd == "move3d") { return RunMove3D(ed, arg); }
+        if (cmd == "3drotate" || cmd == "rot3d") { return RunRotate3D(ed, arg); }
+        if (cmd == "3dscale" || cmd == "scale3d") { return RunScale3D(ed, arg); }
+        if (cmd == "massprop" || cmd == "mass3d") { return RunMassProp(ed); }
+        if (cmd == "flatshot") { return RunFlatshot(ed, arg); }
+        if (cmd == "stlout" || cmd == "exportstl") { return RunStlOut(ed, arg); }
+        if (cmd == "threeview") {
+            List<string> parts=Editor.SplitQuoted(arg);
+            if (parts.Count<3 || parts.Count>6 || (parts.Count==6 && parts[5].ToLower()!="plain" && parts[5].ToLower()!="color")) {
+                ed.Say("THREEVIEW front.png side.png back.png [height_mm] [rows] [color|plain]"); return true;
+            }
+            string error=InsertThreeView(ed,parts[0],parts[1],parts[2],parts.Count>3 ? parts[3] : "160",parts.Count>4 ? parts[4] : "180",parts.Count<6 || parts[5].ToLower()=="color");
+            if (error!="") { ed.Say(error); }
+            return true;
+        }
+        if (cmd == "imagecolors") {
+            string mode=arg.Trim().ToLower();
+            if (mode!="" && mode!="on" && mode!="off") { ed.Say("IMAGECOLORS [ON|OFF]"); return true; }
+            ed.ImageColors3D=mode=="" ? !ed.ImageColors3D : mode=="on";
+            ed.View3DRev=ed.View3DRev+1; ed.Touch();
+            ed.Say(I18n.T(ed.ImageColors3D ? "Image colors on" : "Image colors off")); return true;
+        }
+        if (cmd == "stlin" || cmd == "importstl") { return RunStlIn(ed, arg); }
+        if (cmd == "objout" || cmd == "exportobj") { return RunObjOut(ed, arg); }
+        if (cmd == "objin" || cmd == "importobj") { return RunObjIn(ed, arg); }
+        if (cmd == "sweep") { return RunSweep(ed, arg); }
+        if (cmd == "loft") { return RunLoft(ed, arg); }
+        if (cmd == "shell") { return RunShell(ed, arg); }
+        if (cmd == "chamfer3d" || cmd == "cha3d") { return RunBevel3D(ed, arg, false); }
+        if (cmd == "fillet3d" || cmd == "fil3d") { return RunBevel3D(ed, arg, true); }
+        if (cmd == "presspull" || cmd == "pushpull") { return RunPressPull(ed, arg); }
+        if (cmd == "stepout" || cmd == "exportstep") { return RunStepOut(ed, arg); }
+        if (cmd == "stepin" || cmd == "importstep") { return RunStepIn(ed, arg); }
+        if (cmd == "viewbase" || cmd == "views4") { return RunViewBase(ed, arg); }
+        if (cmd == "featlist" || cmd == "features") { return RunFeatList(ed); }
+        if (cmd == "featedit") { return RunFeatEdit(ed, arg); }
+        if (cmd == "featrollback" || cmd == "rollback3d") { return RunFeatRollback(ed); }
+        if (cmd == "material" || cmd == "mat3d") { return RunMaterial(ed, arg); }
+        if (cmd == "ucsface" || cmd == "sketchface") { return RunUcsFace(ed, arg); }
+        if (cmd == "ucsworld" || cmd == "ucsreset") { return RunUcsWorld(ed); }
+        if (cmd == "gizmo3d") {
+            string a = arg.Trim().ToLower();
+            if (a == "on" || a == "1" || a == "all" || a == "gumball") { ed.Gizmo3D = true; ed.GizmoMode3D = 0; }
+            else if (a == "move" || a == "translate") { ed.Gizmo3D = true; ed.GizmoMode3D = 1; }
+            else if (a == "rotate" || a == "rot") { ed.Gizmo3D = true; ed.GizmoMode3D = 2; }
+            else if (a == "scale") { ed.Gizmo3D = true; ed.GizmoMode3D = 3; }
+            else if (a == "off" || a == "0") { ed.Gizmo3D = false; }
+            else { ed.Gizmo3D = !ed.Gizmo3D; }
+            ed.View3DRev = ed.View3DRev + 1;
+            string mn = ed.GizmoMode3D == 0 ? "Gumball (Move+Rotate+Scale)" : (ed.GizmoMode3D == 1 ? "Move" : (ed.GizmoMode3D == 2 ? "Rotate" : "Scale"));
+            ed.Say(ed.Gizmo3D ? ("3D Gizmo ON [" + mn + "]") : "3D Gizmo OFF");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "interfere" || cmd == "clash") { return RunInterfere(ed, arg); }
+        if (cmd == "align3d" || cmd == "mate") { return RunAlign3D(ed, arg); }
+        if (cmd == "hole3d" || cmd == "hole") { return RunHoleOrCut3D(ed, arg, true); }
+        if (cmd == "cut3d" || cmd == "extrudecut") { return RunHoleOrCut3D(ed, arg, false); }
+        if (cmd == "boss3d" || cmd == "bossextrude") { return RunBoss3D(ed, arg); }
+        if (cmd == "glbout" || cmd == "exportglb") { return RunGlbOut(ed, arg, true); }
+        if (cmd == "gltfout" || cmd == "exportgltf") { return RunGlbOut(ed, arg, false); }
+        if (cmd == "explode3d" || cmd == "unexplode3d") { return RunExplode3D(ed, cmd == "unexplode3d" ? "0" : arg); }
+        if (cmd == "measure3d" || cmd == "dist3d") { return RunMeasure3D(ed, arg); }
+        if (cmd == "array3d" || cmd == "3darray" || cmd == "pattern3d") { return RunArray3D(ed, arg); }
+        if (cmd == "mirror3d" || cmd == "3dmirror") { return RunMirror3D(ed, arg); }
+        if (cmd == "slice3d" || cmd == "split3d") { return RunSlice3D(ed, arg); }
+        if (cmd == "bom3d" || cmd == "partlist3d" || cmd == "partslist") { return RunBom3D(ed, arg); }
+        if (cmd == "mate3d" || cmd == "constrain3d") { return RunMate3D(ed, arg); }
+        if (cmd == "matesolve" || cmd == "solve3d") { return RunMateSolve(ed); }
+        if (cmd == "matelist" || cmd == "mates") { return RunMateList(ed); }
+        if (cmd == "mateclear") {
+            ed.Doc.Mates3D.Clear();
+            ed.Say("Cleared all 3D assembly mates");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "draft3d" || cmd == "taper3d") { return RunDraft3D(ed, arg); }
+        if (cmd == "rib3d" || cmd == "gusset3d") { return RunRib3D(ed, arg); }
+        if (cmd == "viewsection" || cmd == "sectionview") { return RunViewSection(ed, arg); }
+        if (cmd == "edgefillet3d" || cmd == "efillet3d") { return RunSelectiveBevel3D(ed, arg, true); }
+        if (cmd == "edgechamfer3d" || cmd == "echamfer3d") { return RunSelectiveBevel3D(ed, arg, false); }
+        if (cmd == "offsetface3d" || cmd == "faceoffset") { return RunOffsetFace3D(ed, arg); }
+        if (cmd == "viewdetail" || cmd == "detailview") { return RunViewDetail(ed, arg); }
+        if (cmd == "sectionbox" || cmd == "clipbox") { return RunSectionBox(ed, arg); }
+        if (cmd == "shadow3d" || cmd == "ground3d") {
+            string a = arg.Trim().ToLower();
+            if (a == "on" || a == "1") { ed.GroundShadow3D = true; }
+            else if (a == "off" || a == "0") { ed.GroundShadow3D = false; }
+            else { ed.GroundShadow3D = !ed.GroundShadow3D; }
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say(ed.GroundShadow3D ? "3D Soft Ground Shadow ON" : "3D Soft Ground Shadow OFF");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "sketchboss" || cmd == "faceextrude") { return RunSketchOnFace(ed, arg, false); }
+        if (cmd == "sketchcut" || cmd == "facecut") { return RunSketchOnFace(ed, arg, true); }
+        if (cmd == "sectioncap" || cmd == "clipcap") {
+            string a = arg.Trim().ToLower();
+            if (a == "on" || a == "1") { ed.SectionCap = true; }
+            else if (a == "off" || a == "0") { ed.SectionCap = false; }
+            else { ed.SectionCap = !ed.SectionCap; }
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say(ed.SectionCap ? "3D Section Cap & 45° Cross-Hatch ON" : "3D Section Cap OFF");
+            ed.Touch();
+            return true;
+        }
+        if (cmd == "demo3d") { return RunDemo3D(ed); }
+        if (cmd == "demo3d2") { return RunDemo3DPhase2(ed); }
+        if (cmd == "demo3d3") { return RunDemo3DPhase3(ed); }
+        if (cmd == "demo3d4") { return RunDemo3DPhase4(ed); }
+        if (cmd == "demo3d5") { return RunDemo3DPhase5(ed); }
+        if (cmd == "demo3d6" || cmd == "showcase3d" || cmd == "gearbox3d") { return RunDemo3DFlagship(ed); }
+        return false;
+    }
+
+    public static bool RunCsg3D(Editor ed, int op) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count < 2) {
+            ed.Say("Select at least 2 3D solids for 3D Boolean operation");
+            return true;
+        }
+        TriMesh3D acc = sel[0].Mesh.Copy();
+        for (int i = 1; i < sel.Count; i = i + 1) {
+            acc = Csg3D.Boolean(acc, sel[i].Mesh, op);
+        }
+        if (acc.TriCount() == 0) {
+            ed.Say("3D Boolean produced empty solid (no overlap or fully subtracted)");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        Solid3DEnt res = new Solid3DEnt("csg", acc);
+        sel[0].CopyStyleTo(res);
+        res.EdgeColor = sel[0].EdgeColor;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.Remove(sel[i]);
+        }
+        ed.Doc.Add(res);
+        ed.Doc.ClearSelection();
+        res.Selected = true;
+        string opName = op == Csg3D.Union ? "Union" : (op == Csg3D.Subtract ? "Subtract" : "Intersect");
+        ed.Say("3D " + opName + ": Vol=" + Geo.Fmt(res.Volume()) + " (" + Convert.ToString(res.Mesh.TriCount()) + " tris)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunView3D(Editor ed, string arg) {
+        string a = arg.Trim().ToLower();
+        if (a == "" || a == "iso" || a == "sw" || a == "swiso") {
+            ed.Mode3D = true; ed.OrbitAzDeg = -45.0; ed.OrbitElDeg = 35.264; ed.Fit3DPending = true;
+        } else if (a == "se" || a == "seiso") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 45.0; ed.OrbitElDeg = 35.264; ed.Fit3DPending = true;
+        } else if (a == "ne" || a == "neiso") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 135.0; ed.OrbitElDeg = 35.264; ed.Fit3DPending = true;
+        } else if (a == "nw" || a == "nwiso") {
+            ed.Mode3D = true; ed.OrbitAzDeg = -135.0; ed.OrbitElDeg = 35.264; ed.Fit3DPending = true;
+        } else if (a == "top" || a == "t") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 0.0; ed.OrbitElDeg = 89.0; ed.Fit3DPending = true;
+        } else if (a == "bottom" || a == "bot") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 0.0; ed.OrbitElDeg = -89.0; ed.Fit3DPending = true;
+        } else if (a == "front" || a == "f") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 0.0; ed.OrbitElDeg = 0.0; ed.Fit3DPending = true;
+        } else if (a == "back") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 180.0; ed.OrbitElDeg = 0.0; ed.Fit3DPending = true;
+        } else if (a == "right" || a == "r") {
+            ed.Mode3D = true; ed.OrbitAzDeg = 90.0; ed.OrbitElDeg = 0.0; ed.Fit3DPending = true;
+        } else if (a == "left" || a == "l") {
+            ed.Mode3D = true; ed.OrbitAzDeg = -90.0; ed.OrbitElDeg = 0.0; ed.Fit3DPending = true;
+        } else if (a == "persp" || a == "perspective") {
+            ed.Mode3D = true; ed.Perspective3D = true;
+        } else if (a == "ortho" || a == "orthographic") {
+            ed.Mode3D = true; ed.Perspective3D = false;
+        } else if (a == "fit" || a == "extents") {
+            ed.Mode3D = true; ed.Fit3DPending = true;
+        } else if (a == "2d") {
+            ed.Mode3D = false; ed.OrbitMode3D = false;
+        } else {
+            ed.Say("Usage: VIEW3D TOP|BOTTOM|FRONT|BACK|LEFT|RIGHT|ISO|SW|SE|NE|NW|PERSP|ORTHO|FIT|2D");
+            return true;
+        }
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("3D View: " + ViewName(ed) + (ed.Perspective3D ? " [Perspective]" : " [Ortho]"));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunVisualStyle(Editor ed, string arg) {
+        string a = arg.Trim().ToLower();
+        if (a == "") {
+            ed.VisualStyle3D = (ed.VisualStyle3D + 1) % 4;
+        } else if (a == "0" || a == "shadededges" || a == "se" || a == "conceptual" || a == "realistic") {
+            ed.VisualStyle3D = 0;
+        } else if (a == "1" || a == "shaded" || a == "s") {
+            ed.VisualStyle3D = 1;
+        } else if (a == "2" || a == "wireframe" || a == "wire" || a == "w") {
+            ed.VisualStyle3D = 2;
+        } else if (a == "3" || a == "xray" || a == "x" || a == "x-ray") {
+            ed.VisualStyle3D = 3;
+        } else {
+            ed.Say("Usage: VS SHADEDEDGES|SHADED|WIREFRAME|XRAY");
+            return true;
+        }
+        ed.Mode3D = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Visual Style: " + StyleName(ed.VisualStyle3D));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunSectionPlane(Editor ed, string arg) {
+        List<string> toks = SplitArgs(arg);
+        if (toks.Count == 0) {
+            if (ed.SectionPlanes.Count > 0) {
+                ed.SectionPlanes.Clear();
+                ed.View3DRev = ed.View3DRev + 1;
+                ed.Say("3D Section plane cleared");
+            } else {
+                BBox3 bb = SceneBounds3(ed.Doc);
+                double zCut = bb.Empty ? 10.0 : (bb.MinZ + bb.MaxZ) * 0.5;
+                // 保留 Z <= zCut 下半部分（-Z·p + zCut >= 0）
+                ed.SectionPlanes.Add(new SectionPlane3D(0.0, 0.0, -1.0, zCut, true));
+                ed.Mode3D = true;
+                ed.View3DRev = ed.View3DRev + 1;
+                ed.Say("3D Section plane active: Z <= " + Geo.Fmt(zCut));
+            }
+            ed.Touch();
+            return true;
+        }
+        string k = toks[0].ToLower();
+        if (k == "off" || k == "clear" || k == "none") {
+            ed.SectionPlanes.Clear();
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("3D Section planes cleared");
+            ed.Touch();
+            return true;
+        }
+        if (k == "flip") {
+            for (int i = 0; i < ed.SectionPlanes.Count; i = i + 1) {
+                SectionPlane3D sp = ed.SectionPlanes[i];
+                sp.Nx = -sp.Nx; sp.Ny = -sp.Ny; sp.Nz = -sp.Nz; sp.D = -sp.D;
+            }
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("3D Section plane flipped");
+            ed.Touch();
+            return true;
+        }
+        double pos = 0.0;
+        if (toks.Count >= 2) { double.TryParse(toks[1], out pos); }
+        else {
+            BBox3 bb = SceneBounds3(ed.Doc);
+            if (!bb.Empty) {
+                if (k.StartsWith("x")) { pos = (bb.MinX + bb.MaxX) * 0.5; }
+                else if (k.StartsWith("y")) { pos = (bb.MinY + bb.MaxY) * 0.5; }
+                else { pos = (bb.MinZ + bb.MaxZ) * 0.5; }
+            }
+        }
+        SectionPlane3D p = null;
+        if (k == "x") { p = new SectionPlane3D(-1.0, 0.0, 0.0, pos, true); }
+        else if (k == "x+" || k == "+x") { p = new SectionPlane3D(1.0, 0.0, 0.0, -pos, true); }
+        else if (k == "y") { p = new SectionPlane3D(0.0, -1.0, 0.0, pos, true); }
+        else if (k == "y+" || k == "+y") { p = new SectionPlane3D(0.0, 1.0, 0.0, -pos, true); }
+        else if (k == "z") { p = new SectionPlane3D(0.0, 0.0, -1.0, pos, true); }
+        else if (k == "z+" || k == "+z") { p = new SectionPlane3D(0.0, 0.0, 1.0, -pos, true); }
+        else {
+            ed.Say("Usage: SECTIONPLANE [X|X+|Y|Y+|Z|Z+ <pos>] | FLIP | OFF");
+            return true;
+        }
+        if (ed.SectionPlanes.Count >= 6) { ed.SectionPlanes.RemoveAt(0); }
+        ed.SectionPlanes.Add(p);
+        ed.Mode3D = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("3D Section plane added (" + k.ToUpper() + " @ " + Geo.Fmt(pos) + ", total " + Convert.ToString(ed.SectionPlanes.Count) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunBox(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double cx = 0.0; double cy = 0.0; double cz = 10.0;
+        double sx = 40.0; double sy = 30.0; double sz = 20.0;
+        if (ns.Count >= 6) {
+            cx = ns[0]; cy = ns[1]; cz = ns[2]; sx = ns[3]; sy = ns[4]; sz = ns[5];
+        } else if (ns.Count >= 3) {
+            sx = ns[0]; sy = ns[1]; sz = ns[2]; cz = Math.Abs(sz) * 0.5;
+        } else if (ns.Count == 1 && ns[0] > 1e-6) {
+            sx = ns[0]; sy = ns[0]; sz = ns[0]; cz = sz * 0.5;
+        }
+        Solid3DEnt s = Solid3DEnt.MakeBox(cx, cy, cz, sx, sy, sz);
+        AddSolid(ed, s, "Box " + Geo.Fmt(sx) + "×" + Geo.Fmt(sy) + "×" + Geo.Fmt(sz));
+        return true;
+    }
+
+    static bool RunCylinder(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double cx = 0.0; double cy = 0.0; double cz = 0.0;
+        double r = 15.0; double h = 30.0;
+        if (ns.Count >= 5) {
+            cx = ns[0]; cy = ns[1]; cz = ns[2]; r = ns[3]; h = ns[4];
+        } else if (ns.Count >= 2) {
+            r = ns[0]; h = ns[1];
+        } else if (ns.Count == 1 && ns[0] > 1e-6) {
+            r = ns[0]; h = r * 2.0;
+        }
+        Solid3DEnt s = Solid3DEnt.MakeCylinder(cx, cy, cz, r, h, 36);
+        AddSolid(ed, s, "Cylinder R=" + Geo.Fmt(r) + " H=" + Geo.Fmt(h));
+        return true;
+    }
+
+    static bool RunCone(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double cx = 0.0; double cy = 0.0; double cz = 0.0;
+        double rb = 18.0; double rt = 0.0; double h = 35.0;
+        if (ns.Count >= 6) {
+            cx = ns[0]; cy = ns[1]; cz = ns[2]; rb = ns[3]; rt = ns[4]; h = ns[5];
+        } else if (ns.Count >= 3) {
+            rb = ns[0]; rt = ns[1]; h = ns[2];
+        } else if (ns.Count >= 2) {
+            rb = ns[0]; h = ns[1];
+        }
+        Solid3DEnt s = Solid3DEnt.MakeCone(cx, cy, cz, rb, rt, h, 36);
+        AddSolid(ed, s, "Cone R1=" + Geo.Fmt(rb) + " R2=" + Geo.Fmt(rt) + " H=" + Geo.Fmt(h));
+        return true;
+    }
+
+    static bool RunSphere(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double cx = 0.0; double cy = 0.0; double cz = 20.0; double r = 20.0;
+        if (ns.Count >= 4) {
+            cx = ns[0]; cy = ns[1]; cz = ns[2]; r = ns[3];
+        } else if (ns.Count >= 1 && ns[0] > 1e-6) {
+            r = ns[0]; cz = r;
+        }
+        Solid3DEnt s = Solid3DEnt.MakeSphere(cx, cy, cz, r, 32, 16);
+        AddSolid(ed, s, "Sphere R=" + Geo.Fmt(r));
+        return true;
+    }
+
+    static bool RunTorus(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double cx = 0.0; double cy = 0.0; double cz = 8.0;
+        double mr = 25.0; double nr = 8.0;
+        if (ns.Count >= 5) {
+            cx = ns[0]; cy = ns[1]; cz = ns[2]; mr = ns[3]; nr = ns[4];
+        } else if (ns.Count >= 2) {
+            mr = ns[0]; nr = ns[1]; cz = nr;
+        }
+        Solid3DEnt s = Solid3DEnt.MakeTorus(cx, cy, cz, mr, nr, 36, 18);
+        AddSolid(ed, s, "Torus R=" + Geo.Fmt(mr) + " r=" + Geo.Fmt(nr));
+        return true;
+    }
+
+    static bool RunExtrude(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        double h = ns.Count >= 1 ? ns[0] : 20.0;
+        double taper = ns.Count >= 2 ? ns[1] : 0.0;
+        double zBase = ns.Count >= 3 ? ns[2] : 0.0;
+        if (Math.Abs(h) < 1e-6) { ed.Say("Extrude height must be non-zero"); return true; }
+
+        List<List<P2>> loops = new List<List<P2>>();
+        List<Entity> srcEnts = new List<Entity>();
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            Entity e = ed.Doc.Entities[i];
+            if (!e.Selected) { continue; }
+            CollectClosedLoops(e, loops);
+            srcEnts.Add(e);
+        }
+        if (loops.Count == 0) {
+            ed.Say("Select closed 2D contour(s) (Circle, closed Polyline, Ellipse, Spline, Hatch) to EXTRUDE");
+            return true;
+        }
+        Solid3DEnt solid = Solid3DEnt.MakeExtrude(loops, h, zBase, taper);
+        if (solid.Mesh.TriCount() == 0) {
+            ed.Say("Extrude failed: degenerate profile");
+            return true;
+        }
+        for (int i = 0; i < srcEnts.Count; i = i + 1) { solid.SketchEntIds.Add(srcEnts[i].Id); }
+        if (srcEnts.Count > 0) { srcEnts[0].CopyStyleTo(solid); }
+        AddSolid(ed, solid, "Extrude H=" + Geo.Fmt(h) + " (" + Convert.ToString(loops.Count) + " loop(s), Vol=" + Geo.Fmt(solid.Volume()) + ")");
+        return true;
+    }
+
+    static bool RunRevolve(Editor ed, string arg) {
+        List<string> toks = SplitArgs(arg);
+        double angle = 360.0;
+        bool aroundX = false;
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string tl = toks[i].ToLower();
+            double dv = 0.0;
+            if (tl == "x") { aroundX = true; }
+            else if (tl == "y" || tl == "z") { aroundX = false; }
+            else if (double.TryParse(toks[i], out dv)) { angle = dv; }
+        }
+        List<P2> profile = new List<P2>();
+        Entity firstSrc = null;
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            Entity e = ed.Doc.Entities[i];
+            if (!e.Selected || e is Solid3DEnt) { continue; }
+            List<List<P2>> polys = new List<List<P2>>();
+            e.Outline(polys, 0.2);
+            if (polys.Count > 0 && polys[0].Count >= 2) {
+                for (int k = 0; k < polys[0].Count; k = k + 1) { profile.Add(polys[0][k]); }
+                firstSrc = e;
+                break;
+            }
+        }
+        if (profile.Count < 2) {
+            ed.Say("Select a 2D profile (Polyline, Circle, Arc, Line) to REVOLVE");
+            return true;
+        }
+        Solid3DEnt solid = Solid3DEnt.MakeRevolve(profile, aroundX, angle, 36);
+        if (solid.Mesh.TriCount() == 0) {
+            ed.Say("Revolve failed: profile collapses onto axis");
+            return true;
+        }
+        if (firstSrc != null) { solid.SketchEntIds.Add(firstSrc.Id); firstSrc.CopyStyleTo(solid); }
+        AddSolid(ed, solid, "Revolve " + Geo.Fmt(angle) + "° (" + (aroundX ? "X" : "Z") + " axis, Vol=" + Geo.Fmt(solid.Volume()) + ")");
+        return true;
+    }
+
+    static bool RunMove3D(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        if (ns.Count < 3) { ed.Say("Usage: 3DMOVE dx dy dz"); return true; }
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Select 3D solid(s) first"); return true; }
+        ed.Doc.Checkpoint();
+        Mat4D m = Mat4D.Translate(ns[0], ns[1], ns[2]);
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            sel[i].Transform3D(m);
+            if (sel[i].CanRebuildParametric() && (ns[0] * ns[0] + ns[1] * ns[1] + ns[2] * ns[2] > 1e-10)) {
+                sel[i].RecordFeature(FeatureOp3D.MakeMove(ns[0], ns[1], ns[2]));
+            }
+        }
+        ed.Doc.Commit();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.Say("3D Moved " + Convert.ToString(sel.Count) + " solid(s) by (" + Geo.Fmt(ns[0]) + ", " + Geo.Fmt(ns[1]) + ", " + Geo.Fmt(ns[2]) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunRotate3D(Editor ed, string arg) {
+        List<string> toks = SplitArgs(arg);
+        if (toks.Count < 2) { ed.Say("Usage: 3DROTATE X|Y|Z <deg> [cx cy cz]"); return true; }
+        string ax = toks[0].ToLower();
+        double deg = 0.0;
+        if (!double.TryParse(toks[1], out deg)) { ed.Say("Invalid angle"); return true; }
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Select 3D solid(s) first"); return true; }
+        P3 orig = new P3(0.0, 0.0, 0.0);
+        if (toks.Count >= 5) {
+            double cx = 0.0; double cy = 0.0; double cz = 0.0;
+            double.TryParse(toks[2], out cx); double.TryParse(toks[3], out cy); double.TryParse(toks[4], out cz);
+            orig = new P3(cx, cy, cz);
+        } else {
+            BBox3 bb = new BBox3();
+            for (int i = 0; i < sel.Count; i = i + 1) { bb.AddBox(sel[i].Bounds3()); }
+            orig = bb.Center();
+        }
+        P3 axis = ax == "x" ? new P3(1.0, 0.0, 0.0) : (ax == "y" ? new P3(0.0, 1.0, 0.0) : new P3(0.0, 0.0, 1.0));
+        int axIdx = ax == "x" ? 0 : (ax == "y" ? 1 : 2);
+        ed.Doc.Checkpoint();
+        Mat4D m = Mat4D.RotateAboutAxis(orig, axis, deg);
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            sel[i].Transform3D(m);
+            if (sel[i].CanRebuildParametric() && Math.Abs(deg) > 1e-8) {
+                sel[i].RecordFeature(FeatureOp3D.MakeRotate(axIdx, deg));
+            }
+        }
+        ed.Doc.Commit();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.Say("3D Rotated " + Convert.ToString(sel.Count) + " solid(s) " + Geo.Fmt(deg) + "° around " + ax.ToUpper());
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunScale3D(Editor ed, string arg) {
+        List<double> ns = ParseNums(arg);
+        if (ns.Count < 1 || Math.Abs(ns[0]) < 1e-9) { ed.Say("Usage: 3DSCALE <factor> [cx cy cz]"); return true; }
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Select 3D solid(s) first"); return true; }
+        P3 orig = new P3(0.0, 0.0, 0.0);
+        if (ns.Count >= 4) { orig = new P3(ns[1], ns[2], ns[3]); }
+        else {
+            BBox3 bb = new BBox3();
+            for (int i = 0; i < sel.Count; i = i + 1) { bb.AddBox(sel[i].Bounds3()); }
+            orig = bb.Center();
+        }
+        ed.Doc.Checkpoint();
+        Mat4D m = Mat4D.ScaleAbout(orig, ns[0], ns[0], ns[0]);
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            sel[i].Transform3D(m);
+            if (sel[i].CanRebuildParametric() && Math.Abs(ns[0] - 1.0) > 1e-8) {
+                sel[i].RecordFeature(FeatureOp3D.MakeScale(ns[0]));
+            }
+        }
+        ed.Doc.Commit();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.Say("3D Scaled " + Convert.ToString(sel.Count) + " solid(s) ×" + Geo.Fmt(ns[0]));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMassProp(Editor ed) {
+        List<Solid3DEnt> list = SelectedSolids(ed.Doc);
+        if (list.Count == 0) { list = AllSolids(ed.Doc); }
+        if (list.Count == 0) { ed.Say("No 3D solids in document"); return true; }
+        double totVol = 0.0;
+        double totArea = 0.0;
+        double totMass = 0.0;
+        double totIxx = 0.0; double totIyy = 0.0; double totIzz = 0.0;
+        int totTris = 0;
+        int totEdges = 0;
+        double wx = 0.0; double wy = 0.0; double wz = 0.0;
+        BBox3 bb = new BBox3();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            Solid3DEnt s = list[i];
+            MassProps3D mp = Assembly3D.ComputeMassProps(s);
+            totVol = totVol + mp.VolumeMm3;
+            totArea = totArea + mp.AreaMm2;
+            totMass = totMass + mp.MassGrams;
+            totIxx = totIxx + mp.Ixx; totIyy = totIyy + mp.Iyy; totIzz = totIzz + mp.Izz;
+            totTris = totTris + s.Mesh.TriCount();
+            totEdges = totEdges + s.Mesh.EdgeCount();
+            wx = wx + mp.MassGrams * mp.Centroid.X;
+            wy = wy + mp.MassGrams * mp.Centroid.Y;
+            wz = wz + mp.MassGrams * mp.Centroid.Z;
+            bb.AddBox(s.Bounds3());
+        }
+        P3 cen = totMass > 1e-12 ? new P3(wx / totMass, wy / totMass, wz / totMass) : bb.Center();
+        string matInfo = list.Count == 1 ? (" Mat=" + list[0].MaterialName) : "";
+        ed.Say("MASSPROP (" + Convert.ToString(list.Count) + " solid(s)" + matInfo + "): Vol=" + Geo.Fmt(totVol)
+            + " mm³ Mass=" + Geo.FmtPrec(totMass, 2) + " g Area=" + Geo.Fmt(totArea)
+            + " CG=(" + cen.ToText() + ") I=(" + Geo.FmtPrec(totIxx, 0) + "," + Geo.FmtPrec(totIyy, 0) + "," + Geo.FmtPrec(totIzz, 0) + ")"
+            + " BBox=(" + Geo.Fmt(bb.SizeX()) + "×" + Geo.Fmt(bb.SizeY()) + "×" + Geo.Fmt(bb.SizeZ()) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunFlatshot(Editor ed, string arg) {
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) { ed.Say("No 3D solids for FLATSHOT"); return true; }
+        List<TriMesh3D> meshes = new List<TriMesh3D>();
+        for (int i = 0; i < solids.Count; i = i + 1) { meshes.Add(solids[i].Mesh); }
+        string a = arg.Trim().ToLower();
+        bool showHidden = a.Contains("hidden") || a.Contains("all");
+        P3 viewDir = new P3(0.0, 0.0, -1.0);
+        P3 rightAx = new P3(1.0, 0.0, 0.0);
+        P3 upAx = new P3(0.0, 1.0, 0.0);
+        if (a.Contains("front")) {
+            viewDir = new P3(0.0, 1.0, 0.0); rightAx = new P3(1.0, 0.0, 0.0); upAx = new P3(0.0, 0.0, 1.0);
+        } else if (a.Contains("right")) {
+            viewDir = new P3(-1.0, 0.0, 0.0); rightAx = new P3(0.0, 1.0, 0.0); upAx = new P3(0.0, 0.0, 1.0);
+        } else if (a.Contains("iso") || a.Contains("current")) {
+            double az = Geo.Rad(ed.OrbitAzDeg);
+            double el = Geo.Rad(ed.OrbitElDeg);
+            P3 eye = new P3(Math.Cos(el) * Math.Sin(az), -Math.Cos(el) * Math.Cos(az), Math.Sin(el));
+            viewDir = eye.Neg().Norm();
+            rightAx = viewDir.Cross(new P3(0.0, 0.0, 1.0)).Norm();
+            upAx = rightAx.Cross(viewDir).Norm();
+        }
+        List<LineEnt> lines = Exchange3D.Flatshot(meshes, viewDir, rightAx, upAx, showHidden);
+        if (lines.Count == 0) { ed.Say("FLATSHOT generated 0 segments"); return true; }
+        ed.Doc.Checkpoint();
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            LineEnt le = lines[i];
+            le.Layer = ed.Doc.CurrentLayer;
+            ed.Doc.Add(le);
+            le.Selected = true;
+        }
+        ed.Say("FLATSHOT generated " + Convert.ToString(lines.Count) + " 2D projected edge(s)");
+        ed.Touch();
+        return true;
+    }
+
+    static string StripOuterQuotes(string s) {
+        string t = s != null ? s.Trim() : "";
+        if (t.Length >= 2 && t.StartsWith("\"") && t.EndsWith("\"")) {
+            return t.Substring(1, t.Length - 2);
+        }
+        return t;
+    }
+
+    static bool RunStlOut(Editor ed, string arg) {
+        string raw = arg.Trim();
+        bool wantAscii = false;
+        if (raw.ToLower().StartsWith("ascii ")) {
+            wantAscii = true;
+            raw = raw.Substring(6).Trim();
+        } else if (raw.ToLower() == "ascii") {
+            wantAscii = true;
+            raw = "";
+        } else if (raw.ToLower().StartsWith("bin ") || raw.ToLower().StartsWith("binary ")) {
+            int sp = raw.IndexOf(' ');
+            raw = raw.Substring(sp + 1).Trim();
+        }
+        string path = StripOuterQuotes(raw);
+        if (path == "") { path = "zancad_export.stl"; }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) { ed.Say("No 3D solids to export"); return true; }
+        try {
+            if (wantAscii) {
+                List<TriMesh3D> ms = new List<TriMesh3D>();
+                for (int i = 0; i < solids.Count; i = i + 1) { ms.Add(solids[i].Mesh); }
+                File.WriteAllText(path, Exchange3D.ExportStlAscii(ms, "ZanCAD"));
+                ed.Say("Exported ASCII STL: " + path + " (" + Convert.ToString(solids.Count) + " solid(s))");
+            } else {
+                byte[] bin = Stl3D.ExportBinaryStl(solids);
+                File.WriteAllBytes(path, bin);
+                ed.Say("Exported Binary STL: " + path + " (" + Convert.ToString(solids.Count) + " solid(s), " + Convert.ToString(bin.Length) + " bytes)");
+            }
+        } catch (Exception ex) {
+            ed.Say("STL export failed: " + ex.Message);
+        }
+        ed.Touch();
+        return true;
+    }
+
+    public static string InsertThreeView(Editor ed,string front,string side,string back,string height,string rows,bool paint) {
+        if (ed.InPaperSpace || ed.IsEditingBlock()) { return I18n.T("Switch to model space first."); }
+        int h=0; double size=0.0;
+        if (!double.TryParse(height,out size) || !int.TryParse(rows,out h)) { return I18n.T("Height must be 1–10000 mm and rows 48–512."); }
+        ThreeView job=new ThreeView();
+        try {
+            if (job.Build(front,side,back,size,h,paint)!=0) { return job.Error; }
+            job.Mesh.ExtractCreaseEdges(25.0);
+        } catch (Exception ex) { return I18n.T("Image reconstruction failed")+" · "+ex.Message; }
+        Solid3DEnt solid=new Solid3DEnt("mesh",job.Mesh);
+        solid.Label=I18n.T("Three-view mesh");
+        ed.Cancel();
+        AddSolid(ed,solid,I18n.F2("Three-view mesh · {0} mm · {1} triangles",Geo.Fmt(size),Convert.ToString(job.Mesh.TriCount())));
+        ed.Fit3DPending=true; ed.OrbitAzDeg=-24; ed.OrbitElDeg=9; ed.VisualStyle3D=1;
+        if (paint) { ed.ImageColors3D=true; }
+        return "";
+    }
+
+    static bool RunStlIn(Editor ed, string arg) {
+        string path = StripOuterQuotes(arg);
+        if (path == "" || !File.Exists(path)) { ed.Say("Usage: STLIN <existing_file.stl>"); return true; }
+        try {
+            byte[] data = File.ReadAllBytes(path);
+            TriMesh3D m = Exchange3D.ImportStlBytes(data);
+            if (m.TriCount() == 0) { ed.Say("STL file contained 0 triangles"); return true; }
+            Features3D.EnsurePositiveVolume(m);
+            Solid3DEnt s = new Solid3DEnt("mesh", m);
+            s.Label = Path.GetFileNameWithoutExtension(path);
+            AddSolid(ed, s, "Imported STL (" + Convert.ToString(m.TriCount()) + " tris, Vol=" + Geo.Fmt(s.Volume()) + ")");
+        } catch (Exception ex) {
+            ed.Say("STL import failed: " + ex.Message);
+        }
+        return true;
+    }
+
+    static bool RunObjOut(Editor ed, string arg) {
+        string path = StripOuterQuotes(arg);
+        if (path == "") { ed.Say("Usage: OBJOUT <file.obj>"); return true; }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) { ed.Say("No 3D solids to export"); return true; }
+        List<TriMesh3D> ms = new List<TriMesh3D>();
+        for (int i = 0; i < solids.Count; i = i + 1) { ms.Add(solids[i].Mesh); }
+        try {
+            File.WriteAllText(path, Exchange3D.ExportObj(ms));
+            ed.Say("Exported OBJ: " + path + " (" + Convert.ToString(ms.Count) + " solid(s))");
+        } catch (Exception ex) {
+            ed.Say("OBJ export failed: " + ex.Message);
+        }
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunObjIn(Editor ed, string arg) {
+        string path = StripOuterQuotes(arg);
+        if (path == "" || !File.Exists(path)) { ed.Say("Usage: OBJIN <existing_file.obj>"); return true; }
+        try {
+            TriMesh3D m = Exchange3D.ImportObjText(File.ReadAllText(path));
+            if (m.TriCount() == 0) { ed.Say("OBJ file contained 0 triangles"); return true; }
+            Solid3DEnt s = new Solid3DEnt("mesh", m);
+            s.Label = Path.GetFileNameWithoutExtension(path);
+            if (m.HasVertexColors()) { ed.VisualStyle3D=1; ed.ImageColors3D=true; ed.Fit3DPending=true; }
+            AddSolid(ed, s, "Imported OBJ (" + Convert.ToString(m.TriCount()) + " tris)");
+        } catch (Exception ex) {
+            ed.Say("OBJ import failed: " + ex.Message);
+        }
+        return true;
+    }
+
+    // 商业级 3D 机械零件演示装配体（多孔法兰底板拉伸 + 中心轴套 CSG 布尔穿孔 + 加强筋 + XY 2D 参考草图）
+    static bool RunDemo3D(Editor ed) {
+        ed.Doc.Checkpoint();
+        // 1) 多孔法兰底板（外矩形 120×80 + 4 个螺栓通孔，一次多孔拉伸）
+        List<List<P2>> plateLoops = new List<List<P2>>();
+        List<P2> outer = new List<P2>();
+        outer.Add(new P2(-60.0, -40.0)); outer.Add(new P2(60.0, -40.0));
+        outer.Add(new P2(60.0, 40.0)); outer.Add(new P2(-60.0, 40.0));
+        plateLoops.Add(outer);
+        double[] hx = new double[4]; hx[0] = -44.0; hx[1] = 44.0; hx[2] = 44.0; hx[3] = -44.0;
+        double[] hy = new double[4]; hy[0] = -26.0; hy[1] = -26.0; hy[2] = 26.0; hy[3] = 26.0;
+        for (int i = 0; i < 4; i = i + 1) {
+            List<P2> hole = new List<P2>();
+            for (int k = 0; k < 24; k = k + 1) {
+                double a = 2.0 * Math.PI * (double)k / 24.0;
+                hole.Add(new P2(hx[i] + 6.5 * Math.Cos(a), hy[i] + 6.5 * Math.Sin(a)));
+            }
+            plateLoops.Add(hole);
+        }
+        Solid3DEnt plate = Solid3DEnt.MakeExtrude(plateLoops, 14.0, 0.0, 0.0);
+        plate.Label = "FlangeBase";
+        plate.Color = unchecked((int)0xFF6B8BA4); // 工业钢蓝
+        ed.Doc.Add(plate);
+
+        // 2) 中心空心轴套（外圆柱 R=28, H=48 与内孔 R=16 做 3D CSG 差集）
+        TriMesh3D bossOuter = TriMesh3D.BuildCylinder(0.0, 0.0, 14.0, 28.0, 48.0, 32);
+        TriMesh3D bossBore = TriMesh3D.BuildCylinder(0.0, 0.0, 10.0, 16.0, 56.0, 24);
+        TriMesh3D bossShell = Csg3D.Boolean(bossOuter, bossBore, Csg3D.Subtract);
+        Solid3DEnt boss = new Solid3DEnt("csg", bossShell);
+        boss.Label = "CenterHub";
+        boss.Color = unchecked((int)0xFF88A8C0);
+        ed.Doc.Add(boss);
+
+        // 3) 两侧阶梯支撑块
+        Solid3DEnt ribL = Solid3DEnt.MakeBox(-36.0, 0.0, 26.0, 22.0, 10.0, 24.0);
+        ribL.Label = "RibLeft"; ribL.Color = unchecked((int)0xFFC49558); // 工程铜金
+        ed.Doc.Add(ribL);
+        Solid3DEnt ribR = Solid3DEnt.MakeBox(36.0, 0.0, 26.0, 22.0, 10.0, 24.0);
+        ribR.Label = "RibRight"; ribR.Color = unchecked((int)0xFFC49558);
+        ed.Doc.Add(ribR);
+
+        // 4) 顶部圆环密封圈
+        Solid3DEnt ring = Solid3DEnt.MakeTorus(0.0, 0.0, 62.0, 22.0, 3.2, 32, 16);
+        ring.Label = "SealRing"; ring.Color = unchecked((int)0xFF4CA88B);
+        ed.Doc.Add(ring);
+
+        // 5) XY 平面上的 2D 中心线与基准圆（演示 2D+3D 同屏混合渲染）
+        LineEnt cxLine = new LineEnt(new P2(-80.0, 0.0), new P2(80.0, 0.0));
+        cxLine.Color = unchecked((int)0xFFDD6666);
+        ed.Doc.Add(cxLine);
+        LineEnt cyLine = new LineEnt(new P2(0.0, -56.0), new P2(0.0, 56.0));
+        cyLine.Color = unchecked((int)0xFF66BB77);
+        ed.Doc.Add(cyLine);
+        CircleEnt refC = new CircleEnt(new P2(0.0, 0.0), 72.0);
+        refC.Color = unchecked((int)0xFF5599CC);
+        ed.Doc.Add(refC);
+
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -42.0;
+        ed.OrbitElDeg = 32.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Loaded 3D Flange Hub Assembly (5 solids + 2D datum sketch)");
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 2 高级特征建模 / STEP 工业交换 / 四视图工程出图 ----
+
+    static bool RunSweep(Editor ed, string arg) {
+        List<List<P2>> profiles = new List<List<P2>>();
+        List<P3> path = new List<P3>();
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            Entity e = ed.Doc.Entities[i];
+            if (!e.Selected) { continue; }
+            if (e is LineEnt) {
+                LineEnt l = (LineEnt)e;
+                if (path.Count == 0) { path.Add(new P3(l.A.X, l.A.Y, 0.0)); }
+                path.Add(new P3(l.B.X, l.B.Y, 0.0));
+            } else if (e is ArcEnt) {
+                ArcEnt a = (ArcEnt)e;
+                List<P2> ap = new List<P2>();
+                Entity.ArcPoints(ap, a.C, a.R, a.A0, a.A1, Math.Max(0.2, a.R * 0.03));
+                for (int k = 0; k < ap.Count; k = k + 1) { path.Add(new P3(ap[k].X, ap[k].Y, 0.0)); }
+            } else if (e is PolyEnt && !((PolyEnt)e).Closed) {
+                PolyEnt pl = (PolyEnt)e;
+                List<List<P2>> o = new List<List<P2>>();
+                pl.Outline(o, 0.2);
+                if (o.Count > 0) {
+                    for (int k = 0; k < o[0].Count; k = k + 1) { path.Add(new P3(o[0][k].X, o[0][k].Y, 0.0)); }
+                }
+            } else {
+                CollectClosedLoops(e, profiles);
+            }
+        }
+        // 快捷体验：若未选路径或截面，提供默认参数化 3D 弯管扫掠（SWEEP [radius] [bendR]）
+        List<double> nums = ParseNums(arg);
+        if (profiles.Count == 0) {
+            double pr = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : 5.0;
+            List<P2> circ = new List<P2>();
+            for (int i = 0; i < 20; i = i + 1) {
+                double a = 2.0 * Math.PI * (double)i / 20.0;
+                circ.Add(new P2(pr * Math.Cos(a), pr * Math.Sin(a)));
+            }
+            profiles.Add(circ);
+        }
+        if (path.Count < 2) {
+            double rBend = nums.Count >= 2 && nums[1] > 1.0 ? nums[1] : 22.0;
+            path.Clear();
+            path.Add(new P3(0.0, 0.0, 0.0));
+            path.Add(new P3(0.0, 0.0, 18.0));
+            for (int k = 1; k <= 10; k = k + 1) {
+                double ang = (Math.PI * 0.5) * (double)k / 10.0;
+                path.Add(new P3(rBend * (1.0 - Math.Cos(ang)), 0.0, 18.0 + rBend * Math.Sin(ang)));
+            }
+            path.Add(new P3(rBend + 22.0, 0.0, 18.0 + rBend));
+        }
+        TriMesh3D mesh = Features3D.BuildSweep(profiles[0], path, false);
+        Solid3DEnt s = new Solid3DEnt("sweep", mesh);
+        s.Label = "Sweep Pipe";
+        s.Color = unchecked((int)0xFF3FA8B8);
+        AddSolid(ed, s, "Created 3D Sweep (" + Convert.ToString(mesh.TriCount()) + " tris, Vol=" + Geo.FmtPrec(s.Volume(), 1) + ")");
+        return true;
+    }
+
+    static bool RunLoft(Editor ed, string arg) {
+        List<double> nums = ParseNums(arg);
+        double stepZ = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : 25.0;
+        List<List<P2>> loops = new List<List<P2>>();
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            if (ed.Doc.Entities[i].Selected) { CollectClosedLoops(ed.Doc.Entities[i], loops); }
+        }
+        List<List<P3>> secs = new List<List<P3>>();
+        if (loops.Count >= 2) {
+            for (int i = 0; i < loops.Count; i = i + 1) {
+                double z = stepZ * (double)i;
+                List<P3> sec = new List<P3>();
+                for (int j = 0; j < loops[i].Count; j = j + 1) {
+                    sec.Add(new P3(loops[i][j].X, loops[i][j].Y, z));
+                }
+                secs.Add(sec);
+            }
+        } else {
+            // 默认演示：方转圆变径过渡风道（Square -> Octagon -> Circle）
+            List<P3> s0 = new List<P3>();
+            s0.Add(new P3(-22.0, -18.0, 0.0)); s0.Add(new P3(22.0, -18.0, 0.0));
+            s0.Add(new P3(22.0, 18.0, 0.0));   s0.Add(new P3(-22.0, 18.0, 0.0));
+            List<P3> s1 = new List<P3>();
+            for (int i = 0; i < 16; i = i + 1) {
+                double a = 2.0 * Math.PI * (double)i / 16.0;
+                s1.Add(new P3(16.0 * Math.Cos(a), 14.0 * Math.Sin(a), stepZ));
+            }
+            List<P3> s2 = new List<P3>();
+            for (int i = 0; i < 24; i = i + 1) {
+                double a = 2.0 * Math.PI * (double)i / 24.0;
+                s2.Add(new P3(11.0 * Math.Cos(a), 11.0 * Math.Sin(a), stepZ * 2.0));
+            }
+            secs.Add(s0); secs.Add(s1); secs.Add(s2);
+        }
+        TriMesh3D mesh = Features3D.BuildLoft(secs, true);
+        Solid3DEnt s = new Solid3DEnt("loft", mesh);
+        s.Label = "Loft Transition";
+        s.Color = unchecked((int)0xFF56B49A);
+        AddSolid(ed, s, "Created 3D Loft (" + Convert.ToString(secs.Count) + " sections, " + Convert.ToString(mesh.TriCount()) + " tris)");
+        return true;
+    }
+
+    static bool RunShell(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select a 3D solid to shell (Usage: SHELL [thickness] [openFaceId])");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double thick = nums.Count >= 1 && nums[0] > 0.05 ? nums[0] : 3.0;
+        int openFace = nums.Count >= 2 ? (int)Math.Round(nums[1]) : (ed.SelectedFaceId >= 0 ? ed.SelectedFaceId : -1);
+
+        ed.Doc.Checkpoint();
+        int done = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            TriMesh3D sh = Features3D.BuildShell(sel[i].Mesh, thick, openFace);
+            if (sh.TriCount() > 0) {
+                ed.Doc.NoteModify(sel[i]);
+                sel[i].Mesh = sh;
+                sel[i].SolidKind = "shell";
+                sel[i].RecordFeature(FeatureOp3D.MakeShell(thick, openFace));
+                sel[i].GeometryChanged();
+                done = done + 1;
+            }
+        }
+        ed.Doc.Commit();
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Shelled " + Convert.ToString(done) + " solid(s) (wall=" + Geo.Fmt(thick) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunBevel3D(Editor ed, string arg, bool isFillet) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say(isFillet ? "Select a 3D solid for FILLET3D [radius] [segs]" : "Select a 3D solid for CHAMFER3D [dist]");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double r = nums.Count >= 1 && nums[0] > 0.05 ? nums[0] : 3.0;
+        int segs = isFillet ? (nums.Count >= 2 ? (int)Math.Round(nums[1]) : 4) : 1;
+        if (isFillet && segs < 2) { segs = 3; }
+
+        ed.Doc.Checkpoint();
+        int done = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            TriMesh3D bm = Features3D.BuildChamferOrFillet(sel[i].Mesh, r, segs);
+            if (bm.TriCount() > 0) {
+                ed.Doc.NoteModify(sel[i]);
+                sel[i].Mesh = bm;
+                sel[i].SolidKind = isFillet ? "fillet3d" : "chamfer3d";
+                sel[i].RecordFeature(isFillet ? FeatureOp3D.MakeFillet(r, segs) : FeatureOp3D.MakeChamfer(r));
+                sel[i].GeometryChanged();
+                done = done + 1;
+            }
+        }
+        ed.Doc.Commit();
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say((isFillet ? "Fillet3D (R=" : "Chamfer3D (D=") + Geo.Fmt(r) + ") applied to " + Convert.ToString(done) + " solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunPressPull(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select a 3D solid for PRESSPULL <dist> [faceId]");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double dist = nums.Count >= 1 ? nums[0] : 10.0;
+        int fid = nums.Count >= 2 ? (int)Math.Round(nums[1]) : (ed.SelectedFaceId >= 0 ? ed.SelectedFaceId : -1);
+
+        ed.Doc.Checkpoint();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            sel[i].Mesh = Features3D.PressPullFace(sel[i].Mesh, fid, dist);
+            sel[i].RecordFeature(FeatureOp3D.MakePressPull(fid, dist));
+            sel[i].GeometryChanged();
+        }
+        ed.Doc.Commit();
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("PressPull face " + (fid >= 0 ? ("#" + Convert.ToString(fid)) : "top") + " by " + Geo.Fmt(dist));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunStepOut(Editor ed, string arg) {
+        string path = arg.Trim();
+        if (path == "") { path = "zancad_export.step"; }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) {
+            ed.Say("No 3D solids to export to STEP");
+            return true;
+        }
+        string step = Step3D.ExportStep(solids, "ZanCAD_Assembly");
+        File.WriteAllText(path, step);
+        ed.Say("Exported " + Convert.ToString(solids.Count) + " solid(s) to ISO-10303-21 AP214 STEP: " + path);
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunStepIn(Editor ed, string arg) {
+        string path = arg.Trim();
+        if (path == "" || !File.Exists(path)) {
+            ed.Say("STEP file not found: " + path);
+            return true;
+        }
+        string text = File.ReadAllText(path);
+        List<TriMesh3D> meshes = Step3D.ImportStep(text);
+        if (meshes.Count == 0) {
+            ed.Say("No valid B-Rep solids found in STEP file: " + path);
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < meshes.Count; i = i + 1) {
+            Solid3DEnt s = new Solid3DEnt("step", meshes[i]);
+            s.Label = "STEP Solid #" + Convert.ToString(i + 1);
+            ed.Decorate(s);
+            ed.Doc.Add(s);
+            s.Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.Mode3D = true;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Imported " + Convert.ToString(meshes.Count) + " solid(s) from STEP: " + path);
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunViewBase(Editor ed, string arg) {
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) {
+            ed.Say("No 3D solids for VIEWBASE 4-view drawing generation");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double scale = nums.Count >= 1 && nums[0] > 0.01 ? nums[0] : 1.0;
+        List<Entity> drawing = Features3D.BuildViewBase(solids, scale);
+        if (drawing.Count == 0) {
+            ed.Say("VIEWBASE produced no geometry");
+            return true;
+        }
+        // 偏移放置到 3D 实体右侧空白区（若处于 2D 出图模式则直接居中展示）
+        BBox3 sb = SceneBounds3(ed.Doc);
+        double shiftX = sb.Empty ? 0.0 : (sb.MaxX + 40.0);
+        double shiftY = sb.Empty ? 0.0 : sb.MinY;
+        ed.Doc.Checkpoint();
+        ed.Doc.ClearSelection();
+        Xform xf = Xform.Translate(shiftX, shiftY);
+        for (int i = 0; i < drawing.Count; i = i + 1) {
+            Entity e = drawing[i];
+            e.Layer = ed.Doc.CurrentLayer;
+            e.Transform(xf);
+            ed.Doc.Add(e);
+        }
+        ed.Doc.Commit();
+        ed.Mode3D = false;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("VIEWBASE generated 4-view engineering sheet (Front/Top/Right/ISO, " + Convert.ToString(drawing.Count) + " entities)");
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 2 商业特征全览演示场景（圆角零件 + 薄壁抽壳机箱 + RMF 3D 弯管扫掠 + 方转圆放样风道）
+    static bool RunDemo3DPhase2(Editor ed) {
+        ed.Doc.Checkpoint();
+        ed.Doc.Entities.Clear();
+        ed.Doc.ClearSelection();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+
+        // 1) 圆角精密机械座（FILLET3D R=5, 4段圆角）
+        TriMesh3D rawBlock = TriMesh3D.BuildBox(-65.0, -35.0, 18.0, 48.0, 38.0, 36.0);
+        TriMesh3D filleted = Features3D.BuildChamferOrFillet(rawBlock, 5.0, 4);
+        Solid3DEnt sFil = new Solid3DEnt("fillet3d", filleted);
+        sFil.Label = "Filleted Housing (R5)";
+        sFil.Color = unchecked((int)0xFF5D89B3);
+        ed.Doc.Add(sFil);
+        sFil.Selected = true;
+
+        // 2) 薄壁抽壳仪表盒（SHELL 壁厚=3.5，顶部开口）
+        TriMesh3D rawBox = TriMesh3D.BuildBox(0.0, -35.0, 18.0, 50.0, 38.0, 36.0);
+        TriMesh3D shelled = Features3D.BuildShell(rawBox, 3.5, -1);
+        Solid3DEnt sShell = new Solid3DEnt("shell", shelled);
+        sShell.Label = "Shelled Enclosure (t=3.5)";
+        sShell.Color = unchecked((int)0xFFD68C45);
+        ed.Doc.Add(sShell);
+
+        // 3) 倒角八角柱帽（CHAMFER3D D=4）
+        TriMesh3D rawCyl = TriMesh3D.BuildCylinder(65.0, -35.0, 0.0, 20.0, 36.0, 24);
+        TriMesh3D chamf = Features3D.BuildChamferOrFillet(rawCyl, 4.0, 1);
+        Solid3DEnt sCha = new Solid3DEnt("chamfer3d", chamf);
+        sCha.Label = "Chamfered Cap (C4)";
+        sCha.Color = unchecked((int)0xFF6BA38F);
+        ed.Doc.Add(sCha);
+
+        // 4) RMF 旋转最小化标架 3D 弯管扫掠（SWEEP）
+        List<P2> pipeProf = new List<P2>();
+        for (int i = 0; i < 20; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / 20.0;
+            pipeProf.Add(new P2(6.5 * Math.Cos(a), 6.5 * Math.Sin(a)));
+        }
+        List<P3> pipePath = new List<P3>();
+        pipePath.Add(new P3(-55.0, 32.0, 0.0));
+        pipePath.Add(new P3(-55.0, 32.0, 16.0));
+        for (int k = 1; k <= 10; k = k + 1) {
+            double ang = (Math.PI * 0.5) * (double)k / 10.0;
+            pipePath.Add(new P3(-55.0 + 20.0 * (1.0 - Math.Cos(ang)), 32.0, 16.0 + 20.0 * Math.Sin(ang)));
+        }
+        pipePath.Add(new P3(-10.0, 32.0, 36.0));
+        Solid3DEnt sSweep = new Solid3DEnt("sweep", Features3D.BuildSweep(pipeProf, pipePath, false));
+        sSweep.Label = "RMF Swept Elbow";
+        sSweep.Color = unchecked((int)0xFF4CA8C2);
+        ed.Doc.Add(sSweep);
+
+        // 5) 多截面方转圆变径放样风道（LOFT）
+        List<List<P3>> loftSecs = new List<List<P3>>();
+        List<P3> ls0 = new List<P3>();
+        ls0.Add(new P3(28.0, 12.0, 0.0)); ls0.Add(new P3(72.0, 12.0, 0.0));
+        ls0.Add(new P3(72.0, 52.0, 0.0)); ls0.Add(new P3(28.0, 52.0, 0.0));
+        List<P3> ls1 = new List<P3>();
+        for (int i = 0; i < 20; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / 20.0;
+            ls1.Add(new P3(50.0 + 16.0 * Math.Cos(a), 32.0 + 15.0 * Math.Sin(a), 22.0));
+        }
+        List<P3> ls2 = new List<P3>();
+        for (int i = 0; i < 24; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / 24.0;
+            ls2.Add(new P3(50.0 + 10.5 * Math.Cos(a), 32.0 + 10.5 * Math.Sin(a), 44.0));
+        }
+        loftSecs.Add(ls0); loftSecs.Add(ls1); loftSecs.Add(ls2);
+        Solid3DEnt sLoft = new Solid3DEnt("loft", Features3D.BuildLoft(loftSecs, true));
+        sLoft.Label = "Loft Transition Duct";
+        sLoft.Color = unchecked((int)0xFF8C7AC4);
+        ed.Doc.Add(sLoft);
+
+        ed.Doc.Commit();
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -38.0;
+        ed.OrbitElDeg = 30.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Loaded Phase 2 3D Features Showcase (Fillet3D + Shell + Chamfer3D + RMF Sweep + Loft)");
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 3 参数化特征树、工程材质、面工作平面 UCS、干涉检测与装配贴合 ----
+
+    static bool RunFeatList(Editor ed) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Select a 3D solid to inspect its parametric feature tree"); return true; }
+        Solid3DEnt s = sel[0];
+        string name = s.Label != "" ? s.Label : s.SolidKind;
+        ed.Say("Feature Tree [" + name + "]: " + s.FeatureChainText());
+        for (int i = 0; i < s.Features.Count; i = i + 1) {
+            FeatureOp3D f = s.Features[i];
+            ed.Say("  #" + Convert.ToString(i) + " " + f.Summary() + " [" + f.PrimaryParamLabel() + "=" + Geo.FmtPrec(f.PrimaryParamValue(), 2) + "]");
+        }
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunFeatEdit(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Usage: FEATEDIT <index> <value> (select a parametric 3D solid first)"); return true; }
+        List<double> nums = ParseNums(arg);
+        Solid3DEnt s = sel[0];
+        if (!s.CanRebuildParametric()) {
+            ed.Say("Selected solid has no parametric base feature (direct mesh/CSG)");
+            return true;
+        }
+        int idx = s.Features.Count - 1;
+        double val = 0.0;
+        if (nums.Count >= 2) {
+            idx = (int)Math.Round(nums[0]);
+            val = nums[1];
+        } else if (nums.Count == 1) {
+            val = nums[0];
+        } else {
+            ed.Say("Usage: FEATEDIT [featureIndex] <newValue>");
+            return true;
+        }
+        if (idx < 0 || idx >= s.Features.Count) {
+            ed.Say("Feature index out of range (0.." + Convert.ToString(s.Features.Count - 1) + ")");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(s);
+        if (!s.EditFeatureParam(idx, val)) {
+            ed.Say("Failed to rebuild feature #" + Convert.ToString(idx) + " with value " + Geo.Fmt(val));
+            return true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Parametric Rebuild [" + s.FeatureChainText() + "] Vol=" + Geo.FmtPrec(s.Volume(), 1));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunFeatRollback(Editor ed) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { ed.Say("Select a parametric 3D solid to roll back its last feature"); return true; }
+        Solid3DEnt s = sel[0];
+        if (!s.CanRebuildParametric() || s.Features.Count <= 1) {
+            ed.Say("No modifier feature left to roll back");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(s);
+        string removed = s.Features[s.Features.Count - 1].Summary();
+        if (!s.RollbackLastFeature()) {
+            ed.Say("Rollback failed");
+            return true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Rolled back " + removed + " -> " + s.FeatureChainText());
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMaterial(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        string a = arg.Trim();
+        if (a == "") {
+            ed.Say("Materials: Steel (7.85), Aluminum (2.70), Copper (8.96), Brass (8.50), Titanium (4.50), ABS (1.05), Acrylic (1.18)");
+            return true;
+        }
+        if (sel.Count == 0) { ed.Say("Select 3D solid(s) to assign material: " + a); return true; }
+        Material3D mat = Material3D.Resolve(a);
+        ed.Doc.Checkpoint();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            sel[i].SetMaterial(mat.Name, true);
+        }
+        ed.Doc.Commit();
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Assigned material " + mat.Name + " (" + Geo.FmtPrec(mat.Density, 2) + " g/cm³) to " + Convert.ToString(sel.Count) + " solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunUcsFace(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) { sel = AllSolids(ed.Doc); }
+        if (sel.Count == 0) { ed.Say("Select a 3D solid / face first for UCSFACE"); return true; }
+        List<double> nums = ParseNums(arg);
+        int fid = nums.Count >= 1 ? (int)Math.Round(nums[0]) : (ed.SelectedFaceId >= 0 ? ed.SelectedFaceId : -1);
+        if (!ed.WorkPlane.AlignToSolidFace(sel[0], fid)) {
+            ed.Say("Could not align work plane to face");
+            return true;
+        }
+        string la = arg.Trim().ToLower();
+        if (la.Contains("look") || la.Contains("align")) {
+            double az = ed.OrbitAzDeg; double el = ed.OrbitElDeg;
+            ed.WorkPlane.ComputeLookAtAngles(out az, out el);
+            ed.OrbitAzDeg = az; ed.OrbitElDeg = el;
+        }
+        ed.Mode3D = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("3D WorkPlane aligned to " + ed.WorkPlane.Label + " Origin=(" + ed.WorkPlane.Origin.ToText() + ")");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunUcsWorld(Editor ed) {
+        ed.WorkPlane.ResetWorld();
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("3D WorkPlane reset to World XY");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunInterfere(Editor ed, string arg) {
+        string a = arg.Trim().ToLower();
+        if (a == "clear" || a == "off" || a == "reset") {
+            ed.LastInterference = null;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("Cleared 3D interference highlight");
+            ed.Touch();
+            return true;
+        }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count < 2) { solids = AllSolids(ed.Doc); }
+        if (solids.Count < 2) {
+            ed.Say("Need at least 2 3D solids for INTERFERE clash analysis");
+            return true;
+        }
+        InterferenceReport rep = Assembly3D.CheckInterference(solids);
+        ed.LastInterference = rep;
+        ed.View3DRev = ed.View3DRev + 1;
+        if (!rep.HasClash()) {
+            ed.Say("INTERFERE: 0 clashes across " + Convert.ToString(solids.Count) + " solid(s) (Clearance OK)");
+        } else {
+            ed.Say("INTERFERE: Detected " + Convert.ToString(rep.Pairs.Count) + " clash pair(s)!");
+            for (int i = 0; i < rep.Pairs.Count; i = i + 1) {
+                InterferencePair p = rep.Pairs[i];
+                ed.Say("  CLASH #" + Convert.ToString(i + 1) + ": " + p.NameA + " <-> " + p.NameB
+                    + " (" + Convert.ToString(p.HitTriPairs) + " tri hits @ " + p.Center.ToText() + ")");
+            }
+        }
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunAlign3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        string mode = arg.Trim().ToLower();
+        if (mode == "") { mode = sel.Count >= 2 ? "top" : "ground"; }
+        if (sel.Count == 0) {
+            ed.Say("Select 1 solid (ALIGN3D ground) or 2 solids (ALIGN3D top|bottom|center|side)");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        if (sel.Count == 1 || mode == "ground" || mode == "floor") {
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                ed.Doc.NoteModify(sel[i]);
+                Assembly3D.MateAlign(sel[i], null, "ground");
+            }
+            ed.Doc.Commit();
+            ed.LastInterference = null;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("Aligned " + Convert.ToString(sel.Count) + " solid(s) flush to ground Z=0");
+            ed.Touch();
+            return true;
+        }
+        // sel[0] 为基准目标件，sel[1..] 对齐贴合到 sel[0]
+        Solid3DEnt target = sel[0];
+        for (int i = 1; i < sel.Count; i = i + 1) {
+            ed.Doc.NoteModify(sel[i]);
+            Assembly3D.MateAlign(sel[i], target, mode);
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("Assembly Mate (" + mode.ToUpper() + "): aligned " + Convert.ToString(sel.Count - 1) + " part(s) to "
+            + (target.Label != "" ? target.Label : target.SolidKind));
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 3 商业参数化装配演示（多材质工程件 + 完整参数化特征链 + 1 处可检出干涉螺栓 + 面工作平面）
+    static bool RunDemo3DPhase3(Editor ed) {
+        ed.Doc.Checkpoint();
+        ed.Doc.Entities.Clear();
+        ed.Doc.ClearSelection();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.LastInterference = null;
+
+        // 1) 碳钢底座（Steel 7.85 g/cm³）
+        Solid3DEnt basePlate = Solid3DEnt.MakeBox(0.0, 0.0, 5.0, 120.0, 84.0, 10.0);
+        basePlate.Label = "Steel Baseplate";
+        basePlate.SetMaterial("Steel", true);
+        ed.Doc.Add(basePlate);
+
+        // 2) 铝合金参数化圆角抽壳主壳体（完整特征链: Box -> Fillet(R=4) -> Shell(t=3.5)）
+        Solid3DEnt housing = Solid3DEnt.MakeBox(-18.0, 0.0, 29.0, 56.0, 46.0, 38.0);
+        housing.Label = "Alu Parametric Housing";
+        housing.SetMaterial("Aluminum", true);
+        housing.RecordFeature(FeatureOp3D.MakeFillet(4.0, 3));
+        housing.RecordFeature(FeatureOp3D.MakeShell(3.5, -1));
+        housing.RebuildFromFeatures();
+        ed.Doc.Add(housing);
+        housing.Selected = true;
+
+        // 3) 黄铜倒角轴承座（Brass 8.50 g/cm³，完整特征链: Cyl -> Chamfer(D=3)）
+        Solid3DEnt bearing = Solid3DEnt.MakeCylinder(36.0, 0.0, 10.0, 18.0, 32.0, 28);
+        bearing.Label = "Brass Bearing Hub";
+        bearing.SetMaterial("Brass", true);
+        bearing.RecordFeature(FeatureOp3D.MakeChamfer(3.0));
+        bearing.RebuildFromFeatures();
+        ed.Doc.Add(bearing);
+
+        // 4) 紫铜限位销（故意斜向前端穿入轴承座 8mm，西南等轴测视角一眼可见并用 INTERFERE 品红高亮）
+        Solid3DEnt pin = Solid3DEnt.MakeBox(36.0, -20.0, 26.0, 12.0, 26.0, 10.0);
+        pin.Label = "Interfering Lock Pin";
+        pin.SetMaterial("Copper", true);
+        ed.Doc.Add(pin);
+
+        // 将工作平面 UCS 对齐到铝合金壳体顶部边缘面，展示面贴合草图网格
+        ed.WorkPlane.AlignToSolidFace(bearing, Features3D.PickTopFaceId(bearing.Mesh));
+        ed.Gizmo3D = true;
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -40.0;
+        ed.OrbitElDeg = 32.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Doc.Commit();
+        ed.Say("Loaded Phase 3 Parametric Assembly (Steel/Aluminum/Brass/Copper + Feature Tree + Face UCS + Gizmo)");
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 4: 面草图打孔/开槽/凸台 + Khronos glTF 2.0/GLB + 装配爆炸视图 + 3D 精准测量 ----
+
+    static WorkPlane3D ResolveActiveWorkPlane(Editor ed, Solid3DEnt target) {
+        if (ed.WorkPlane != null && ed.WorkPlane.Active) { return ed.WorkPlane; }
+        WorkPlane3D wp = new WorkPlane3D();
+        if (ed.SelectedFaceId >= 0 && wp.AlignToSolidFace(target, ed.SelectedFaceId)) {
+            return wp;
+        }
+        BBox3 b = target.Bounds3();
+        wp.Origin = new P3((b.MinX + b.MaxX) * 0.5, (b.MinY + b.MaxY) * 0.5, b.MaxZ);
+        wp.XAxis = new P3(1.0, 0.0, 0.0);
+        wp.YAxis = new P3(0.0, 1.0, 0.0);
+        wp.ZAxis = new P3(0.0, 0.0, 1.0);
+        wp.Active = true;
+        wp.Label = "Auto Top Face";
+        return wp;
+    }
+
+    // HOLE3D [radius] [depth] [lx] [ly]  |  CUT3D [w] [h] [depth] [lx] [ly]
+    static bool RunHoleOrCut3D(Editor ed, string arg, bool isHole) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say(isHole ? "Select a 3D solid for HOLE3D [radius] [depth] [lx] [ly]" : "Select a 3D solid for CUT3D [w] [h] [depth] [lx] [ly]");
+            return true;
+        }
+        Solid3DEnt target = sel[0];
+        WorkPlane3D wp = ResolveActiveWorkPlane(ed, target);
+        List<double> nums = ParseNums(arg);
+        BBox3 bb = target.Bounds3();
+        double defDepth = Math.Max(10.0, bb.Diagonal() * 0.65);
+
+        List<P2> prof = null;
+        double depth = defDepth;
+        string desc = "";
+        FeatureOp3D featOp = null;
+        bool snapFace = (ed.WorkPlane == null || !ed.WorkPlane.Active);
+        if (isHole) {
+            double r = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : Math.Max(3.0, Math.Min(bb.SizeX(), bb.SizeY()) * 0.18);
+            depth = nums.Count >= 2 && nums[1] > 0.1 ? nums[1] : defDepth;
+            double lx = nums.Count >= 3 ? nums[2] : 0.0;
+            double ly = nums.Count >= 4 ? nums[3] : 0.0;
+            prof = WorkPlaneSketch3D.MakeCircleProfile(lx, ly, r, 24);
+            featOp = FeatureOp3D.MakeHole(r, depth, lx, ly, 24, wp, snapFace);
+            desc = "Hole R=" + Geo.FmtPrec(r, 1) + " depth=" + Geo.FmtPrec(depth, 1);
+        } else {
+            double w = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : Math.Max(6.0, bb.SizeX() * 0.35);
+            double h = nums.Count >= 2 && nums[1] > 0.1 ? nums[1] : w;
+            depth = nums.Count >= 3 && nums[2] > 0.1 ? nums[2] : defDepth;
+            double lx = nums.Count >= 4 ? nums[3] : 0.0;
+            double ly = nums.Count >= 5 ? nums[4] : 0.0;
+            prof = WorkPlaneSketch3D.MakeRectProfile(lx, ly, w, h);
+            featOp = FeatureOp3D.MakeCut(w, h, depth, lx, ly, wp, snapFace);
+            desc = "Slot Cut " + Geo.FmtPrec(w, 1) + "×" + Geo.FmtPrec(h, 1) + " depth=" + Geo.FmtPrec(depth, 1);
+        }
+
+        TriMesh3D res = WorkPlaneSketch3D.CutOnWorkPlane(target.Mesh, wp, prof, depth);
+        if (res.TriCount() == 0) {
+            ed.Say("Sketch-on-Face cut produced empty geometry");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(target);
+        target.Mesh = res;
+        target.SolidKind = isHole ? "hole3d" : "cut3d";
+        if (target.CanRebuildParametric() && featOp != null) {
+            target.RecordFeature(featOp);
+        }
+        target.GeometryChanged();
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("WorkPlane " + desc + " on [" + wp.Label + "] -> Vol=" + Geo.FmtPrec(target.Volume(), 1));
+        ed.Touch();
+        return true;
+    }
+
+    // BOSS3D [radius] [height] [lx] [ly]  |  BOSS3D rect <w> <h> <height> [lx] [ly]
+    static bool RunBoss3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select a 3D solid for BOSS3D [radius] [height] [lx] [ly] (or BOSS3D rect w h height)");
+            return true;
+        }
+        Solid3DEnt target = sel[0];
+        WorkPlane3D wp = ResolveActiveWorkPlane(ed, target);
+        bool isRect = arg.Trim().ToLower().Contains("rect");
+        List<double> nums = ParseNums(arg);
+        BBox3 bb = target.Bounds3();
+
+        List<P2> prof = null;
+        double height = 12.0;
+        FeatureOp3D featOp = null;
+        bool snapFace = (ed.WorkPlane == null || !ed.WorkPlane.Active);
+        if (isRect) {
+            double w = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : Math.Max(8.0, bb.SizeX() * 0.35);
+            double h = nums.Count >= 2 && nums[1] > 0.1 ? nums[1] : w;
+            height = nums.Count >= 3 && nums[2] > 0.1 ? nums[2] : 12.0;
+            double lx = nums.Count >= 4 ? nums[3] : 0.0;
+            double ly = nums.Count >= 5 ? nums[4] : 0.0;
+            prof = WorkPlaneSketch3D.MakeRectProfile(lx, ly, w, h);
+            featOp = FeatureOp3D.MakeBoss(true, w, h, height, lx, ly, wp, snapFace);
+        } else {
+            double r = nums.Count >= 1 && nums[0] > 0.1 ? nums[0] : Math.Max(4.0, Math.Min(bb.SizeX(), bb.SizeY()) * 0.22);
+            height = nums.Count >= 2 && nums[1] > 0.1 ? nums[1] : 12.0;
+            double lx = nums.Count >= 3 ? nums[2] : 0.0;
+            double ly = nums.Count >= 4 ? nums[3] : 0.0;
+            prof = WorkPlaneSketch3D.MakeCircleProfile(lx, ly, r, 24);
+            featOp = FeatureOp3D.MakeBoss(false, r, r, height, lx, ly, wp, snapFace);
+        }
+
+        TriMesh3D res = WorkPlaneSketch3D.BossOnWorkPlane(target.Mesh, wp, prof, height, true);
+        if (res.TriCount() == 0) {
+            ed.Say("Sketch-on-Face boss extrusion failed");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(target);
+        target.Mesh = res;
+        target.SolidKind = "boss3d";
+        if (target.CanRebuildParametric() && featOp != null) {
+            target.RecordFeature(featOp);
+        }
+        target.GeometryChanged();
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("WorkPlane Boss Extrude H=" + Geo.FmtPrec(height, 1) + " on [" + wp.Label + "] -> Vol=" + Geo.FmtPrec(target.Volume(), 1));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunGlbOut(Editor ed, string arg, bool binaryGlb) {
+        string path = arg.Trim();
+        if (path.Length >= 2 && path.StartsWith("\"") && path.EndsWith("\"")) {
+            path = path.Substring(1, path.Length - 2);
+        }
+        if (path == "") { path = binaryGlb ? "zancad_export.glb" : "zancad_export.gltf"; }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) { ed.Say("No 3D solids to export to glTF/GLB"); return true; }
+        if (binaryGlb) {
+            byte[] glb = Gltf3D.ExportGlbBytes(solids, ed.Doc);
+            File.WriteAllBytes(path, glb);
+            ed.Say("Exported Khronos glTF 2.0 PBR GLB: " + path + " (" + Convert.ToString(solids.Count) + " solid(s), " + Convert.ToString(glb.Length) + " bytes)");
+        } else {
+            string gltf = Gltf3D.ExportGltfText(solids, ed.Doc);
+            File.WriteAllText(path, gltf);
+            ed.Say("Exported Khronos glTF 2.0 PBR JSON: " + path + " (" + Convert.ToString(solids.Count) + " solid(s))");
+        }
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunExplode3D(Editor ed, string arg) {
+        string a = arg.Trim().ToLower();
+        List<double> nums = ParseNums(arg);
+        bool turnOff = (a == "off" || a == "reset" || a == "0") || (a == "" && ed.Explode3D.Active);
+        ed.Doc.Checkpoint();
+        if (turnOff) {
+            ed.Explode3D.Restore(ed.Doc);
+            ed.Doc.Commit();
+            ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+            ed.LastInterference = null;
+            ed.Measure3DResult = null;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("3D Assembly collapsed back to exact assembled positions");
+            ed.Touch();
+            return true;
+        }
+        double factor = nums.Count >= 1 && nums[0] > 0.01 ? nums[0] : 0.85;
+        int moved = ed.Explode3D.Apply(ed.Doc, factor);
+        ed.Doc.Commit();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.LastInterference = null;
+        ed.Measure3DResult = null;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say(moved > 0
+            ? ("3D Exploded View ON (factor=" + Geo.FmtPrec(factor, 2) + ", " + Convert.ToString(moved) + " parts separated)")
+            : "Need at least 2 3D solids for EXPLODE3D");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMeasure3D(Editor ed, string arg) {
+        string a = arg.Trim().ToLower();
+        if (a == "clear" || a == "off") {
+            ed.Measure3DResult = null;
+            ed.MeasurePickActive = false;
+            ed.MeasurePickSolidA = -1;
+            ed.MeasurePickFaceA = -1;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("Cleared 3D measurement overlay");
+            ed.Touch();
+            return true;
+        }
+        if (a == "pick" || a == "interactive") {
+            ed.Mode3D = true;
+            ed.MeasurePickActive = true;
+            ed.MeasurePickSolidA = -1;
+            ed.MeasurePickFaceA = -1;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("MEASURE3D Pick Mode: click 1st face in 3D viewport, then 2nd face (Esc or MEASURE3D clear to exit)");
+            ed.Touch();
+            return true;
+        }
+        if (a.StartsWith("face")) {
+            List<double> nums = ParseNums(arg);
+            Solid3DEnt sa = null; int fa = -1; Solid3DEnt sb = null; int fb = -1;
+            if (nums.Count >= 4) {
+                Entity ea = ed.Doc.FindById((int)Math.Round(nums[0]));
+                Entity eb = ed.Doc.FindById((int)Math.Round(nums[2]));
+                if (ea is Solid3DEnt && eb is Solid3DEnt) {
+                    sa = (Solid3DEnt)ea; fa = (int)Math.Round(nums[1]);
+                    sb = (Solid3DEnt)eb; fb = (int)Math.Round(nums[3]);
+                }
+            } else {
+                List<Solid3DEnt> sels = SelectedSolids(ed.Doc);
+                if (sels.Count < 2) { sels = AllSolids(ed.Doc); }
+                if (sels.Count >= 2) {
+                    sa = sels[0]; fa = Features3D.PickTopFaceId(sa.Mesh);
+                    sb = sels[1]; fb = Features3D.PickTopFaceId(sb.Mesh);
+                }
+            }
+            if (sa == null || sb == null || fa < 0 || fb < 0) {
+                ed.Say("Usage: MEASURE3D face [solidIdA faceA solidIdB faceB]");
+                return true;
+            }
+            MeasureResult3D rf = Measure3D.MeasureFaces(sa, fa, sb, fb);
+            if (!rf.Active) { ed.Say("Face-to-face measurement failed (invalid face ID)"); return true; }
+            ed.Measure3DResult = rf;
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("MEASURE3D FACE [" + rf.NameA + " <-> " + rf.NameB + "]: "
+                + (rf.IsParallel ? ("Parallel Dist=" + Geo.FmtPrec(rf.NormalDist, 2) + " mm  ") : ("CenterDist=" + Geo.FmtPrec(rf.CenterDist, 2) + " mm  "))
+                + "Angle=" + Geo.FmtPrec(rf.AngleDeg, 2) + "°");
+            ed.Touch();
+            return true;
+        }
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count < 2) { solids = AllSolids(ed.Doc); }
+        if (solids.Count < 2) {
+            ed.Say("Select 2 3D solids (or have >= 2 solids) for MEASURE3D");
+            return true;
+        }
+        MeasureResult3D r = Measure3D.MeasureSolids(solids[0], solids[1]);
+        ed.Measure3DResult = r;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("MEASURE3D [" + r.NameA + " <-> " + r.NameB + "]: MinGap=" + Geo.FmtPrec(r.MinGap, 2)
+            + " mm  CenterDist=" + Geo.FmtPrec(r.CenterDist, 2)
+            + " mm  (ΔX=" + Geo.FmtPrec(r.Dx, 1) + ", ΔY=" + Geo.FmtPrec(r.Dy, 1) + ", ΔZ=" + Geo.FmtPrec(r.Dz, 1) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 4 商业级综合演示：面草图打通孔法兰 + 侧/顶凸台 + 装配爆炸分层 + 3D 最小间隙测量 + Rhino 风格复合 Gumball 手柄
+    static bool RunDemo3DPhase4(Editor ed) {
+        ed.Doc.Checkpoint();
+        ed.Doc.Entities.Clear();
+        ed.Doc.ClearSelection();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.LastInterference = null;
+        ed.Measure3DResult = null;
+        ed.Explode3D = new ExplodeState3D();
+
+        // 1) 碳钢机械法兰基座 + 面工作平面精确中心通孔 (HOLE3D)
+        Solid3DEnt flange = Solid3DEnt.MakeBox(0.0, 0.0, 7.0, 96.0, 72.0, 14.0);
+        flange.Label = "Drilled Steel Flange";
+        flange.SetMaterial("Steel", true);
+        WorkPlane3D topWp = new WorkPlane3D();
+        topWp.AlignToSolidFace(flange, Features3D.PickTopFaceId(flange.Mesh));
+        TriMesh3D drilled = WorkPlaneSketch3D.CutOnWorkPlane(flange.Mesh, topWp, WorkPlaneSketch3D.MakeCircleProfile(0.0, 0.0, 16.0, 24), 22.0);
+        if (drilled.TriCount() > 0) {
+            // 再沿对角打两个螺栓孔
+            TriMesh3D d2 = WorkPlaneSketch3D.CutOnWorkPlane(drilled, topWp, WorkPlaneSketch3D.MakeCircleProfile(-32.0, -20.0, 5.5, 16), 22.0);
+            if (d2.TriCount() > 0) { drilled = d2; }
+            TriMesh3D d3 = WorkPlaneSketch3D.CutOnWorkPlane(drilled, topWp, WorkPlaneSketch3D.MakeCircleProfile(32.0, 20.0, 5.5, 16), 22.0);
+            if (d3.TriCount() > 0) { drilled = d3; }
+            flange.Mesh = drilled;
+            flange.SolidKind = "hole3d";
+            flange.GeometryChanged();
+        }
+        ed.Doc.Add(flange);
+
+        // 2) 铝合金顶盖 + 面生长圆柱凸台 (BOSS3D) + 中心通孔
+        Solid3DEnt cap = Solid3DEnt.MakeBox(0.0, 0.0, 32.0, 62.0, 52.0, 14.0);
+        cap.Label = "Alu Boss Cover";
+        cap.SetMaterial("Aluminum", true);
+        WorkPlane3D capWp = new WorkPlane3D();
+        capWp.AlignToSolidFace(cap, Features3D.PickTopFaceId(cap.Mesh));
+        TriMesh3D bossed = WorkPlaneSketch3D.BossOnWorkPlane(cap.Mesh, capWp, WorkPlaneSketch3D.MakeCircleProfile(0.0, 0.0, 15.0, 24), 14.0, true);
+        if (bossed.TriCount() > 0) {
+            cap.Mesh = bossed;
+            cap.SolidKind = "boss3d";
+            cap.GeometryChanged();
+        }
+        ed.Doc.Add(cap);
+        cap.Selected = true;
+
+        // 3) 黄铜精密衬套（居中上方）
+        Solid3DEnt bushing = Solid3DEnt.MakeCylinder(0.0, 0.0, 58.0, 11.0, 18.0, 24);
+        bushing.Label = "Brass Guide Bushing";
+        bushing.SetMaterial("Brass", true);
+        bushing.RecordFeature(FeatureOp3D.MakeChamfer(2.2));
+        bushing.RebuildFromFeatures();
+        ed.Doc.Add(bushing);
+
+        // 4) 钛合金侧装传感器块
+        Solid3DEnt sensor = Solid3DEnt.MakeBox(-54.0, 0.0, 22.0, 22.0, 24.0, 18.0);
+        sensor.Label = "Ti Sensor Block";
+        sensor.SetMaterial("Titanium", true);
+        sensor.RecordFeature(FeatureOp3D.MakeFillet(3.0, 3));
+        sensor.RebuildFromFeatures();
+        ed.Doc.Add(sensor);
+
+        // 自动测量顶盖与侧装钛合金传感器块之间的精确 3D 最小间隙，并在 GPU 视口绘制无遮挡金色 3D 空间尺寸线
+        ed.Measure3DResult = Measure3D.MeasureSolids(cap, sensor);
+        ed.WorkPlane = topWp;
+        ed.Gizmo3D = true;
+        ed.GizmoMode3D = 0; // Rhino 风格复合 Gumball（平移+旋转弧环+缩放块）
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -42.0;
+        ed.OrbitElDeg = 30.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Doc.Commit();
+        ed.Say("Loaded Phase 4 Showcase (WorkPlane Hole/Boss + Gumball Move/Rotate/Scale + 3D Measure + glTF/GLB)");
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 5 命令：三维阵列 (ARRAY3D)、三维平面镜像 (MIRROR3D)、真·2D 草图贴面凸台/切除 (SKETCHBOSS/SKETCHCUT) 与 DEMO3D5 ----
+
+    static bool RunArray3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for ARRAY3D [polar <count> [angle] | rect <nx> <ny> <nz> <dx> <dy> <dz>]");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<double> nums = ParseNums(arg);
+        bool isPolar = low.Contains("polar") || low.Contains("circ") || (low == "" && nums.Count == 0) || nums.Count <= 2;
+
+        List<Solid3DEnt> copies = null;
+        string summary = "";
+        if (isPolar) {
+            int count = nums.Count >= 1 && (int)Math.Round(nums[0]) >= 2 ? (int)Math.Round(nums[0]) : 6;
+            double fillDeg = nums.Count >= 2 ? nums[1] : 360.0;
+            P3 axOrig = new P3(0.0, 0.0, 0.0);
+            P3 axDir = new P3(0.0, 0.0, 1.0);
+            if (low.Contains("x")) { axDir = new P3(1.0, 0.0, 0.0); }
+            else if (low.Contains("y")) { axDir = new P3(0.0, 1.0, 0.0); }
+            else if (low.Contains("z")) { axDir = new P3(0.0, 0.0, 1.0); }
+            else if (ed.WorkPlane != null && ed.WorkPlane.Active) {
+                axOrig = ed.WorkPlane.Origin;
+                axDir = ed.WorkPlane.ZAxis;
+            }
+            if (nums.Count >= 5) {
+                axOrig = new P3(nums[2], nums[3], nums[4]);
+            }
+            copies = Pattern3D.PolarArray(sel, axOrig, axDir, count, fillDeg);
+            summary = "Polar Array ×" + Convert.ToString(count) + " (" + Geo.Fmt(fillDeg) + "°)";
+        } else {
+            int nx = 2; int ny = 2; int nz = 1;
+            double dx = 40.0; double dy = 40.0; double dz = 30.0;
+            if (nums.Count >= 6) {
+                nx = (int)Math.Round(nums[0]); ny = (int)Math.Round(nums[1]); nz = (int)Math.Round(nums[2]);
+                dx = nums[3]; dy = nums[4]; dz = nums[5];
+            } else if (nums.Count >= 4) {
+                nx = (int)Math.Round(nums[0]); ny = (int)Math.Round(nums[1]); nz = 1;
+                dx = nums[2]; dy = nums[3]; dz = 0.0;
+            } else if (nums.Count == 3) {
+                nx = (int)Math.Round(nums[0]); ny = 1; nz = 1;
+                dx = nums[1]; dy = nums[2]; dz = 0.0;
+            }
+            copies = Pattern3D.LinearArray(sel, nx, ny, nz, dx, dy, dz);
+            summary = "Rectangular 3D Array " + Convert.ToString(nx) + "×" + Convert.ToString(ny) + "×" + Convert.ToString(nz);
+        }
+
+        if (copies == null || copies.Count == 0) {
+            ed.Say("ARRAY3D created 0 copies (check count >= 2)");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        for (int i = 0; i < copies.Count; i = i + 1) {
+            ed.Doc.Add(copies[i]);
+            copies[i].Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("ARRAY3D: " + summary + " -> added " + Convert.ToString(copies.Count) + " solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMirror3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for MIRROR3D [yz|zx|xy|ucs] [offset] [del]");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<double> nums = ParseNums(arg);
+        double offset = nums.Count >= 1 ? nums[0] : 0.0;
+        bool deleteSrc = low.Contains("del") || low.Contains("erase");
+
+        P3 plOrig = new P3(offset, 0.0, 0.0);
+        P3 plNorm = new P3(1.0, 0.0, 0.0);
+        string plName = "YZ (X=" + Geo.Fmt(offset) + ")";
+        if (low.Contains("ucs") && ed.WorkPlane != null && ed.WorkPlane.Active) {
+            plNorm = ed.WorkPlane.ZAxis;
+            plOrig = ed.WorkPlane.Origin.Add(plNorm.Scale(offset));
+            plName = "WorkPlane [" + ed.WorkPlane.Label + "]";
+        } else if (low.Contains("zx") || low.Contains("xz") || low == "y") {
+            plNorm = new P3(0.0, 1.0, 0.0);
+            plOrig = new P3(0.0, offset, 0.0);
+            plName = "ZX (Y=" + Geo.Fmt(offset) + ")";
+        } else if (low.Contains("xy") || low == "z") {
+            plNorm = new P3(0.0, 0.0, 1.0);
+            plOrig = new P3(0.0, 0.0, offset);
+            plName = "XY (Z=" + Geo.Fmt(offset) + ")";
+        }
+
+        List<Solid3DEnt> mirrored = Pattern3D.MirrorSolids(sel, plOrig, plNorm);
+        if (mirrored.Count == 0) { return true; }
+
+        ed.Doc.Checkpoint();
+        if (deleteSrc) {
+            for (int i = 0; i < sel.Count; i = i + 1) { ed.Doc.Remove(sel[i]); }
+        }
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < mirrored.Count; i = i + 1) {
+            ed.Doc.Add(mirrored[i]);
+            mirrored[i].Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("MIRROR3D across " + plName + " -> " + Convert.ToString(mirrored.Count) + " mirrored solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 6: 真·3D 实体平面切分 (SLICE3D [yz|zx|xy|ucs|section] [offset] [both|pos|neg])
+    static bool RunSlice3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for SLICE3D [yz|zx|xy|ucs|section] [offset] [both|pos|neg]");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<string> toks = SplitArgs(low);
+        List<double> nums = ParseNums(arg);
+        int keepMode = 0;
+        for (int ti = 0; ti < toks.Count; ti = ti + 1) {
+            string tk = toks[ti];
+            if (tk == "both") { keepMode = 0; }
+            else if (tk == "pos" || tk == "top" || tk == "right" || tk == "+") { keepMode = 1; }
+            else if (tk == "neg" || tk == "bot" || tk == "bottom" || tk == "left" || tk == "-") { keepMode = -1; }
+        }
+
+        BBox3 selBb = new BBox3();
+        for (int i = 0; i < sel.Count; i = i + 1) { selBb.AddBox(sel[i].Bounds3()); }
+        P3 cen = selBb.Center();
+
+        P3 plOrig = cen;
+        P3 plNorm = new P3(1.0, 0.0, 0.0);
+        string plDesc = "YZ (X=" + Geo.FmtPrec(cen.X, 1) + ")";
+
+        bool hasExplicitAxis = low.Contains("yz") || low.Contains("zx") || low.Contains("xz") || low.Contains("xy")
+            || low == "x" || low == "y" || low == "z" || low.StartsWith("x ") || low.StartsWith("y ") || low.StartsWith("z ");
+
+        if (low.Contains("ucs") || (!hasExplicitAxis && !low.Contains("section") && !low.Contains("clip") && ed.WorkPlane != null && ed.WorkPlane.Active)) {
+            plNorm = ed.WorkPlane.ZAxis;
+            double off = nums.Count >= 1 ? nums[0] : 0.0;
+            plOrig = ed.WorkPlane.Origin.Add(plNorm.Scale(off));
+            plDesc = "WorkPlane [" + ed.WorkPlane.Label + "]";
+        } else if (low.Contains("section") || low.Contains("clip") || (!hasExplicitAxis && ed.SectionPlanes != null && ed.SectionPlanes.Count > 0)) {
+            SectionPlane3D sp = null;
+            for (int i = 0; i < ed.SectionPlanes.Count; i = i + 1) {
+                if (ed.SectionPlanes[i] != null && ed.SectionPlanes[i].Enabled) { sp = ed.SectionPlanes[i]; break; }
+            }
+            if (sp != null) {
+                plNorm = new P3(sp.Nx, sp.Ny, sp.Nz).Norm();
+                plOrig = plNorm.Scale(-sp.D);
+                plDesc = "Active Section Plane";
+            }
+        } else if (low.Contains("xy") || low == "z" || low.StartsWith("z ")) {
+            double off = nums.Count >= 1 ? nums[0] : cen.Z;
+            plNorm = new P3(0.0, 0.0, 1.0);
+            plOrig = new P3(0.0, 0.0, off);
+            plDesc = "XY (Z=" + Geo.FmtPrec(off, 1) + ")";
+        } else if (low.Contains("zx") || low.Contains("xz") || low == "y" || low.StartsWith("y ")) {
+            double off = nums.Count >= 1 ? nums[0] : cen.Y;
+            plNorm = new P3(0.0, 1.0, 0.0);
+            plOrig = new P3(0.0, off, 0.0);
+            plDesc = "ZX (Y=" + Geo.FmtPrec(off, 1) + ")";
+        } else {
+            double off = nums.Count >= 1 ? nums[0] : cen.X;
+            plNorm = new P3(1.0, 0.0, 0.0);
+            plOrig = new P3(off, 0.0, 0.0);
+            plDesc = "YZ (X=" + Geo.FmtPrec(off, 1) + ")";
+        }
+
+        List<Solid3DEnt> produced = new List<Solid3DEnt>();
+        List<Solid3DEnt> slicedSrc = new List<Solid3DEnt>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            List<Solid3DEnt> halves = Slice3D.SliceSolid(sel[i], plOrig, plNorm, keepMode);
+            if (halves.Count > 0) {
+                slicedSrc.Add(sel[i]);
+                for (int k = 0; k < halves.Count; k = k + 1) { produced.Add(halves[k]); }
+            }
+        }
+        if (produced.Count == 0) {
+            ed.Say("SLICE3D: plane " + plDesc + " produced no valid split solid");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        for (int i = 0; i < slicedSrc.Count; i = i + 1) { ed.Doc.Remove(slicedSrc[i]); }
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < produced.Count; i = i + 1) {
+            ed.Doc.Add(produced[i]);
+            produced[i].Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        string mText = keepMode == 0 ? "Both Halves" : (keepMode > 0 ? "Positive Side" : "Negative Side");
+        ed.Say("SLICE3D [" + plDesc + ", " + mText + "]: " + Convert.ToString(slicedSrc.Count) + " solid(s) -> " + Convert.ToString(produced.Count) + " watertight solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 6: 3D 装配体 BOM 物料明细表 (BOM3D [sel] [table [x y]])
+    static bool RunBom3D(Editor ed, string arg) {
+        string low = arg.Trim().ToLower();
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        List<Solid3DEnt> solids = (low.Contains("sel") || sel.Count >= 2) ? sel : AllSolids(ed.Doc);
+        if (solids.Count == 0) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) {
+            ed.Say("No 3D solids in document for BOM3D");
+            return true;
+        }
+        Bom3DReport rep = Bom3D.Generate(solids);
+        List<string> lines = rep.FormatConsoleLines();
+        for (int i = 0; i < lines.Count; i = i + 1) { ed.Say(lines[i]); }
+
+        if (low.Contains("table") || low.Contains("insert") || low.Contains("draw") || low.Contains("sheet")) {
+            List<double> nums = ParseNums(arg);
+            BBox ext = ed.Doc.Extents();
+            double px = nums.Count >= 2 ? nums[0] : (ext.Empty ? 0.0 : ext.MaxX + 25.0);
+            double py = nums.Count >= 2 ? nums[1] : (ext.Empty ? 0.0 : ext.MaxY);
+            TableEnt tb = rep.BuildTable(new P2(px, py), 1.0);
+            tb.Layer = ed.Doc.CurrentLayer;
+            ed.Doc.Checkpoint();
+            ed.Doc.Add(tb);
+            ed.Doc.ClearSelection();
+            tb.Selected = true;
+            ed.Doc.Commit();
+            ed.Say("BOM3D: inserted 2D BOM TableEnt (" + Convert.ToString(rep.Items.Count) + " items) at (" + Geo.FmtPrec(px, 1) + ", " + Geo.FmtPrec(py, 1) + ")");
+        }
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 7 命令：持久化装配约束 (MATE3D/MATESOLVE/MATELIST)、拔模 (DRAFT3D)、加强筋 (RIB3D)、2D 工程剖视图 (VIEWSECTION) ----
+
+    static bool RunMate3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count < 2) {
+            ed.Say("Select 2 3D solids for MATE3D [coincident|concentric|distance] [x|y|z] [offset]");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<string> toks = SplitArgs(low);
+        List<double> nums = ParseNums(arg);
+        string kind = "coincident";
+        int axis = 2;
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string tk = toks[i];
+            if (tk == "concentric" || tk == "coaxial" || tk == "align") { kind = "concentric"; }
+            else if (tk == "distance" || tk == "dist" || tk == "offset") { kind = "distance"; }
+            else if (tk == "coincident" || tk == "flush" || tk == "stack" || tk == "contact") { kind = "coincident"; }
+            else if (tk == "x") { axis = 0; }
+            else if (tk == "y") { axis = 1; }
+            else if (tk == "z") { axis = 2; }
+        }
+        double offset = nums.Count >= 1 ? nums[0] : 0.0;
+        int mid = ed.Doc.NextMate3DId;
+        ed.Doc.NextMate3DId = mid + 1;
+        AssemblyMate3D mate = new AssemblyMate3D(mid, kind, sel[0].Id, sel[1].Id, axis, offset);
+        ed.Doc.Mates3D.Add(mate);
+
+        ed.Doc.Checkpoint();
+        double resErr = 0.0;
+        int moved = MateSolver3D.Solve(ed.Doc, ed.Doc.Mates3D, out resErr);
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("MATE3D #" + Convert.ToString(mid) + " added: " + mate.Summary(ed.Doc)
+            + " (solved " + Convert.ToString(moved) + " move(s), residual=" + Geo.FmtPrec(resErr, 4) + " mm)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMateSolve(Editor ed) {
+        if (ed.Doc.Mates3D == null || ed.Doc.Mates3D.Count == 0) {
+            ed.Say("No persistent 3D assembly mates in document (use MATE3D to add)");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        double resErr = 0.0;
+        int moved = MateSolver3D.Solve(ed.Doc, ed.Doc.Mates3D, out resErr);
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("MATESOLVE: " + Convert.ToString(ed.Doc.Mates3D.Count) + " mate(s), "
+            + Convert.ToString(moved) + " adjustment(s), residual=" + Geo.FmtPrec(resErr, 4) + " mm");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunMateList(Editor ed) {
+        if (ed.Doc.Mates3D == null || ed.Doc.Mates3D.Count == 0) {
+            ed.Say("3D Assembly Mates: none");
+            return true;
+        }
+        ed.Say("3D Assembly Mates (" + Convert.ToString(ed.Doc.Mates3D.Count) + "):");
+        for (int i = 0; i < ed.Doc.Mates3D.Count; i = i + 1) {
+            ed.Say("  #" + Convert.ToString(ed.Doc.Mates3D[i].Id) + " " + ed.Doc.Mates3D[i].Summary(ed.Doc));
+        }
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunDraft3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for DRAFT3D <angleDeg> [z|x|y]");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<double> nums = ParseNums(arg);
+        double deg = nums.Count >= 1 ? nums[0] : 8.0;
+        int pullAx = 2;
+        if (low.Contains("x")) { pullAx = 0; }
+        else if (low.Contains("y")) { pullAx = 1; }
+
+        ed.Doc.Checkpoint();
+        int done = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Solid3DEnt s = sel[i];
+            TriMesh3D res = DraftRib3D.ApplyDraft(s.Mesh, deg, pullAx);
+            if (res.TriCount() == 0) { continue; }
+            ed.Doc.NoteModify(s);
+            s.Mesh = res;
+            s.SolidKind = "draft3d";
+            if (s.CanRebuildParametric()) { s.RecordFeature(FeatureOp3D.MakeDraft(deg, pullAx)); }
+            s.GeometryChanged();
+            done = done + 1;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        string axN = pullAx == 0 ? "X" : (pullAx == 1 ? "Y" : "Z");
+        ed.Say("DRAFT3D " + Geo.FmtPrec(deg, 1) + "° along " + axN + " applied to " + Convert.ToString(done) + " solid(s)");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunRib3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select a 3D solid for RIB3D [thickness] [height] [span] [x|y]");
+            return true;
+        }
+        Solid3DEnt target = sel[0];
+        WorkPlane3D wp = ResolveActiveWorkPlane(ed, target);
+        string low = arg.Trim().ToLower();
+        List<double> nums = ParseNums(arg);
+        BBox3 bb = target.Bounds3();
+        int dirAx = low.Contains("y") ? 1 : 0;
+        double thick = nums.Count >= 1 && nums[0] > 0.2 ? nums[0] : Math.Max(3.5, Math.Min(bb.SizeX(), bb.SizeY()) * 0.12);
+        double height = nums.Count >= 2 && nums[1] > 0.5 ? nums[1] : Math.Max(10.0, bb.SizeZ() * 0.45);
+        double span = nums.Count >= 3 && nums[2] > 1.0 ? nums[2] : (dirAx == 1 ? bb.SizeY() * 0.72 : bb.SizeX() * 0.72);
+        bool snapFace = (ed.WorkPlane == null || !ed.WorkPlane.Active);
+
+        TriMesh3D res = DraftRib3D.BuildRibOnWorkPlane(target.Mesh, wp, thick, height, span, dirAx);
+        if (res.TriCount() == 0) {
+            ed.Say("RIB3D failed to build structural gusset rib");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(target);
+        target.Mesh = res;
+        target.SolidKind = "rib3d";
+        if (target.CanRebuildParametric()) {
+            target.RecordFeature(FeatureOp3D.MakeRib(thick, height, span, dirAx, wp, snapFace));
+        }
+        target.GeometryChanged();
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("RIB3D (t=" + Geo.FmtPrec(thick, 1) + ", H=" + Geo.FmtPrec(height, 1) + ", L=" + Geo.FmtPrec(span, 1)
+            + ") on [" + wp.Label + "] -> Vol=" + Geo.FmtPrec(target.Volume(), 1));
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunViewSection(Editor ed, string arg) {
+        List<Solid3DEnt> solids = SelectedSolids(ed.Doc);
+        if (solids.Count < 2) { solids = AllSolids(ed.Doc); }
+        if (solids.Count == 0) {
+            ed.Say("No 3D solids in document for VIEWSECTION");
+            return true;
+        }
+        string low = arg.Trim().ToLower();
+        List<string> toks = SplitArgs(low);
+        List<double> nums = ParseNums(arg);
+
+        BBox3 allBb = new BBox3();
+        for (int i = 0; i < solids.Count; i = i + 1) { allBb.AddBox(solids[i].Bounds3()); }
+        P3 cen = allBb.Center();
+
+        P3 plNorm = new P3(0.0, 1.0, 0.0);
+        P3 plOrig = cen;
+        double scale = 1.0;
+        bool hasAxisTok = false;
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string tk = toks[i];
+            if (tk == "x" || tk == "yz") { plNorm = new P3(1.0, 0.0, 0.0); hasAxisTok = true; }
+            else if (tk == "y" || tk == "zx" || tk == "xz") { plNorm = new P3(0.0, 1.0, 0.0); hasAxisTok = true; }
+            else if (tk == "z" || tk == "xy") { plNorm = new P3(0.0, 0.0, 1.0); hasAxisTok = true; }
+        }
+        if (!hasAxisTok && ed.SectionPlanes != null && ed.SectionPlanes.Count > 0) {
+            for (int i = 0; i < ed.SectionPlanes.Count; i = i + 1) {
+                SectionPlane3D sp = ed.SectionPlanes[i];
+                if (sp != null && sp.Enabled) {
+                    plNorm = new P3(sp.Nx, sp.Ny, sp.Nz).Norm();
+                    plOrig = plNorm.Scale(-sp.D);
+                    break;
+                }
+            }
+            if (nums.Count >= 1 && nums[0] > 0.02) { scale = nums[0]; }
+        } else {
+            if (nums.Count >= 1) {
+                if (Math.Abs(plNorm.X) > 0.5) { plOrig = new P3(nums[0], cen.Y, cen.Z); }
+                else if (Math.Abs(plNorm.Y) > 0.5) { plOrig = new P3(cen.X, nums[0], cen.Z); }
+                else { plOrig = new P3(cen.X, cen.Y, nums[0]); }
+            }
+            if (nums.Count >= 2 && nums[1] > 0.02) { scale = nums[1]; }
+        }
+
+        BBox ext = ed.Doc.Extents();
+        P2 ins = new P2(ext.Empty ? 0.0 : (ext.MaxX + 35.0), ext.Empty ? 0.0 : ext.MinY);
+        List<Entity> viewEnts = DraftRib3D.BuildSectionView2D(solids, plOrig, plNorm, ins, scale, "A-A");
+        if (viewEnts.Count == 0) {
+            ed.Say("VIEWSECTION: cutting plane did not intersect any 3D solid");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < viewEnts.Count; i = i + 1) {
+            viewEnts[i].Layer = ed.Doc.CurrentLayer;
+            ed.Doc.Add(viewEnts[i]);
+            viewEnts[i].Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.Say("VIEWSECTION A-A (Scale " + Geo.FmtPrec(scale, 2) + "): generated " + Convert.ToString(viewEnts.Count)
+            + " 2D drafting entities (cut outlines + ISO 128 ANSI31 hatch + dims)");
+        ed.Touch();
+        return true;
+    }
+
+    // ---- Phase 8 命令：局部选面/选边倒圆倒角 (EDGEFILLET3D / EDGECHAMFER3D)、直接建模面偏置 (OFFSETFACE3D)、局部放大图 (VIEWDETAIL) 与 6 面剖切盒 (SECTIONBOX) ----
+
+    static int ParseFaceTargetMode(string low, int fallbackMode) {
+        List<string> toks = SplitArgs(low);
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string t = toks[i];
+            if (t == "face" || t == "sel" || t == "selected") { return 0; }
+            if (t == "top" || t == "+z" || t == "z+") { return 1; }
+            if (t == "bottom" || t == "bot" || t == "-z" || t == "z-") { return 2; }
+            if (t == "side" || t == "sides" || t == "vert" || t == "vertical") { return 3; }
+            if (t == "+x" || t == "x+" || t == "right") { return 4; }
+            if (t == "-x" || t == "x-" || t == "left") { return 5; }
+            if (t == "+y" || t == "y+" || t == "back") { return 6; }
+            if (t == "-y" || t == "y-" || t == "front") { return 7; }
+        }
+        return fallbackMode;
+    }
+
+    static string FaceTargetLabel(int mode) {
+        if (mode == 0) { return "SelectedFace"; }
+        if (mode == 1) { return "Top(+Z)"; }
+        if (mode == 2) { return "Bottom(-Z)"; }
+        if (mode == 3) { return "SideEdges"; }
+        if (mode == 4) { return "Right(+X)"; }
+        if (mode == 5) { return "Left(-X)"; }
+        if (mode == 6) { return "Back(+Y)"; }
+        if (mode == 7) { return "Front(-Y)"; }
+        return "Top(+Z)";
+    }
+
+    static bool RunSelectiveBevel3D(Editor ed, string arg, bool isFillet) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for " + (isFillet ? "EDGEFILLET3D [radius] [top|bottom|side|+x|-x|+y|-y|face] [segs]" : "EDGECHAMFER3D [dist] [top|bottom|side|+x|-x|+y|-y|face]"));
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double d = nums.Count >= 1 && nums[0] > 0.05 ? nums[0] : 3.0;
+        int segs = isFillet ? (nums.Count >= 2 && (int)Math.Round(nums[1]) >= 2 ? (int)Math.Round(nums[1]) : 3) : 1;
+        int fallbackMode = ed.SelectedFaceId >= 0 ? 0 : 1;
+        int targetMode = ParseFaceTargetMode(arg.Trim().ToLower(), fallbackMode);
+
+        ed.Doc.Checkpoint();
+        int ok = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Solid3DEnt s = sel[i];
+            int fid = (targetMode == 0 && i == 0) ? ed.SelectedFaceId : -1;
+            TriMesh3D res = DirectEdit3D.BuildSelectiveBevel(s.Mesh, targetMode, fid, d, segs);
+            if (res.TriCount() == 0) { continue; }
+            ed.Doc.NoteModify(s);
+            s.Mesh = res;
+            s.SolidKind = isFillet ? "edgefillet3d" : "edgechamfer3d";
+            if (s.CanRebuildParametric()) {
+                s.RecordFeature(isFillet
+                    ? FeatureOp3D.MakeEdgeFillet(d, targetMode, fid, segs)
+                    : FeatureOp3D.MakeEdgeChamfer(d, targetMode, fid));
+            }
+            s.GeometryChanged();
+            ok = ok + 1;
+        }
+        if (ok == 0) {
+            ed.Say((isFillet ? "EDGEFILLET3D" : "EDGECHAMFER3D") + " failed (try smaller radius or different face target)");
+            return true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say((isFillet ? "EDGEFILLET3D R=" : "EDGECHAMFER3D D=") + Geo.Fmt(d)
+            + " on " + FaceTargetLabel(targetMode) + " (" + Convert.ToString(ok) + " solid(s))");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunOffsetFace3D(Editor ed, string arg) {
+        List<Solid3DEnt> sel = SelectedSolids(ed.Doc);
+        if (sel.Count == 0) {
+            ed.Say("Select 3D solid(s) for OFFSETFACE3D <dist> [top|bottom|+x|-x|+y|-y|face]");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        double dist = nums.Count >= 1 ? nums[0] : 5.0;
+        if (Math.Abs(dist) < 1e-4) {
+            ed.Say("OFFSETFACE3D distance must be non-zero");
+            return true;
+        }
+        int fallbackMode = ed.SelectedFaceId >= 0 ? 0 : 1;
+        int targetMode = ParseFaceTargetMode(arg.Trim().ToLower(), fallbackMode);
+
+        ed.Doc.Checkpoint();
+        int ok = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Solid3DEnt s = sel[i];
+            int fid = (targetMode == 0 && i == 0) ? ed.SelectedFaceId : -1;
+            TriMesh3D res = DirectEdit3D.OffsetFace(s.Mesh, targetMode, fid, dist);
+            if (res.TriCount() == 0) { continue; }
+            ed.Doc.NoteModify(s);
+            s.Mesh = res;
+            s.SolidKind = "offsetface3d";
+            if (s.CanRebuildParametric()) {
+                s.RecordFeature(FeatureOp3D.MakeOffsetFace(dist, targetMode, fid));
+            }
+            s.GeometryChanged();
+            ok = ok + 1;
+        }
+        if (ok == 0) {
+            ed.Say("OFFSETFACE3D failed (collapsed or invalid target face)");
+            return true;
+        }
+        ed.Doc.Commit();
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("OFFSETFACE3D " + FaceTargetLabel(targetMode) + " by " + Geo.Fmt(dist) + " mm (" + Convert.ToString(ok) + " solid(s))");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunViewDetail(Editor ed, string arg) {
+        List<double> nums = ParseNums(arg);
+        List<string> toks = SplitArgs(arg);
+        string tag = "B";
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            double tmp;
+            if (!double.TryParse(toks[i], out tmp) && toks[i].Length <= 3) {
+                tag = toks[i].ToUpper();
+            }
+        }
+
+        // 若文档已有 2D 图元则优先取 2D 图元包围盒中心作为默认放大区；否则取全局包围盒
+        BBox bb2 = new BBox();
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            Entity e = ed.Doc.Entities[i];
+            if (!ed.Doc.IsVisible(e) || e is Solid3DEnt) { continue; }
+            BBox eb = e.Bounds();
+            if (!eb.Empty) { bb2.AddXY(eb.MinX, eb.MinY); bb2.AddXY(eb.MaxX, eb.MaxY); }
+        }
+        BBox ext = ed.Doc.Extents();
+        BBox refBb = !bb2.Empty ? bb2 : ext;
+        if (refBb.Empty) {
+            ed.Say("No geometry to create VIEWDETAIL");
+            return true;
+        }
+
+        double cx = (refBb.MinX + refBb.MaxX) * 0.5;
+        double cy = (refBb.MinY + refBb.MaxY) * 0.5;
+        double defR = Math.Max(8.0, Math.Min(refBb.MaxX - refBb.MinX, refBb.MaxY - refBb.MinY) * 0.28);
+        double scale = 2.5;
+        if (nums.Count >= 4) { cx = nums[0]; cy = nums[1]; defR = Math.Abs(nums[2]); scale = nums[3]; }
+        else if (nums.Count == 3) { cx = nums[0]; cy = nums[1]; defR = Math.Abs(nums[2]); }
+        else if (nums.Count == 2) { defR = Math.Abs(nums[0]); scale = nums[1]; }
+        else if (nums.Count == 1 && nums[0] > 0.2) { scale = nums[0]; }
+        if (defR < 1.0) { defR = 10.0; }
+        if (scale < 0.5) { scale = 2.5; }
+
+        double dstR = defR * scale;
+        P2 dstCenter = new P2(ext.MaxX + dstR + 30.0, cy);
+        List<Entity> ents = DetailView2D.BuildDetailView(ed.Doc, new P2(cx, cy), defR, scale, dstCenter, tag);
+        if (ents.Count == 0) {
+            ed.Say("VIEWDETAIL: no 2D/projected curves inside circle (" + Geo.Fmt(cx) + "," + Geo.Fmt(cy) + ") R=" + Geo.Fmt(defR));
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.ClearSelection();
+        for (int i = 0; i < ents.Count; i = i + 1) {
+            ents[i].Layer = ed.Doc.CurrentLayer;
+            ed.Doc.Add(ents[i]);
+            ents[i].Selected = true;
+        }
+        ed.Doc.Commit();
+        ed.Say("VIEWDETAIL " + tag + " (" + Geo.FmtPrec(scale, 1) + ":1): generated " + Convert.ToString(ents.Count) + " magnified 2D entities");
+        ed.Touch();
+        return true;
+    }
+
+    static bool RunSectionBox(Editor ed, string arg) {
+        string low = arg.Trim().ToLower();
+        if (low == "off" || low == "clear" || low == "none") {
+            ed.SectionPlanes.Clear();
+            ed.View3DRev = ed.View3DRev + 1;
+            ed.Say("3D Section Box cleared");
+            ed.Touch();
+            return true;
+        }
+        List<Solid3DEnt> targets = SelectedSolids(ed.Doc);
+        if (targets.Count == 0) { targets = AllSolids(ed.Doc); }
+        BBox3 bb = new BBox3();
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            bb.AddBox(targets[i].Bounds3());
+        }
+        if (bb.Empty) {
+            ed.Say("No 3D solids for SECTIONBOX");
+            return true;
+        }
+        List<double> nums = ParseNums(arg);
+        // 支持正值（向外留边距 mm）或 shrink 0.7（按比例向内收缩剖开 6 面查看内部腔体）
+        double sx = bb.SizeX(); double sy = bb.SizeY(); double sz = bb.SizeZ();
+        double minX = bb.MinX; double maxX = bb.MaxX;
+        double minY = bb.MinY; double maxY = bb.MaxY;
+        double minZ = bb.MinZ; double maxZ = bb.MaxZ;
+        if (low.Contains("shrink") || (nums.Count >= 1 && nums[0] > 0.05 && nums[0] < 1.0)) {
+            double ratio = nums.Count >= 1 ? Math.Max(0.15, Math.Min(0.98, nums[0])) : 0.72;
+            P3 c = bb.Center();
+            minX = c.X - sx * 0.5 * ratio; maxX = c.X + sx * 0.5 * ratio;
+            minY = c.Y - sy * 0.5 * ratio; maxY = c.Y + sy * 0.5 * ratio;
+            minZ = c.Z - sz * 0.5 * ratio; maxZ = c.Z + sz * 0.5 * ratio;
+        } else {
+            double pad = nums.Count >= 1 ? nums[0] : -Math.Max(1.0, Math.Min(sx, Math.Min(sy, sz)) * 0.08);
+            minX = minX - pad; maxX = maxX + pad;
+            minY = minY - pad; maxY = maxY + pad;
+            minZ = minZ - pad; maxZ = maxZ + pad;
+            if (maxX <= minX + 1.0) { minX = bb.MinX; maxX = bb.MaxX; }
+            if (maxY <= minY + 1.0) { minY = bb.MinY; maxY = bb.MaxY; }
+            if (maxZ <= minZ + 1.0) { minZ = bb.MinZ; maxZ = bb.MaxZ; }
+        }
+
+        ed.SectionPlanes.Clear();
+        // 6 个方向内向半空间平面：nx*x + ny*y + nz*z + d >= 0
+        ed.SectionPlanes.Add(new SectionPlane3D( 1.0,  0.0,  0.0, -minX, true));
+        ed.SectionPlanes.Add(new SectionPlane3D(-1.0,  0.0,  0.0,  maxX, true));
+        ed.SectionPlanes.Add(new SectionPlane3D( 0.0,  1.0,  0.0, -minY, true));
+        ed.SectionPlanes.Add(new SectionPlane3D( 0.0, -1.0,  0.0,  maxY, true));
+        ed.SectionPlanes.Add(new SectionPlane3D( 0.0,  0.0,  1.0, -minZ, true));
+        ed.SectionPlanes.Add(new SectionPlane3D( 0.0,  0.0, -1.0,  maxZ, true));
+        ed.Mode3D = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say("SECTIONBOX active (6 clip planes): X[" + Geo.Fmt(minX) + ".." + Geo.Fmt(maxX)
+            + "] Y[" + Geo.Fmt(minY) + ".." + Geo.Fmt(maxY)
+            + "] Z[" + Geo.Fmt(minZ) + ".." + Geo.Fmt(maxZ) + "]");
+        ed.Touch();
+        return true;
+    }
+
+    // 真·2D 草图贴面拉伸凸台 (SKETCHBOSS) / 贴面差集切除 (SKETCHCUT)：支持带孔嵌套多重闭合 2D 轮廓
+    static bool RunSketchOnFace(Editor ed, string arg, bool isCut) {
+        List<Solid3DEnt> selSolids = SelectedSolids(ed.Doc);
+        if (selSolids.Count == 0) { selSolids = AllSolids(ed.Doc); }
+        Solid3DEnt target = selSolids.Count > 0 ? selSolids[0] : null;
+        if (isCut && target == null) {
+            ed.Say("Need a target 3D solid for SKETCHCUT");
+            return true;
+        }
+
+        // 优先收集选中的闭合 2D 草图；若未单选 2D 草图则收集文档中可见闭合 2D 轮廓
+        List<List<P2>> loops = new List<List<P2>>();
+        for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+            Entity e = ed.Doc.Entities[i];
+            if (!e.Selected || e is Solid3DEnt) { continue; }
+            CollectClosedLoops(e, loops);
+        }
+        if (loops.Count == 0) {
+            for (int i = 0; i < ed.Doc.Entities.Count; i = i + 1) {
+                Entity e = ed.Doc.Entities[i];
+                if (e is Solid3DEnt || !ed.Doc.IsVisible(e)) { continue; }
+                CollectClosedLoops(e, loops);
+            }
+        }
+        if (loops.Count == 0) {
+            ed.Say("Draw or select closed 2D sketch contour(s) (Circle, closed Polyline, Ellipse, Spline) for " + (isCut ? "SKETCHCUT" : "SKETCHBOSS"));
+            return true;
+        }
+
+        WorkPlane3D wp = target != null ? ResolveActiveWorkPlane(ed, target) : (ed.WorkPlane != null && ed.WorkPlane.Active ? ed.WorkPlane : new WorkPlane3D());
+        List<double> nums = ParseNums(arg);
+        double dist = nums.Count >= 1 && Math.Abs(nums[0]) > 0.05 ? Math.Abs(nums[0]) : 15.0;
+
+        double z0 = isCut ? -dist : (target != null ? -0.35 : 0.0);
+        double z1 = isCut ? 0.5 : dist;
+        TriMesh3D toolMesh = TriMesh3D.BuildExtrude(loops, z1 - z0, z0, 0.0);
+        if (toolMesh.TriCount() == 0) {
+            ed.Say("2D sketch contour extrusion failed");
+            return true;
+        }
+
+        // 将 XY 拉伸工具体变换到激活 WorkPlane3D 局部正交基
+        Mat4D wpMat = new Mat4D();
+        wpMat.M[0]  = wp.XAxis.X; wpMat.M[1]  = wp.XAxis.Y; wpMat.M[2]  = wp.XAxis.Z;
+        wpMat.M[4]  = wp.YAxis.X; wpMat.M[5]  = wp.YAxis.Y; wpMat.M[6]  = wp.YAxis.Z;
+        wpMat.M[8]  = wp.ZAxis.X; wpMat.M[9]  = wp.ZAxis.Y; wpMat.M[10] = wp.ZAxis.Z;
+        wpMat.M[12] = wp.Origin.X; wpMat.M[13] = wp.Origin.Y; wpMat.M[14] = wp.Origin.Z;
+        wpMat.M[15] = 1.0;
+        toolMesh.Transform(wpMat);
+        Features3D.EnsurePositiveVolume(toolMesh);
+
+        if (target == null) {
+            Solid3DEnt standalone = new Solid3DEnt("sketchboss", toolMesh);
+            standalone.Label = "Sketch Boss";
+            AddSolid(ed, standalone, "SKETCHBOSS on [" + wp.Label + "] H=" + Geo.Fmt(dist));
+            return true;
+        }
+
+        TriMesh3D res = Csg3D.Boolean(target.Mesh, toolMesh, isCut ? Csg3D.Subtract : Csg3D.Union);
+        if (res.TriCount() == 0) {
+            ed.Say("Sketch Boolean operation produced empty solid");
+            return true;
+        }
+        ed.Doc.Checkpoint();
+        ed.Doc.NoteModify(target);
+        target.Mesh = res;
+        target.SolidKind = isCut ? "sketchcut" : "sketchboss";
+        target.Features.Clear();
+        target.GeometryChanged();
+        ed.Doc.ClearSelection();
+        target.Selected = true;
+        ed.Doc.Commit();
+        ed.Mode3D = true;
+        ed.LastInterference = null;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say((isCut ? "SKETCHCUT depth=" : "SKETCHBOSS height=") + Geo.Fmt(dist)
+            + " (" + Convert.ToString(loops.Count) + " loop(s) on [" + wp.Label + "], Vol=" + Geo.FmtPrec(target.Volume(), 1) + ")");
+        ed.Touch();
+        return true;
+    }
+
+    // Phase 5 商业级综合演示：抽壳铸钢阀体 + 6× 环形阵列黄铜法兰螺栓 + 对称平面镜像铝制耳座 + 实时前向工程剖面实心封口(含45°剖面线)
+    static bool RunDemo3DPhase5(Editor ed) {
+        ed.Doc.Checkpoint();
+        ed.Doc.Entities.Clear();
+        ed.Doc.ClearSelection();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.LastInterference = null;
+        ed.Measure3DResult = null;
+        ed.Explode3D = new ExplodeState3D();
+        ed.WorkPlane.ResetWorld();
+
+        // 1) 铸钢法兰盘底座 + 中心精密流道通孔
+        Solid3DEnt baseFlange = Solid3DEnt.MakeCylinder(0.0, 0.0, 0.0, 48.0, 12.0, 36);
+        Solid3DEnt chamberOuter = Solid3DEnt.MakeCylinder(0.0, 0.0, 11.5, 30.0, 34.0, 32);
+        TriMesh3D bodyMesh = Csg3D.Boolean(baseFlange.Mesh, chamberOuter.Mesh, Csg3D.Union);
+        // 内部阶梯腔体 + 贯通流道孔（剖开后展现层次分明的工程内腔壁厚与 45° 剖面线！）
+        TriMesh3D innerCavity = TriMesh3D.BuildCylinder(0.0, 0.0, 16.0, 22.0, 32.0, 32);
+        bodyMesh = Csg3D.Boolean(bodyMesh, innerCavity, Csg3D.Subtract);
+        TriMesh3D centerBore = TriMesh3D.BuildCylinder(0.0, 0.0, -2.0, 11.0, 24.0, 28);
+        bodyMesh = Csg3D.Boolean(bodyMesh, centerBore, Csg3D.Subtract);
+
+        Solid3DEnt valveBody = new Solid3DEnt("csg", bodyMesh);
+        valveBody.Label = "Cast-Steel Valve Housing";
+        valveBody.SetMaterial("Steel", true);
+        valveBody.Features.Clear();
+        ed.Doc.Add(valveBody);
+        valveBody.Selected = true;
+
+        // 2) 6× 环形阵列黄铜法兰螺栓（围绕 Z 轴 R=38mm 圆周等分阵列，其中 2 颗恰位于 Y=0 剖切面上被一并剖开展示截面！）
+        Solid3DEnt stud0 = Solid3DEnt.MakeCylinder(38.0, 0.0, 0.0, 4.2, 20.0, 20);
+        stud0.Label = "Brass Flange Stud #1";
+        stud0.SetMaterial("Brass", true);
+        ed.Doc.Add(stud0);
+        List<Solid3DEnt> studSeed = new List<Solid3DEnt>();
+        studSeed.Add(stud0);
+        List<Solid3DEnt> moreStuds = Pattern3D.PolarArray(studSeed, new P3(0.0, 0.0, 0.0), new P3(0.0, 0.0, 1.0), 6, 360.0);
+        for (int i = 0; i < moreStuds.Count; i = i + 1) {
+            ed.Doc.Add(moreStuds[i]);
+        }
+
+        // 3) 铝合金侧装安装耳座 + YZ 平面对称三维镜像 (MIRROR3D)
+        Solid3DEnt rightLug = Solid3DEnt.MakeBox(40.0, 0.0, 28.0, 22.0, 18.0, 12.0);
+        rightLug.Label = "Alu Mounting Lug";
+        rightLug.SetMaterial("Aluminum", true);
+        ed.Doc.Add(rightLug);
+        List<Solid3DEnt> lugSeed = new List<Solid3DEnt>();
+        lugSeed.Add(rightLug);
+        List<Solid3DEnt> leftLugs = Pattern3D.MirrorSolids(lugSeed, new P3(0.0, 0.0, 0.0), new P3(1.0, 0.0, 0.0));
+        for (int i = 0; i < leftLugs.Count; i = i + 1) {
+            ed.Doc.Add(leftLugs[i]);
+        }
+
+        // 4) 开启 Y >= 0 前向半剖切（正对 SW ISO 镜头，直接展现阶梯阀腔、通孔、对称耳座与螺栓的实心封口 + 45° 工程剖面线！）
+        ed.SectionPlanes.Clear();
+        ed.SectionPlanes.Add(new SectionPlane3D(0.0, 1.0, 0.0, 0.0, true));
+        ed.SectionCap = true;
+        ed.Gizmo3D = false; // 聚焦展示纯净工程半剖截面与环形阵列结构
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -36.0;
+        ed.OrbitElDeg = 28.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Doc.Commit();
+        ed.Say("Loaded Phase 5 Showcase (Live Section Cap & 45° Hatch + 6x Polar Array + Symmetric 3D Mirror)");
+        ed.Touch();
+        return true;
+    }
+
+    // 生成精确无自交渐开线梯形齿轮 2D 轮廓（internalRing=true 时齿尖朝内用于内齿圈）
+    static List<P2> MakeGearProfile2D(double cx, double cy, int teeth, double pitchR, double addendum, double dedendum, double phaseDeg, bool internalRing) {
+        List<P2> pts = new List<P2>();
+        double rRoot = internalRing ? (pitchR + dedendum) : (pitchR - dedendum);
+        double rTip  = internalRing ? (pitchR - addendum) : (pitchR + addendum);
+        double step = 2.0 * Math.PI / (double)teeth;
+        double ph = Geo.Rad(phaseDeg);
+        for (int i = 0; i < teeth; i = i + 1) {
+            double cAng = ph + (double)i * step;
+            double a0 = cAng - 0.34 * step;
+            double a1 = cAng - 0.16 * step;
+            double a2 = cAng + 0.16 * step;
+            double a3 = cAng + 0.34 * step;
+            pts.Add(new P2(cx + Math.Cos(a0) * rRoot, cy + Math.Sin(a0) * rRoot));
+            pts.Add(new P2(cx + Math.Cos(a1) * rTip,  cy + Math.Sin(a1) * rTip));
+            pts.Add(new P2(cx + Math.Cos(a2) * rTip,  cy + Math.Sin(a2) * rTip));
+            pts.Add(new P2(cx + Math.Cos(a3) * rRoot, cy + Math.Sin(a3) * rRoot));
+        }
+        return pts;
+    }
+
+    // 旗舰级复杂三维机械总成演示：工业行星齿轮减速机 + 空间螺旋冷却铜管 + 异形进气放样嘴 + 实时斜向半剖封口
+    static bool RunDemo3DFlagship(Editor ed) {
+        ed.Doc.Checkpoint();
+        ed.Doc.Entities.Clear();
+        ed.Doc.ClearSelection();
+        ed.Doc.SceneVersion = ed.Doc.SceneVersion + 1;
+        ed.LastInterference = null;
+        ed.Measure3DResult = null;
+        ed.Explode3D = new ExplodeState3D();
+        ed.WorkPlane.ResetWorld();
+
+        // 1) 铸钢带安装孔底座法兰 + 阶梯减速机主壳体 (Steel)
+        Solid3DEnt basePlate = Solid3DEnt.MakeBox(0.0, 0.0, 5.0, 122.0, 96.0, 10.0);
+        WorkPlane3D baseWp = new WorkPlane3D();
+        baseWp.AlignToSolidFace(basePlate, Features3D.PickTopFaceId(basePlate.Mesh));
+        TriMesh3D baseMesh = basePlate.Mesh;
+        double[] bx = new double[] { -48.0, 48.0, -48.0, 48.0 };
+        double[] by = new double[] { -36.0, -36.0, 36.0, 36.0 };
+        for (int bi = 0; bi < 4; bi = bi + 1) {
+            TriMesh3D cutB = WorkPlaneSketch3D.CutOnWorkPlane(baseMesh, baseWp, WorkPlaneSketch3D.MakeCircleProfile(bx[bi], by[bi], 4.8, 16), 14.0);
+            if (cutB.TriCount() > 0) { baseMesh = cutB; }
+        }
+        TriMesh3D outerShell = TriMesh3D.BuildCylinder(0.0, 0.0, 9.5, 50.0, 33.0, 40);
+        TriMesh3D housingMesh = Csg3D.Boolean(baseMesh, outerShell, Csg3D.Union);
+        TriMesh3D mainCavity = TriMesh3D.BuildCylinder(0.0, 0.0, 12.0, 43.2, 33.0, 36);
+        housingMesh = Csg3D.Boolean(housingMesh, mainCavity, Csg3D.Subtract);
+        TriMesh3D bottomBore = TriMesh3D.BuildCylinder(0.0, 0.0, -2.0, 11.0, 18.0, 24);
+        housingMesh = Csg3D.Boolean(housingMesh, bottomBore, Csg3D.Subtract);
+
+        Solid3DEnt housing = new Solid3DEnt("csg", housingMesh);
+        housing.Label = "Cast-Steel Gearbox Housing";
+        housing.SetMaterial("Steel", true);
+        housing.Features.Clear();
+        ed.Doc.Add(housing);
+
+        // 2) 左右对称三维镜像壳体加强耳座 (MIRROR3D, Steel)
+        Solid3DEnt gussetR = Solid3DEnt.MakeBox(51.0, 12.0, 22.0, 14.0, 16.0, 22.0);
+        gussetR.Label = "Side Stiffener Lug";
+        gussetR.SetMaterial("Steel", true);
+        ed.Doc.Add(gussetR);
+        List<Solid3DEnt> gusSeed = new List<Solid3DEnt>();
+        gusSeed.Add(gussetR);
+        List<Solid3DEnt> gusMir = Pattern3D.MirrorSolids(gusSeed, new P3(0.0, 0.0, 0.0), new P3(1.0, 0.0, 0.0));
+        for (int i = 0; i < gusMir.Count; i = i + 1) { ed.Doc.Add(gusMir[i]); }
+
+        // 3) 36 齿青铜内齿圈 (Zr=36, m=2.0, 节圆 R=36.0, Copper)
+        List<List<P2>> ringLoops = new List<List<P2>>();
+        ringLoops.Add(WorkPlaneSketch3D.MakeCircleProfile(0.0, 0.0, 43.0, 48));
+        ringLoops.Add(MakeGearProfile2D(0.0, 0.0, 36, 36.0, 1.5, 1.8, 20.0, true));
+        Solid3DEnt ringGear = new Solid3DEnt("extrude", TriMesh3D.BuildExtrude(ringLoops, 18.0, 13.5, 0.0));
+        ringGear.Label = "36T Bronze Internal Ring Gear";
+        ringGear.SetMaterial("Copper", true);
+        ed.Doc.Add(ringGear);
+
+        // 4) 12 齿钛合金中心太阳轮 (Zs=12, m=2.0, 节圆 R=12.0, Titanium)
+        List<List<P2>> sunLoops = new List<List<P2>>();
+        sunLoops.Add(MakeGearProfile2D(0.0, 0.0, 12, 12.0, 1.5, 1.8, 20.0, false));
+        sunLoops.Add(WorkPlaneSketch3D.MakeCircleProfile(0.0, 0.0, 6.2, 24));
+        Solid3DEnt sunGear = new Solid3DEnt("extrude", TriMesh3D.BuildExtrude(sunLoops, 18.0, 13.5, 0.0));
+        sunGear.Label = "12T Titanium Sun Gear";
+        sunGear.SetMaterial("Titanium", true);
+        ed.Doc.Add(sunGear);
+
+        // 5) 3× 精密啮合 12 齿黄铜行星轮 + 3× 钢制行星销轴（公转半径 Rc=24mm，相位精确错开半齿零干涉啮合！）
+        for (int pk = 0; pk < 3; pk = pk + 1) {
+            double phiDeg = 20.0 + 120.0 * (double)pk;
+            double phiRad = Geo.Rad(phiDeg);
+            double px = Math.Cos(phiRad) * 24.0;
+            double py = Math.Sin(phiRad) * 24.0;
+            List<List<P2>> plLoops = new List<List<P2>>();
+            plLoops.Add(MakeGearProfile2D(px, py, 12, 12.0, 1.5, 1.8, phiDeg + 15.0, false));
+            plLoops.Add(WorkPlaneSketch3D.MakeCircleProfile(px, py, 4.5, 20));
+            Solid3DEnt planet = new Solid3DEnt("extrude", TriMesh3D.BuildExtrude(plLoops, 16.5, 14.2, 0.0));
+            planet.Label = "12T Brass Planet Gear #" + Convert.ToString(pk + 1);
+            planet.SetMaterial("Brass", true);
+            ed.Doc.Add(planet);
+
+            Solid3DEnt pin = Solid3DEnt.MakeCylinder(px, py, 11.0, 4.3, 25.0, 20);
+            pin.Label = "Planet Carrier Pin #" + Convert.ToString(pk + 1);
+            pin.SetMaterial("Steel", true);
+            ed.Doc.Add(pin);
+        }
+
+        // 6) 钛合金阶梯中心输出主轴（选中态，挂载顶部 Rhino 复合 Gumball 手柄）
+        Solid3DEnt shaftLow = Solid3DEnt.MakeCylinder(0.0, 0.0, 2.0, 6.0, 38.0, 24);
+        Solid3DEnt shaftTop = Solid3DEnt.MakeCylinder(0.0, 0.0, 38.0, 9.2, 22.0, 28);
+        Solid3DEnt mainShaft = new Solid3DEnt("csg", Csg3D.Boolean(shaftLow.Mesh, shaftTop.Mesh, Csg3D.Union));
+        mainShaft.Label = "Stepped Titanium Drive Shaft";
+        mainShaft.SetMaterial("Titanium", true);
+        mainShaft.Features.Clear();
+        ed.Doc.Add(mainShaft);
+        mainShaft.Selected = true;
+
+        // 7) 铝合金上密封端盖 + 8× 环形阵列黄铜紧固螺栓 (Aluminum + Brass)
+        TriMesh3D covOuter = TriMesh3D.BuildCylinder(0.0, 0.0, 42.5, 50.0, 7.5, 40);
+        TriMesh3D covBore = TriMesh3D.BuildCylinder(0.0, 0.0, 40.0, 11.5, 13.0, 28);
+        Solid3DEnt topCover = new Solid3DEnt("csg", Csg3D.Boolean(covOuter, covBore, Csg3D.Subtract));
+        topCover.Label = "Aluminum Seal Bell Cover";
+        topCover.SetMaterial("Aluminum", true);
+        topCover.Features.Clear();
+        ed.Doc.Add(topCover);
+
+        Solid3DEnt capBolt0 = Solid3DEnt.MakeCylinder(46.2, 0.0, 40.0, 2.8, 13.5, 14);
+        capBolt0.Label = "M6 Brass Cap Bolt #1";
+        capBolt0.SetMaterial("Brass", true);
+        ed.Doc.Add(capBolt0);
+        List<Solid3DEnt> boltSeed = new List<Solid3DEnt>();
+        boltSeed.Add(capBolt0);
+        List<Solid3DEnt> moreBolts = Pattern3D.PolarArray(boltSeed, new P3(0.0, 0.0, 0.0), new P3(0.0, 0.0, 1.0), 8, 360.0);
+        for (int i = 0; i < moreBolts.Count; i = i + 1) { ed.Doc.Add(moreBolts[i]); }
+
+        // 8) RMF 3D 空间螺旋紫铜冷却油路弯管 (SWEEP, Copper) —— 环绕壳体后左外侧，完整无遮挡呈现
+        List<P2> pipeProf = WorkPlaneSketch3D.MakeCircleProfile(0.0, 0.0, 3.2, 16);
+        List<P3> pipePath = new List<P3>();
+        int pathSteps = 24;
+        for (int s = 0; s <= pathSteps; s = s + 1) {
+            double t = (double)s / (double)pathSteps;
+            double ang = Geo.Rad(15.0 + t * 175.0);
+            double rad = 56.5;
+            double z = 14.0 + t * 24.0 + Math.Sin(t * Math.PI) * 2.5;
+            pipePath.Add(new P3(Math.Cos(ang) * rad, Math.Sin(ang) * rad, z));
+        }
+        TriMesh3D pipeMesh = Features3D.BuildSweep(pipeProf, pipePath, false);
+        if (pipeMesh.TriCount() > 0) {
+            Solid3DEnt coolPipe = new Solid3DEnt("sweep", pipeMesh);
+            coolPipe.Label = "3D Helical Copper Cooling Pipe";
+            coolPipe.SetMaterial("Copper", true);
+            ed.Doc.Add(coolPipe);
+        }
+
+        // 9) 方转圆异形截面放样铝合金进气扩散嘴 (LOFT, Aluminum) —— 安装于后上侧
+        List<List<P3>> loftSecs = new List<List<P3>>();
+        int lSegs = 20;
+        List<P3> sec0 = new List<P3>();
+        List<P3> sec1 = new List<P3>();
+        for (int k = 0; k < lSegs; k = k + 1) {
+            double a = 2.0 * Math.PI * (double)k / (double)lSegs;
+            double ca = Math.Cos(a); double sa = Math.Sin(a);
+            // 超椭圆近似方口 -> 标准圆口平滑放样
+            double sx = (ca >= 0.0 ? 1.0 : -1.0) * Math.Pow(Math.Abs(ca), 0.45) * 10.5;
+            double sz = (sa >= 0.0 ? 1.0 : -1.0) * Math.Pow(Math.Abs(sa), 0.45) * 8.5;
+            sec0.Add(new P3(0.0 + sx, 49.5, 26.0 + sz));
+            sec1.Add(new P3(0.0 + ca * 12.5, 74.0, 28.0 + sa * 12.5));
+        }
+        TriMesh3D diffuserMesh = Features3D.BuildLoft(loftSecs.Count == 0 ? BuildTwoSecList(sec0, sec1) : loftSecs, true);
+        if (diffuserMesh.TriCount() > 0) {
+            Solid3DEnt diffuser = new Solid3DEnt("loft", diffuserMesh);
+            diffuser.Label = "Lofted Alu Intake Diffuser";
+            diffuser.SetMaterial("Aluminum", true);
+            ed.Doc.Add(diffuser);
+        }
+
+        // 10) 开启前向斜切工程剖面（0.28X + 0.96Y + 6 >= 0）：完整保留中心太阳轮+2颗啮合行星轮，同时切开壳体、端盖与36齿内齿圈展现45°剖面线！
+        ed.SectionPlanes.Clear();
+        ed.SectionPlanes.Add(new SectionPlane3D(0.28, 0.96, 0.0, 6.0, true));
+        ed.SectionCap = true;
+        ed.Gizmo3D = true;
+        ed.GizmoMode3D = 0;
+        ed.Mode3D = true;
+        ed.OrbitAzDeg = -34.0;
+        ed.OrbitElDeg = 27.0;
+        ed.VisualStyle3D = 0;
+        ed.Fit3DPending = true;
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Doc.Commit();
+        ed.Say("Loaded Flagship Planetary Gearbox Assembly (22 Solids: Meshing Sun/Planet/Ring Gears + Helical Sweep + Loft + Live Cutaway Cap)");
+        ed.Touch();
+        return true;
+    }
+
+    static List<List<P3>> BuildTwoSecList(List<P3> a, List<P3> b) {
+        List<List<P3>> list = new List<List<P3>>();
+        list.Add(a);
+        list.Add(b);
+        return list;
+    }
+
+    static void AddSolid(Editor ed, Solid3DEnt s, string msg) {
+        if (s.Mesh == null || s.Mesh.TriCount() == 0) {
+            ed.Say("Invalid 3D solid parameters");
+            return;
+        }
+        ed.Doc.Checkpoint();
+        ed.Decorate(s);
+        ed.Doc.Add(s);
+        ed.Doc.ClearSelection();
+        s.Selected = true;
+        if (!ed.Mode3D) {
+            ed.Mode3D = true;
+            ed.Fit3DPending = true;
+        }
+        ed.View3DRev = ed.View3DRev + 1;
+        ed.Say(msg);
+        ed.Touch();
+    }
+
+    public static void CollectClosedLoops(Entity e, List<List<P2>> outLoops) {
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            List<P2> pts = new List<P2>();
+            Entity.ArcPoints(pts, c.C, c.R, 0.0, 360.0, Math.Max(0.05, c.R * 0.008));
+            if (pts.Count >= 3) { outLoops.Add(pts); }
+        } else if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            if (pl.Closed && pl.Pts.Count >= 3) {
+                List<List<P2>> o = new List<List<P2>>();
+                pl.Outline(o, 0.15);
+                if (o.Count > 0 && o[0].Count >= 3) { outLoops.Add(o[0]); }
+            }
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (el.IsFull()) {
+                List<List<P2>> o = new List<List<P2>>();
+                el.Outline(o, 0.15);
+                if (o.Count > 0 && o[0].Count >= 3) { outLoops.Add(o[0]); }
+            }
+        } else if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            if (sp.Closed && sp.Pts.Count >= 3) {
+                List<P2> pts = sp.SamplePoints(0.15);
+                if (pts.Count >= 3) { outLoops.Add(pts); }
+            }
+        } else if (e is HatchEnt) {
+            HatchEnt h = (HatchEnt)e;
+            List<List<P2>> eff = h.EffectiveLoops();
+            for (int i = 0; i < eff.Count; i = i + 1) {
+                if (eff[i].Count >= 3) { outLoops.Add(eff[i]); }
+            }
+        }
+    }
+
+    public static List<Solid3DEnt> SelectedSolids(Document doc) {
+        List<Solid3DEnt> r = new List<Solid3DEnt>();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.Entities[i].Selected && doc.Entities[i] is Solid3DEnt) {
+                r.Add((Solid3DEnt)doc.Entities[i]);
+            }
+        }
+        return r;
+    }
+
+    public static List<Solid3DEnt> AllSolids(Document doc) {
+        List<Solid3DEnt> r = new List<Solid3DEnt>();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.Entities[i] is Solid3DEnt) { r.Add((Solid3DEnt)doc.Entities[i]); }
+        }
+        return r;
+    }
+
+    public static BBox3 SceneBounds3(Document doc) {
+        BBox3 bb = new BBox3();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (!doc.IsVisible(e)) { continue; }
+            if (e is Solid3DEnt) {
+                bb.AddBox(((Solid3DEnt)e).Bounds3());
+            } else {
+                BBox b2 = e.Bounds();
+                if (!b2.Empty) {
+                    bb.AddXYZ(b2.MinX, b2.MinY, 0.0);
+                    bb.AddXYZ(b2.MaxX, b2.MaxY, 0.0);
+                }
+            }
+        }
+        return bb;
+    }
+
+    public static string ViewName(Editor ed) {
+        if (ed.OrbitElDeg > 80.0) { return "TOP"; }
+        if (ed.OrbitElDeg < -80.0) { return "BOTTOM"; }
+        if (Math.Abs(ed.OrbitElDeg) < 4.0) {
+            double a = Geo.NormDeg(ed.OrbitAzDeg);
+            if (a < 10.0 || a > 350.0) { return "FRONT"; }
+            if (Math.Abs(a - 90.0) < 10.0) { return "RIGHT"; }
+            if (Math.Abs(a - 180.0) < 10.0) { return "BACK"; }
+            if (Math.Abs(a - 270.0) < 10.0) { return "LEFT"; }
+        }
+        if (Math.Abs(ed.OrbitElDeg - 35.264) < 5.0) {
+            double a = Geo.NormDeg(ed.OrbitAzDeg);
+            if (Math.Abs(a - 315.0) < 8.0) { return "SW ISO"; }
+            if (Math.Abs(a - 45.0) < 8.0) { return "SE ISO"; }
+            if (Math.Abs(a - 135.0) < 8.0) { return "NE ISO"; }
+            if (Math.Abs(a - 225.0) < 8.0) { return "NW ISO"; }
+        }
+        return "3D (" + Convert.ToString((int)Math.Round(ed.OrbitAzDeg)) + "°," + Convert.ToString((int)Math.Round(ed.OrbitElDeg)) + "°)";
+    }
+
+    public static string StyleName(int style) {
+        if (style == 1) { return "Shaded"; }
+        if (style == 2) { return "Wireframe"; }
+        if (style == 3) { return "X-Ray"; }
+        return "Shaded+Edges";
+    }
+
+    static List<string> SplitArgs(string s) {
+        List<string> r = new List<string>();
+        if (s == null) { return r; }
+        int i = 0; int n = s.Length;
+        while (i < n) {
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == ',')) { i = i + 1; }
+            int st = i;
+            while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != ',') { i = i + 1; }
+            if (i > st) { r.Add(s.Substring(st, i - st)); }
+        }
+        return r;
+    }
+
+    static List<double> ParseNums(string s) {
+        List<string> toks = SplitArgs(s);
+        List<double> r = new List<double>();
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            double v = 0.0;
+            if (double.TryParse(toks[i], out v)) { r.Add(v); }
+        }
+        return r;
+    }
+}

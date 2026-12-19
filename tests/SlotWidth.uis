@@ -1,0 +1,20 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 180
+clickid EditSelection
+wait 180
+dump tree label.json
+type 16
+char 13
+wait 200
+dump tree preview.json
+clickid PlanApply
+wait 180
+dump tree applied.json
+clickid AssistClose
+wait 180
+clickid SaveButton
+wait 900
+quit

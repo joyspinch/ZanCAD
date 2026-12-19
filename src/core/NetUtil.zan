@@ -1,0 +1,71 @@
+using System;
+using System.IO;
+using Zan.Net.External;
+using Zan.Net.Http.Client;
+using Zan.Net.Sockets;
+
+// 授权与更新共用的 HTTP 小工具。失败一律返回空值并把原因放在 LastError，不抛异常。
+public class NetUtil {
+    public static string LastError = "";
+
+    static HttpClient ClientFor(ExternalTarget t, int timeoutMs, int limitBytes) {
+        HttpClient cli;
+        if (t.Scheme() == "https") { cli = HttpClient.CreateHttps(t.Host(), t.Port()); }
+        else { cli = new HttpClient(t.Host(), t.Port()); }
+        ExternalCallPolicy policy = ExternalCallPolicy.Default()
+            .TotalTimeout(timeoutMs).ResponseLimit(limitBytes).Redirects(3).RetryNetwork(false).RetryAttempts(0);
+        // 局域网授权服务器、内网镜像和本地测试都是普通 http 内网地址
+        policy.AllowLocalHttp();
+        cli.SetCallPolicy(policy);
+        cli.SetTimeout(timeoutMs);
+        return cli;
+    }
+
+    static string PathOf(ExternalTarget t) {
+        string p = t.Path();
+        if (p == "") { p = "/"; }
+        if (t.Query() != "") { p = p + "?" + t.Query(); }
+        return p;
+    }
+
+    public static async string Request(string method, string url, string body) {
+        LastError = "";
+        Socket.Initialize();
+        ExternalTarget t = ExternalTarget.Parse(url);
+        if (t == null) { LastError = "bad_url"; return ""; }
+        HttpClient cli = NetUtil.ClientFor(t, 15000, 4 * 1024 * 1024);
+        if (body != "") { cli.SetHeader("Content-Type", "application/json"); }
+        HttpResponse resp = null;
+        try { resp = await cli.SendBytesAsync(method, NetUtil.PathOf(t), body); } catch (Exception) { resp = null; }
+        if (resp == null || resp.statusCode == 0) { LastError = "network"; return ""; }
+        if (resp.statusCode < 200 || resp.statusCode >= 300) { LastError = "http_" + Convert.ToString(resp.statusCode); return ""; }
+        return resp.body;
+    }
+
+    public static async string Get(string url) { return await NetUtil.Request("GET", url, ""); }
+
+    // POST JSON：baseUrl + path。
+    public static async string PostJson(string baseUrl, string path, string json) {
+        string b = baseUrl;
+        while (b.EndsWith("/")) { b = b.Substring(0, b.Length - 1); }
+        return await NetUtil.Request("POST", b + path, json);
+    }
+
+    // 下载到文件（流式写盘，不整体读进内存）。成功返回 true。
+    public static async bool Download(string url, string localPath, long maxBytes) {
+        LastError = "";
+        Socket.Initialize();
+        ExternalTarget t = ExternalTarget.Parse(url);
+        if (t == null) { LastError = "bad_url"; return false; }
+        HttpClient cli = NetUtil.ClientFor(t, 600000, (int)maxBytes);
+        if (File.Exists(localPath)) { File.Delete(localPath); }
+        long n = -1;
+        try { n = await cli.DownloadBinaryToFileAsync(NetUtil.PathOf(t), localPath); } catch (Exception) { n = -1; }
+        if (n <= 0) {
+            string e = cli.LastDownloadError();
+            LastError = e != "" ? e : "network";
+            return false;
+        }
+        return true;
+    }
+}

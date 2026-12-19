@@ -1,0 +1,797 @@
+using System;
+using System.Text;
+using Zan.Text.CodePage;
+
+// MTEXT 单段富文本片段（支持行内颜色、字高倍率、字宽比、倾斜角、粗斜体、下划线/上划线/删除线及堆叠分数/公差）。
+public class MTextRun {
+    public string Text = "";
+    public string StackTop = "";
+    public string StackBot = "";
+    public int StackSep = 0; // 0=普通 1=水平分数(/) 2=公差堆叠(^) 3=斜线分数(#)
+    public int Color = 0;    // 0=继承实体色；非 0 为 ARGB
+    public double HeightScale = 1.0;
+    public double WidthFactor = 1.0;
+    public double Oblique = 0.0;
+    public bool Bold = false;
+    public bool Italic = false;
+    public bool Underline = false;
+    public bool Overline = false;
+    public bool Strike = false;
+    public int ParaAlign = 0; // 0=继承 Attach 1=居中(\pxqc) 2=右对齐(\pxqr) 3=左对齐(\pxql/\pxqj)
+
+    public bool IsStacked() { return StackSep != 0; }
+
+    public MTextRun CopyStyle() {
+        MTextRun r = new MTextRun();
+        r.Color = Color;
+        r.HeightScale = HeightScale;
+        r.WidthFactor = WidthFactor;
+        r.Oblique = Oblique;
+        r.Bold = Bold;
+        r.Italic = Italic;
+        r.Underline = Underline;
+        r.Overline = Overline;
+        r.Strike = Strike;
+        r.ParaAlign = ParaAlign;
+        return r;
+    }
+}
+
+// 共享富文本 MTEXT 排版输出项（局部 MTEXT 坐标系），供 PDF/SVG 导出复用。
+// IsLine == false：文字片段 (X, Y) 为基线起点、W/H 为宽高；IsLine == true：修饰线/分数线 (X, Y) -> (X2, Y2)。
+public class MTextLayoutItem {
+    public bool IsLine = false;
+    public string Text = "";
+    public double X = 0.0;
+    public double Y = 0.0;
+    public double X2 = 0.0;
+    public double Y2 = 0.0;
+    public double W = 0.0;
+    public double H = 0.0;
+    public int Color = 0; // 0 = 继承实体色
+    public double WidthFactor = 1.0;
+    public double Oblique = 0.0;
+    public bool Bold = false;
+    public bool Italic = false;
+}
+
+// DXF 文字编解码：%%c/%%d/%%p/%%u/%%o/%%nnn 特殊符号、^I/^J 脱字符、\U+XXXX / \M+5XXXX 转义、MTEXT 格式码与富段落、CP1252。
+public class DxfText {
+    public static int Cp1252ToCodePoint(int b) {
+        if (b < 0x80 || b >= 0xA0) { return b; }
+        int k = b - 0x80;
+        if (k == 0) { return 0x20AC; } // €
+        if (k == 2) { return 0x201A; } // ‚
+        if (k == 3) { return 0x0192; } // ƒ
+        if (k == 4) { return 0x201E; } // „
+        if (k == 5) { return 0x2026; } // …
+        if (k == 6) { return 0x2020; } // †
+        if (k == 7) { return 0x2021; } // ‡
+        if (k == 8) { return 0x02C6; } // ˆ
+        if (k == 9) { return 0x2030; } // ‰
+        if (k == 10) { return 0x0160; } // Š
+        if (k == 11) { return 0x2039; } // ‹
+        if (k == 12) { return 0x0152; } // Œ
+        if (k == 14) { return 0x017D; } // Ž
+        if (k == 17) { return 0x2018; } // ‘
+        if (k == 18) { return 0x2019; } // ’
+        if (k == 19) { return 0x201C; } // “
+        if (k == 20) { return 0x201D; } // ”
+        if (k == 21) { return 0x2022; } // •
+        if (k == 22) { return 0x2013; } // –
+        if (k == 23) { return 0x2014; } // —
+        if (k == 24) { return 0x02DC; } // ˜
+        if (k == 25) { return 0x2122; } // ™
+        if (k == 26) { return 0x0161; } // š
+        if (k == 27) { return 0x203A; } // ›
+        if (k == 28) { return 0x0153; } // œ
+        if (k == 30) { return 0x017E; } // ž
+        if (k == 31) { return 0x0178; } // Ÿ
+        return b;
+    }
+    // Unicode 码点 → 字符串（UTF-8）。
+    public static string FromCodePoint(int cp) {
+        byte[] b = null;
+        if (cp < 0x80) {
+            b = new byte[1];
+            b[0] = (byte)cp;
+        } else if (cp < 0x800) {
+            b = new byte[2];
+            b[0] = (byte)(0xC0 | (cp >> 6));
+            b[1] = (byte)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            b = new byte[3];
+            b[0] = (byte)(0xE0 | (cp >> 12));
+            b[1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            b[2] = (byte)(0x80 | (cp & 0x3F));
+        } else {
+            b = new byte[4];
+            b[0] = (byte)(0xF0 | (cp >> 18));
+            b[1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+            b[2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            b[3] = (byte)(0x80 | (cp & 0x3F));
+        }
+        return Encoding.GetString(b);
+    }
+
+    static int HexVal(int c) {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        return -1;
+    }
+
+    // %%c → Ø，%%d → °，%%p → ±，%%u/%%o 剥离，%%nnn → 码点，%%% → %，^I/^J/^M 脱字符，\U+XXXX / \M+5XXXX → 字符。
+    public static string DecodeEscapes(string s) {
+        if (!s.Contains("%%") && !s.Contains("\\U+") && !s.Contains("\\u+") && !s.Contains("\\M+") && !s.Contains("\\m+") && !s.Contains("^")) { return s; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            int c = s[i];
+            if (c == 94 && i + 1 < n) {
+                int k = s[i + 1];
+                if (k == 73) { sb.Append("    "); i = i + 2; continue; } // ^I Tab
+                if (k == 74) { sb.Append("\n"); i = i + 2; continue; }   // ^J LF
+                if (k == 77) { i = i + 2; continue; }                    // ^M CR
+                if (k == 94) { sb.Append("^"); i = i + 2; continue; }    // ^^ literal ^
+            }
+            if (c == 37 && i + 2 < n && s[i + 1] == 37) {
+                int k = s[i + 2];
+                if (k == 99 || k == 67) { sb.Append(DxfText.FromCodePoint(0xD8)); i = i + 3; continue; }
+                if (k == 100 || k == 68) { sb.Append(DxfText.FromCodePoint(0xB0)); i = i + 3; continue; }
+                if (k == 112 || k == 80) { sb.Append(DxfText.FromCodePoint(0xB1)); i = i + 3; continue; }
+                if (k == 117 || k == 85 || k == 111 || k == 79) { i = i + 3; continue; } // %%u %%o 下划线/上划线开关
+                if (k == 37) { sb.Append("%"); i = i + 3; continue; }
+                if (k >= 48 && k <= 57) {
+                    int dv = 0;
+                    int cnt = 0;
+                    int p = i + 2;
+                    while (p < n && cnt < 3 && s[p] >= 48 && s[p] <= 57) {
+                        dv = dv * 10 + (s[p] - 48);
+                        p = p + 1;
+                        cnt = cnt + 1;
+                    }
+                    if (cnt == 3 && dv > 0) {
+                        sb.Append(DxfText.FromCodePoint(DxfText.Cp1252ToCodePoint(dv)));
+                        i = p;
+                        continue;
+                    }
+                }
+            }
+            if (c == 92 && i + 6 < n && (s[i + 1] == 85 || s[i + 1] == 117) && s[i + 2] == 43) {
+                int v = 0;
+                bool ok = true;
+                for (int k = 3; k < 7 && ok; k = k + 1) {
+                    int h = DxfText.HexVal(s[i + k]);
+                    if (h < 0) { ok = false; } else { v = v * 16 + h; }
+                }
+                if (ok) {
+                    sb.Append(DxfText.FromCodePoint(v));
+                    i = i + 7;
+                    continue;
+                }
+            }
+            if (c == 92 && i + 7 < n && (s[i + 1] == 77 || s[i + 1] == 109) && s[i + 2] == 43) {
+                int cpTag = s[i + 3] - 48;
+                int b1h = DxfText.HexVal(s[i + 4]);
+                int b1l = DxfText.HexVal(s[i + 5]);
+                int b2h = DxfText.HexVal(s[i + 6]);
+                int b2l = DxfText.HexVal(s[i + 7]);
+                if (cpTag >= 1 && cpTag <= 5 && b1h >= 0 && b1l >= 0 && b2h >= 0 && b2l >= 0) {
+                    int hi = b1h * 16 + b1l;
+                    int lo = b2h * 16 + b2l;
+                    if (cpTag == 5) {
+                        byte[] gb = new byte[2];
+                        gb[0] = (byte)hi;
+                        gb[1] = (byte)lo;
+                        sb.Append(Gbk.DecodeLenient(gb));
+                    } else {
+                        sb.Append(DxfText.FromCodePoint((hi << 8) | lo));
+                    }
+                    i = i + 8;
+                    continue;
+                }
+            }
+            sb.Append(s.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    public static bool HasRichFormatting(string raw) {
+        if (raw == null || raw == "") { return false; }
+        return raw.Contains("\\S") || raw.Contains("\\s")
+            || raw.Contains("\\C") || raw.Contains("\\c")
+            || raw.Contains("\\H") || raw.Contains("\\h")
+            || raw.Contains("\\W") || raw.Contains("\\w")
+            || raw.Contains("\\Q") || raw.Contains("\\q")
+            || raw.Contains("\\f") || raw.Contains("\\F")
+            || raw.Contains("\\p")
+            || raw.Contains("\\L") || raw.Contains("\\O") || raw.Contains("\\K");
+    }
+
+    static double ParsePosDouble(string s, double fallback) {
+        double v = 0.0;
+        if (double.TryParse(s.Trim(), out v) && v == v && v > 0.0 && v < 1e6) { return v; }
+        return fallback;
+    }
+
+    static double ParseAnyDouble(string s, double fallback) {
+        double v = 0.0;
+        if (double.TryParse(s.Trim(), out v) && v == v && v > -1e6 && v < 1e6) { return v; }
+        return fallback;
+    }
+
+    static int ParseIntSafe(string s, int fallback) {
+        int v = 0;
+        if (int.TryParse(s.Trim(), out v)) { return v; }
+        return fallback;
+    }
+
+    // 解析 MTEXT 富格式为段落数组（每段由若干 MTextRun 组成），保留 {} 作用域栈、行内颜色/字高/修饰线与真堆叠分数。
+    public static List<List<MTextRun>> ParseMTextParagraphs(string raw, double baseH) {
+        List<List<MTextRun>> paras = new List<List<MTextRun>>();
+        List<MTextRun> curPara = new List<MTextRun>();
+        paras.Add(curPara);
+        if (raw == null || raw == "") { return paras; }
+
+        double bh = baseH > 1e-6 ? baseH : 2.5;
+        List<MTextRun> stack = new List<MTextRun>();
+        MTextRun st = new MTextRun();
+        StringBuilder buf = new StringBuilder();
+
+        int i = 0;
+        int n = raw.Length;
+        while (i < n) {
+            int c = raw[i];
+            if (c == 13) { i = i + 1; continue; }
+            if (c == 10) {
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                curPara = new List<MTextRun>();
+                paras.Add(curPara);
+                i = i + 1;
+                continue;
+            }
+            if (c == 123) { // '{'
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                stack.Add(st.CopyStyle());
+                i = i + 1;
+                continue;
+            }
+            if (c == 125) { // '}'
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                if (stack.Count > 0) {
+                    st = stack[stack.Count - 1];
+                    stack.RemoveAt(stack.Count - 1);
+                }
+                i = i + 1;
+                continue;
+            }
+            if (c == 94 && i + 1 < n && raw[i + 1] == 74) { // ^J newline
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                curPara = new List<MTextRun>();
+                paras.Add(curPara);
+                i = i + 2;
+                continue;
+            }
+            if (c == 94 && i + 1 < n && raw[i + 1] == 73) { // ^I tab
+                buf.Append("  ");
+                i = i + 2;
+                continue;
+            }
+            if (c != 92 || i + 1 >= n) {
+                buf.Append(raw.Substring(i, 1));
+                i = i + 1;
+                continue;
+            }
+            int k = raw[i + 1];
+            if (k == 80 || k == 110 || k == 78) { // \P \n \N
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                curPara = new List<MTextRun>();
+                paras.Add(curPara);
+                i = i + 2;
+                continue;
+            }
+            if (k == 126 || k == 116) { buf.Append(" "); i = i + 2; continue; }
+            if (k == 92 || k == 123 || k == 125) { buf.Append(raw.Substring(i + 1, 1)); i = i + 2; continue; }
+            if (k == 85 || k == 117 || k == 77 || k == 109) { buf.Append(raw.Substring(i, 2)); i = i + 2; continue; }
+            if (k == 76 || k == 108 || k == 79 || k == 111 || k == 75 || k == 107) {
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                if (k == 76) { st.Underline = true; }
+                else if (k == 108) { st.Underline = false; }
+                else if (k == 79) { st.Overline = true; }
+                else if (k == 111) { st.Overline = false; }
+                else if (k == 75) { st.Strike = true; }
+                else if (k == 107) { st.Strike = false; }
+                i = i + 2;
+                continue;
+            }
+            if (k == 83 || k == 115) { // \S top sep bot ;
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                int end = raw.IndexOf(";", i + 2);
+                if (end < 0) { end = n; }
+                string body = raw.Substring(i + 2, end - i - 2);
+                int sepIdx = -1;
+                int sepKind = 0;
+                for (int q = 0; q < body.Length; q = q + 1) {
+                    int ch = body[q];
+                    if (ch == 47) { sepIdx = q; sepKind = 1; break; }      // '/'
+                    if (ch == 94) { sepIdx = q; sepKind = 2; break; }      // '^'
+                    if (ch == 35) { sepIdx = q; sepKind = 3; break; }      // '#'
+                }
+                if (sepIdx >= 0) {
+                    MTextRun sr = st.CopyStyle();
+                    sr.StackTop = DxfText.DecodeEscapes(body.Substring(0, sepIdx).Trim());
+                    sr.StackBot = DxfText.DecodeEscapes(body.Substring(sepIdx + 1).Trim());
+                    sr.StackSep = sepKind;
+                    curPara.Add(sr);
+                } else if (body != "") {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(body);
+                    curPara.Add(r);
+                }
+                i = end < n ? end + 1 : n;
+                continue;
+            }
+            // 带分号参数控制码：\C#; \c#; \H#x; \H#; 以及 \f \F \W \Q \T \A \p
+            int semi = -1;
+            int stopBr = -1;
+            for (int q = i + 2; q < n; q = q + 1) {
+                int ch = raw[q];
+                if (ch == 59) { semi = q; break; }
+                if (ch == 125 || ch == 10) { stopBr = q; break; }
+            }
+            int paramEnd = semi >= 0 ? semi : (stopBr >= 0 ? stopBr : n);
+            string param = raw.Substring(i + 2, paramEnd - i - 2);
+            if (k == 67 || k == 99 || k == 72 || k == 104 || k == 87 || k == 119 || k == 81 || k == 113 || k == 102 || k == 70) {
+                if (buf.Length > 0) {
+                    MTextRun r = st.CopyStyle();
+                    r.Text = DxfText.DecodeEscapes(buf.ToString());
+                    curPara.Add(r);
+                    buf = new StringBuilder();
+                }
+                if (k == 67) { // \C<aci>;
+                    int aci = DxfText.ParseIntSafe(param, 256);
+                    st.Color = (aci > 0 && aci < 256) ? Palette.FromAci(aci) : 0;
+                } else if (k == 99) { // \c<bgr>;
+                    int bgr = DxfText.ParseIntSafe(param, -1);
+                    if (bgr >= 0) {
+                        int rr = bgr & 255;
+                        int gg = (bgr >> 8) & 255;
+                        int bb = (bgr >> 16) & 255;
+                        st.Color = Palette.Argb(rr, gg, bb);
+                    }
+                } else if (k == 72 || k == 104) { // \H<val>x; or \H<abs>;
+                    string pTrim = param.Trim();
+                    if (pTrim.EndsWith("x") || pTrim.EndsWith("X")) {
+                        double mul = DxfText.ParsePosDouble(pTrim.Substring(0, pTrim.Length - 1), 1.0);
+                        st.HeightScale = Math.Max(0.15, Math.Min(6.0, st.HeightScale * mul));
+                    } else {
+                        double absH = DxfText.ParsePosDouble(pTrim, bh);
+                        st.HeightScale = Math.Max(0.15, Math.Min(6.0, absH / bh));
+                    }
+                } else if (k == 87 || k == 119) { // \W<factor>;
+                    double wf = DxfText.ParsePosDouble(param, 1.0);
+                    st.WidthFactor = Math.Max(0.1, Math.Min(10.0, wf));
+                } else if (k == 81 || k == 113) { // \Q<deg>;
+                    double ob = DxfText.ParseAnyDouble(param, 0.0);
+                    st.Oblique = Math.Max(-85.0, Math.Min(85.0, ob));
+                } else if (k == 102 || k == 70) { // \fFont|b1|i1|c0|p0;
+                    string fl = param.ToLower();
+                    st.Bold = fl.Contains("|b1");
+                    st.Italic = fl.Contains("|i1");
+                }
+            } else if (k == 112) { // \p...; 段落属性（支持 \pxql/\pxqc/\pxqr/\pxqj/\pq* 对齐）
+                string pl = param.ToLower();
+                int qi = pl.IndexOf("q");
+                while (qi >= 0 && qi + 1 < pl.Length) {
+                    int qc = pl[qi + 1];
+                    if (qc == 114) { st.ParaAlign = 2; }      // qr = right
+                    else if (qc == 99) { st.ParaAlign = 1; }  // qc = center
+                    else if (qc == 108 || qc == 106) { st.ParaAlign = 3; } // ql / qj = left
+                    else if (qc == 42) { st.ParaAlign = 0; }  // q* = reset
+                    qi = pl.IndexOf("q", qi + 2);
+                }
+            }
+            if (semi >= 0) { i = semi + 1; }
+            else if (stopBr >= 0) { i = stopBr; }
+            else { i = n; }
+        }
+        if (buf.Length > 0) {
+            MTextRun r = st.CopyStyle();
+            r.Text = DxfText.DecodeEscapes(buf.ToString());
+            curPara.Add(r);
+        }
+        return paras;
+    }
+
+    static double MeasureLayoutText(string text, double h, TextStyle ts, double runWf, double runObq, bool forceShx) {
+        if (text == null || text == "" || h <= 0.0) { return 0.0; }
+        double effWf = (ts != null && ts.WidthFactor > 0.0 ? ts.WidthFactor : 1.0) * (runWf > 1e-4 ? runWf : 1.0);
+        double effObq = (ts != null ? ts.Oblique : 0.0) + runObq;
+        ShxFont sf = ts != null && ts.IsShx() ? ts.ResolveShx() : null;
+        if (sf == null && (forceShx || Math.Abs(effWf - 1.0) > 0.03 || Math.Abs(effObq) > 0.5)) {
+            sf = ShxFont.BuiltInSimplex();
+        }
+        if (sf != null && sf.CanStroke(text)) {
+            return sf.MeasureWidth(text, h, effWf);
+        }
+        return TextEnt.MeasureApprox(text, h) * effWf;
+    }
+
+    static MTextLayoutItem MakeLayoutLine(double ax, double ay, double bx, double by, double refH, int col) {
+        MTextLayoutItem it = new MTextLayoutItem();
+        it.IsLine = true;
+        it.X = ax; it.Y = ay; it.X2 = bx; it.Y2 = by;
+        it.H = refH;
+        it.Color = col;
+        return it;
+    }
+
+    // 共享两阶段富文本 MTEXT 排版（PDF/SVG 导出同源复用）：
+    // 第一阶段折行并计算每行精确宽与 maxRowH；第二阶段自顶向下按 maxRowH + lineGap 推进基线，输出文字与修饰/分数线。
+    public static List<MTextLayoutItem> LayoutRichMText(MTextEnt mt, TextStyle ts) {
+        List<MTextLayoutItem> outp = new List<MTextLayoutItem>();
+        if (mt == null) { return outp; }
+        List<List<MTextRun>> paras = DxfText.ParseMTextParagraphs(mt.Text, mt.H);
+        double stepY = mt.StepY();
+        double lineGap = Math.Max(0.0, stepY - mt.H);
+        int attach = mt.Attach >= 1 && mt.Attach <= 9 ? mt.Attach : 1;
+        int colIdx = (attach - 1) % 3;
+        int rowIdx = (attach - 1) / 3;
+        bool forceShx = mt.FlipY;
+
+        List<MTextRun> allRuns = new List<MTextRun>();
+        List<string> allTexts = new List<string>();
+        List<double> allWs = new List<double>();
+        List<double> allHs = new List<double>();
+        List<int> rowStarts = new List<int>();
+        List<int> rowCounts = new List<int>();
+        List<double> rowWidths = new List<double>();
+        List<double> rowMaxHs = new List<double>();
+        List<int> rowAligns = new List<int>();
+
+        double maxRowW = mt.Width;
+        for (int pi = 0; pi < paras.Count; pi = pi + 1) {
+            List<MTextRun> runs = paras[pi];
+            int pAlign = 0;
+            for (int ri = 0; ri < runs.Count; ri = ri + 1) {
+                if (runs[ri].ParaAlign != 0) { pAlign = runs[ri].ParaAlign; break; }
+            }
+            int effAlign = pAlign == 1 ? 1 : (pAlign == 2 ? 2 : (pAlign == 3 ? 0 : colIdx));
+            int curRowStart = allRuns.Count;
+            double rowW = 0.0;
+            double maxRowH = mt.H;
+            for (int ri = 0; ri < runs.Count; ri = ri + 1) {
+                MTextRun run = runs[ri];
+                double rh = mt.H * run.HeightScale;
+                double runObq = run.Oblique + (run.Italic ? 15.0 : 0.0);
+                if (run.IsStacked()) {
+                    double subH = rh * 0.48;
+                    double wTop = DxfText.MeasureLayoutText(run.StackTop, subH, ts, run.WidthFactor, runObq, forceShx);
+                    double wBot = DxfText.MeasureLayoutText(run.StackBot, subH, ts, run.WidthFactor, runObq, forceShx);
+                    double sw = Math.Max(wTop, wBot) + rh * 0.15;
+                    if (mt.Width > 0.0 && rowW > 0.0 && rowW + sw > mt.Width) {
+                        rowStarts.Add(curRowStart);
+                        rowCounts.Add(allRuns.Count - curRowStart);
+                        rowWidths.Add(rowW);
+                        rowMaxHs.Add(maxRowH);
+                        rowAligns.Add(effAlign);
+                        if (rowW > maxRowW) { maxRowW = rowW; }
+                        curRowStart = allRuns.Count;
+                        rowW = 0.0;
+                        maxRowH = mt.H;
+                    }
+                    if (rh > maxRowH) { maxRowH = rh; }
+                    allRuns.Add(run);
+                    allTexts.Add("");
+                    allWs.Add(sw);
+                    allHs.Add(rh);
+                    rowW = rowW + sw;
+                    continue;
+                }
+                if (run.Text == "") { continue; }
+                string rem = run.Text;
+                while (rem != "") {
+                    string seg = rem;
+                    rem = "";
+                    double segW = DxfText.MeasureLayoutText(seg, rh, ts, run.WidthFactor, runObq, forceShx);
+                    if (mt.Width > 0.0 && rowW + segW > mt.Width) {
+                        double avail = mt.Width - rowW;
+                        int cut = -1;
+                        int lastSp = -1;
+                        int ci = 0;
+                        while (ci < seg.Length) {
+                            int chb = seg[ci];
+                            int cStep = 1;
+                            if (chb >= 240 && ci + 3 < seg.Length) { cStep = 4; }
+                            else if (chb >= 224 && ci + 2 < seg.Length) { cStep = 3; }
+                            else if (chb >= 192 && ci + 1 < seg.Length) { cStep = 2; }
+                            if (chb == 32) { lastSp = ci; }
+                            int nextCi = ci + cStep;
+                            if (DxfText.MeasureLayoutText(seg.Substring(0, nextCi), rh, ts, run.WidthFactor, runObq, forceShx) > avail) {
+                                cut = lastSp > 0 ? lastSp : ci;
+                                break;
+                            }
+                            ci = nextCi;
+                        }
+                        if (cut <= 0 && rowW > 0.0) {
+                            rowStarts.Add(curRowStart);
+                            rowCounts.Add(allRuns.Count - curRowStart);
+                            rowWidths.Add(rowW);
+                            rowMaxHs.Add(maxRowH);
+                            rowAligns.Add(effAlign);
+                            if (rowW > maxRowW) { maxRowW = rowW; }
+                            curRowStart = allRuns.Count;
+                            rowW = 0.0;
+                            maxRowH = mt.H;
+                            rem = seg.TrimStart();
+                            continue;
+                        }
+                        if (cut > 0 && cut < seg.Length) {
+                            rem = seg.Substring(cut).TrimStart();
+                            seg = seg.Substring(0, cut).TrimEnd();
+                            segW = DxfText.MeasureLayoutText(seg, rh, ts, run.WidthFactor, runObq, forceShx);
+                        }
+                    }
+                    if (seg != "") {
+                        if (rh > maxRowH) { maxRowH = rh; }
+                        allRuns.Add(run);
+                        allTexts.Add(seg);
+                        allWs.Add(segW);
+                        allHs.Add(rh);
+                        rowW = rowW + segW;
+                    }
+                    if (rem != "") {
+                        rowStarts.Add(curRowStart);
+                        rowCounts.Add(allRuns.Count - curRowStart);
+                        rowWidths.Add(rowW);
+                        rowMaxHs.Add(maxRowH);
+                        rowAligns.Add(effAlign);
+                        if (rowW > maxRowW) { maxRowW = rowW; }
+                        curRowStart = allRuns.Count;
+                        rowW = 0.0;
+                        maxRowH = mt.H;
+                    }
+                }
+            }
+            rowStarts.Add(curRowStart);
+            rowCounts.Add(allRuns.Count - curRowStart);
+            rowWidths.Add(rowW);
+            rowMaxHs.Add(maxRowH);
+            rowAligns.Add(effAlign);
+            if (rowW > maxRowW) { maxRowW = rowW; }
+        }
+
+        double totalH = rowMaxHs.Count > 0 ? rowMaxHs[0] : mt.H;
+        for (int rk = 1; rk < rowMaxHs.Count; rk = rk + 1) {
+            totalH = totalH + Math.Max(stepY, rowMaxHs[rk] + lineGap);
+        }
+        double alignBoxW = mt.Width > 0.0 ? mt.Width : maxRowW;
+        double x0 = colIdx == 0 ? 0.0 : (colIdx == 1 ? -alignBoxW * 0.5 : -alignBoxW);
+        double yTop = rowIdx == 0 ? 0.0 : (rowIdx == 1 ? totalH * 0.5 : totalH);
+        double curY = yTop;
+        for (int rk = 0; rk < rowMaxHs.Count; rk = rk + 1) {
+            if (rk == 0) { curY = yTop - rowMaxHs[0]; }
+            else { curY = curY - Math.Max(stepY, rowMaxHs[rk] + lineGap); }
+            int rs = rowStarts[rk];
+            int rcCnt = rowCounts[rk];
+            if (rcCnt <= 0) { continue; }
+            double rwRow = rowWidths[rk];
+            int effAlign = rowAligns[rk];
+            double xShift = 0.0;
+            if (effAlign == 1 && alignBoxW > rwRow) { xShift = (alignBoxW - rwRow) * 0.5; }
+            else if (effAlign == 2 && alignBoxW > rwRow) { xShift = alignBoxW - rwRow; }
+            double cx = x0 + xShift;
+            for (int i = rs; i < rs + rcCnt; i = i + 1) {
+                MTextRun run = allRuns[i];
+                double rh = allHs[i];
+                double rw = allWs[i];
+                double runObq = run.Oblique + (run.Italic ? 15.0 : 0.0);
+                if (run.IsStacked()) {
+                    double subH = rh * 0.48;
+                    double wTop = DxfText.MeasureLayoutText(run.StackTop, subH, ts, run.WidthFactor, runObq, forceShx);
+                    double wBot = DxfText.MeasureLayoutText(run.StackBot, subH, ts, run.WidthFactor, runObq, forceShx);
+                    double sw = Math.Max(wTop, wBot);
+                    if (run.StackTop != "") {
+                        MTextLayoutItem ti = new MTextLayoutItem();
+                        ti.Text = run.StackTop;
+                        ti.X = cx + (sw - wTop) * 0.5;
+                        ti.Y = curY + rh * 0.58;
+                        ti.W = wTop; ti.H = subH;
+                        ti.Color = run.Color;
+                        ti.WidthFactor = run.WidthFactor;
+                        ti.Oblique = runObq;
+                        ti.Bold = run.Bold;
+                        ti.Italic = run.Italic;
+                        outp.Add(ti);
+                    }
+                    if (run.StackBot != "") {
+                        MTextLayoutItem bi = new MTextLayoutItem();
+                        bi.Text = run.StackBot;
+                        bi.X = cx + (sw - wBot) * 0.5;
+                        bi.Y = curY - rh * 0.08;
+                        bi.W = wBot; bi.H = subH;
+                        bi.Color = run.Color;
+                        bi.WidthFactor = run.WidthFactor;
+                        bi.Oblique = runObq;
+                        bi.Bold = run.Bold;
+                        bi.Italic = run.Italic;
+                        outp.Add(bi);
+                    }
+                    if (run.StackSep == 1) {
+                        outp.Add(DxfText.MakeLayoutLine(cx, curY + rh * 0.46, cx + sw, curY + rh * 0.46, rh, run.Color));
+                    } else if (run.StackSep == 3) {
+                        outp.Add(DxfText.MakeLayoutLine(cx + sw * 0.12, curY - rh * 0.06, cx + sw * 0.88, curY + rh * 0.96, rh, run.Color));
+                    }
+                    cx = cx + rw;
+                } else {
+                    string seg = allTexts[i];
+                    if (seg != "") {
+                        MTextLayoutItem ti = new MTextLayoutItem();
+                        ti.Text = seg;
+                        ti.X = cx; ti.Y = curY; ti.W = rw; ti.H = rh;
+                        ti.Color = run.Color;
+                        ti.WidthFactor = run.WidthFactor;
+                        ti.Oblique = runObq;
+                        ti.Bold = run.Bold;
+                        ti.Italic = run.Italic;
+                        outp.Add(ti);
+                        if (run.Underline) {
+                            outp.Add(DxfText.MakeLayoutLine(cx, curY - rh * 0.12, cx + rw, curY - rh * 0.12, rh, run.Color));
+                        }
+                        if (run.Overline) {
+                            outp.Add(DxfText.MakeLayoutLine(cx, curY + rh * 1.12, cx + rw, curY + rh * 1.12, rh, run.Color));
+                        }
+                        if (run.Strike) {
+                            outp.Add(DxfText.MakeLayoutLine(cx, curY + rh * 0.48, cx + rw, curY + rh * 0.48, rh, run.Color));
+                        }
+                        cx = cx + rw;
+                    }
+                }
+            }
+        }
+        return outp;
+    }
+
+    static string FormatStacked(string body) {
+        int sep = body.IndexOf("^");
+        if (sep < 0) { sep = body.IndexOf("#"); }
+        if (sep < 0) { sep = body.IndexOf("/"); }
+        if (sep < 0) { return body; }
+        string top = body.Substring(0, sep).Trim();
+        string bot = body.Substring(sep + 1).Trim();
+        if (top == "") { return bot; }
+        if (bot == "") { return top; }
+        return top + "/" + bot;
+    }
+
+    // MTEXT 内容 → 纯文本（段落 \P 与分栏 \N 变成换行，剥离格式码并清理堆叠分数/公差）。
+    public static string DecodeMText(string raw) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = raw.Length;
+        while (i < n) {
+            int c = raw[i];
+            if (c == 123 || c == 125) { i = i + 1; continue; }             // { }
+            if (c != 92 || i + 1 >= n) { sb.Append(raw.Substring(i, 1)); i = i + 1; continue; }
+            int k = raw[i + 1];
+            if (k == 80 || k == 110 || k == 78) { sb.Append("\n"); i = i + 2; continue; } // \P \n \N
+            if (k == 126 || k == 116) { sb.Append(" "); i = i + 2; continue; }             // \~ \t
+            if (k == 92 || k == 123 || k == 125) { sb.Append(raw.Substring(i + 1, 1)); i = i + 2; continue; }
+            if (k == 76 || k == 108 || k == 79 || k == 111 || k == 75 || k == 107) { i = i + 2; continue; } // \L\l\O\o\K\k
+            if (k == 85 || k == 117 || k == 77 || k == 109) { sb.Append(raw.Substring(i, 2)); i = i + 2; continue; } // \U+ \M+ 留给 DecodeEscapes
+            if (k == 83 || k == 115) {
+                // \S上^下; 叠排分数/公差
+                int end = raw.IndexOf(";", i + 2);
+                if (end < 0) { end = n; }
+                sb.Append(DxfText.FormatStacked(raw.Substring(i + 2, end - i - 2)));
+                i = end < n ? end + 1 : n;
+                continue;
+            }
+            // \f… \F… \H… \W… \Q… \T… \A… \C… \c… \p… 等带参数格式码，读到 ';'（或遇到 '}'/'\n' 止损）
+            int semi = -1;
+            int stopBr = -1;
+            for (int q = i + 2; q < n; q = q + 1) {
+                int ch = raw[q];
+                if (ch == 59) { semi = q; break; }
+                if (ch == 125 || ch == 10) { stopBr = q; break; }
+            }
+            if (semi >= 0) { i = semi + 1; }
+            else if (stopBr >= 0) { i = stopBr; }
+            else { i = n; }
+        }
+        return DxfText.DecodeEscapes(sb.ToString());
+    }
+
+    // 写 R12 DXF：非 ASCII 字符转成 \U+XXXX（R12 只认 ANSI 代码页）。
+    public static string EncodeForR12(string s) {
+        bool ascii = true;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (s[i] >= 128) { ascii = false; break; }
+        }
+        if (ascii) { return s; }
+        StringBuilder sb = new StringBuilder();
+        int i2 = 0;
+        int n = s.Length;
+        string digits = "0123456789ABCDEF";
+        while (i2 < n) {
+            int b = s[i2];
+            int cp = b;
+            int len = 1;
+            if (b >= 240 && i2 + 3 < n) { cp = ((b & 7) << 18) | ((s[i2 + 1] & 63) << 12) | ((s[i2 + 2] & 63) << 6) | (s[i2 + 3] & 63); len = 4; }
+            else if (b >= 224 && i2 + 2 < n) { cp = ((b & 15) << 12) | ((s[i2 + 1] & 63) << 6) | (s[i2 + 2] & 63); len = 3; }
+            else if (b >= 192 && i2 + 1 < n) { cp = ((b & 31) << 6) | (s[i2 + 1] & 63); len = 2; }
+            if (cp < 128) {
+                sb.Append(s.Substring(i2, 1));
+            } else if (cp <= 0xFFFF) {
+                sb.Append("\\U+");
+                sb.Append(digits.Substring((cp >> 12) & 15, 1));
+                sb.Append(digits.Substring((cp >> 8) & 15, 1));
+                sb.Append(digits.Substring((cp >> 4) & 15, 1));
+                sb.Append(digits.Substring(cp & 15, 1));
+            } else {
+                sb.Append("?");
+            }
+            i2 = i2 + len;
+        }
+        return sb.ToString();
+    }
+
+    // UTF-8 字节序列是否合法（判断 DXF 是 UTF-8 还是本地代码页）。
+    public static bool IsValidUtf8(byte[] b) {
+        int i = 0;
+        int n = b.Length;
+        while (i < n) {
+            int c = b[i] & 0xFF;
+            int need = 0;
+            if (c < 0x80) { i = i + 1; continue; }
+            if (c >= 0xC2 && c <= 0xDF) { need = 1; }
+            else if (c >= 0xE0 && c <= 0xEF) { need = 2; }
+            else if (c >= 0xF0 && c <= 0xF4) { need = 3; }
+            else { return false; }
+            if (i + need >= n) { return false; }
+            for (int k = 1; k <= need; k = k + 1) {
+                if ((b[i + k] & 0xC0) != 0x80) { return false; }
+            }
+            i = i + need + 1;
+        }
+        return true;
+    }
+}

@@ -1,0 +1,37 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 200
+clickid EditSelection
+wait 200
+dump tree ready.json
+clickid PlateDimensions
+wait 220
+dump tree proposed.json
+clickid PlanCancel
+wait 180
+dump tree cancelled.json
+clickid EditSelection
+wait 150
+clickid PlateDimensions
+wait 180
+clickid PlanApply
+wait 220
+dump tree annotated.json
+clickid UndoButton
+wait 200
+dump tree undo.json
+clickid RedoButton
+wait 200
+dump tree redo.json
+clickid EditSelection
+wait 180
+clickid PlateDimensions
+wait 220
+dump tree duplicate.json
+clickid AssistClose
+wait 180
+clickid SaveButton
+wait 900
+quit

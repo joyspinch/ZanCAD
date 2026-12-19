@@ -1,0 +1,14 @@
+redraw full
+wait 4000
+redraw full
+dump tree suggested.json
+dump pixels suggested.raw
+clickid CmdChip0
+wait 600
+redraw full
+dump tree checked.json
+dump pixels checked.raw
+clickid AssistButton
+wait 380
+dump tree closed.json
+quit

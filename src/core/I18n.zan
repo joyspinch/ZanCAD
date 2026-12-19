@@ -1,0 +1,110 @@
+using System;
+using System.IO;
+using Zan.Globalization;
+
+// 多语言：源码里写英文原文作为键（同时是英文界面的显示文本），
+// 译文放在 assets/lang/<code>.json。新增语言 = 新增一个 JSON 文件 + 在 Codes() 里登记。
+public class I18n {
+    static bool loaded;
+
+    // 支持的语言代码（"en" 为源语言，不需要语言包）。
+    public static List<string> Codes() {
+        List<string> c = new List<string>();
+        c.Add("en");
+        c.Add("zh");
+        c.Add("zh-TW");
+        c.Add("ja");
+        c.Add("ko");
+        c.Add("de");
+        c.Add("fr");
+        c.Add("es");
+        c.Add("ru");
+        return c;
+    }
+
+    // 语言的本地名称（在语言选择框里显示，不随界面语言变化）。
+    public static string NativeName(string code) {
+        if (code == "zh") { return "简体中文"; }
+        if (code == "zh-TW") { return "繁體中文"; }
+        if (code == "ja") { return "日本語"; }
+        if (code == "ko") { return "한국어"; }
+        if (code == "de") { return "Deutsch"; }
+        if (code == "fr") { return "Français"; }
+        if (code == "es") { return "Español"; }
+        if (code == "ru") { return "Русский"; }
+        return "English";
+    }
+
+    public static void Init(string exeDir) {
+        if (I18n.loaded) { return; }
+        I18n.loaded = true;
+        List<string> dirs = new List<string>();
+        // 先找可执行文件旁边（安装包布局），最后才退回工作目录（开发时在工程根运行）。
+        if (exeDir != "") {
+            dirs.Add(exeDir + "/assets/lang");
+            dirs.Add(exeDir + "/../assets/lang");
+            dirs.Add(exeDir + "/../Resources/assets/lang");
+            dirs.Add(exeDir + "/../share/zancad/assets/lang");
+            dirs.Add(exeDir + "/../../assets/lang");
+        }
+        dirs.Add("assets/lang");
+        Lang.LoadDirs(dirs);
+    }
+
+    public static string Current() {
+        string c = Lang.Code();
+        if (c == "") { return "en"; }
+        return c;
+    }
+
+    // 切换语言，返回是否有变化。
+    public static bool Set(string code) {
+        string target = code == "en" ? "" : code;
+        return Lang.Set(target);
+    }
+
+    public static bool IsSupported(string code) {
+        List<string> c = I18n.Codes();
+        for (int i = 0; i < c.Count; i = i + 1) {
+            if (c[i] == code) { return true; }
+        }
+        return false;
+    }
+
+    // 把系统语言环境（如 "zh_CN.UTF-8"、"ja-JP"、"zh-Hant"）映射到支持的语言代码。
+    public static string FromLocale(string locale) {
+        string l = locale.ToLower().Replace("_", "-");
+        if (l.StartsWith("zh")) {
+            if (l.Contains("tw") || l.Contains("hk") || l.Contains("hant") || l.Contains("mo")) { return "zh-TW"; }
+            return "zh";
+        }
+        List<string> c = I18n.Codes();
+        for (int i = 0; i < c.Count; i = i + 1) {
+            if (l.StartsWith(c[i].ToLower())) { return c[i]; }
+        }
+        return "en";
+    }
+
+    public static string T(string key) {
+        return Lang.Tr(key);
+    }
+
+    // 线型名的显示文本。"Center" 与图元属性"圆心"同形异义，用 "@ltype" 后缀区分；
+    // 源语言（或未翻译）时去掉后缀。
+    public static string LineTypeName(string name) {
+        string key = name == "Center" ? "Center@ltype" : name;
+        string v = Lang.Tr(key);
+        int at = v.IndexOf("@");
+        if (at > 0) { v = v.Substring(0, at); }
+        return v;
+    }
+
+    // 带一个参数的格式串：译文里用 {0} 占位。
+    public static string F(string key, string a0) {
+        return Lang.Tr(key).Replace("{0}", a0);
+    }
+
+    public static string F2(string key, string a0, string a1) {
+        return Lang.Tr(key).Replace("{0}", a0).Replace("{1}", a1);
+    }
+}

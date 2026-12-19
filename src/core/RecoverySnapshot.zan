@@ -1,0 +1,74 @@
+using System;
+using System.IO;
+
+// Build bounded chunks on the owner thread. No live Document or Entity is read by
+// the writer. A change between slices invalidates the entire unfinished snapshot.
+public class RecoverySnapshot {
+    public int Scene;
+    public int Revision;
+    public int Count;
+    public int Layers;
+    public int Slot;
+    public string Original;
+    public string Temp;
+    public List<string> Chunks = new List<string>();
+    TextSink output;
+    DrawingWriter writer = new DrawingWriter();
+    Document owner;
+    int blocks;
+    bool complete;
+    bool invalid;
+
+    public RecoverySnapshot(Document doc, int revision, int slot, string path) {
+        owner = doc; blocks = doc.Blocks.Count;
+        Slot = slot; Scene = doc.SceneVersion; Revision = revision;
+        Count = doc.Entities.Count; Layers = doc.Layers.Count; Original = doc.FilePath;
+        Temp = SafeFile.TempPath(path);
+        output = TextSink.ToChunks(Chunks);
+    }
+    // -1 invalidated, 0 more work, 1 frozen. Check budget every 32 entities
+    // or block headers. The drawing metadata and each individual entity are atomic.
+    public bool Matches(Document doc, int revision) {
+        return doc == owner && revision == Revision && doc.SceneVersion == Scene && doc.Entities.Count == Count
+            && doc.Blocks.Count == blocks && doc.Layers.Count == Layers && doc.FilePath == Original;
+    }
+    public int Capture(Document doc, int revision, long budgetUs) {
+        if (invalid || !Matches(doc, revision)) { invalid = true; return -1; }
+        if (complete) { return 1; }
+        long start = Stopwatch.GetMicroseconds();
+        while (!writer.Step(doc, output, 32)) {
+            if (Stopwatch.GetMicroseconds() - start >= budgetUs) { return 0; }
+        }
+        complete = true;
+        return 1;
+    }
+    public RecoveryPayload Freeze() {
+        if (!complete || invalid) { return null; }
+        return new RecoveryPayload(Chunks, Temp, Count, Layers);
+    }
+}
+
+// Private copy of the chunk references. Strings are immutable. Workers never see
+// the capture cursor, live editor, slot or document. Each write owns one temp file.
+[ThreadSafe]
+public class RecoveryPayload {
+    List<string> chunks = new List<string>();
+    string path;
+    int count;
+    int layers;
+    public RecoveryPayload(List<string> source, string target, int entities, int layerCount) {
+        for (int i = 0; i < source.Count; i = i + 1) { chunks.Add(source[i]); }
+        path = target; count = entities; layers = layerCount;
+    }
+    public string WriteVerified() {
+        try {
+            Document.EnsureParentDir(path);
+            File.WriteAllText(path, "");
+            for (int i = 0; i < chunks.Count; i = i + 1) { File.AppendAllText(path, chunks[i]); }
+            string err = Document.VerifyFile(path, count, layers);
+            if (err == "") { return ""; }
+            SafeFile.DeleteQuiet(path);
+            return err;
+        } catch (Exception) { SafeFile.DeleteQuiet(path); return "Cannot write file"; }
+    }
+}

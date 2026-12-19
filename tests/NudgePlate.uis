@@ -1,0 +1,44 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 210
+clickid EditSelection
+wait 210
+clickid PlateParameters
+wait 210
+clickid Param_w
+wait 210
+keydown 38 0
+keyup 38 0
+wait 210
+dump tree one.json
+keydown 38 2
+keyup 38 2
+wait 210
+dump tree ten.json
+keydown 40 1
+keyup 40 1
+wait 210
+dump tree fine.json
+clickid Param_h
+wait 210
+keydown 38 0
+keyup 38 0
+wait 210
+dump tree formula.json
+clickid Param_rows
+wait 210
+keydown 40 2
+keyup 40 2
+wait 210
+keydown 40 0
+keyup 40 0
+wait 210
+dump tree bound.json
+clickid ParamReset
+wait 210
+dump tree reset.json
+clickid PlanCancel
+wait 210
+quit

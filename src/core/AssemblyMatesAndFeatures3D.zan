@@ -1,0 +1,441 @@
+// Phase 7 商业级 3D 装配约束求解器 (MATE3D/MATESOLVE)、高级参数化实体特征 (DRAFT3D 拔模 / RIB3D 加强筋)
+// 与 2D 工程剖视图生成器 (VIEWSECTION)。
+
+// ---- 1. 持久化 6-DOF 3D 装配约束定义与刚体迭代求解器（含平移 + Rodrigues 三维旋转自由度） ----
+public class AssemblyMate3D {
+    public int Id;
+    public string Kind;     // "coincident" | "concentric" | "distance" | "parallel" | "perpendicular" | "angle" | "face_coincident" | "coaxial"
+    public int PartAId;     // 参考基座零件 ID
+    public int PartBId;     // 从动定位零件 ID
+    public int Axis;        // 0=X, 1=Y, 2=Z
+    public double Offset;   // 偏距（mm）
+    public double AngleDeg; // 目标夹角（度，angle 配合使用）
+    public P3 DirA;         // PartA 参考面法向或轴向（单位向量）
+    public P3 DirB;         // PartB 从动面法向或轴向（随刚体旋转更新）
+    public P3 PtA;          // PartA 参考面/轴上点
+    public P3 PtB;          // PartB 从动面/轴上点
+    public bool Enabled;
+
+    public AssemblyMate3D(int id, string kind, int partAId, int partBId, int axis, double offset) {
+        Id = id;
+        Kind = kind != null ? kind.ToLower() : "coincident";
+        PartAId = partAId;
+        PartBId = partBId;
+        Axis = (axis >= 0 && axis <= 2) ? axis : 2;
+        Offset = offset;
+        AngleDeg = 0.0;
+        DirA = axis == 0 ? new P3(1.0, 0.0, 0.0) : (axis == 1 ? new P3(0.0, 1.0, 0.0) : new P3(0.0, 0.0, 1.0));
+        DirB = DirA.Copy();
+        PtA = new P3(0.0, 0.0, 0.0);
+        PtB = new P3(0.0, 0.0, 0.0);
+        Enabled = true;
+    }
+
+    public static AssemblyMate3D Make6Dof(int id, string kind, int partAId, int partBId, P3 ptA, P3 dirA, P3 ptB, P3 dirB, double offset, double angleDeg) {
+        AssemblyMate3D m = new AssemblyMate3D(id, kind, partAId, partBId, 2, offset);
+        m.PtA = ptA != null ? ptA.Copy() : new P3(0.0, 0.0, 0.0);
+        m.PtB = ptB != null ? ptB.Copy() : new P3(0.0, 0.0, 0.0);
+        m.DirA = dirA != null && dirA.LenSq() > 1e-12 ? dirA.Norm() : new P3(0.0, 0.0, 1.0);
+        m.DirB = dirB != null && dirB.LenSq() > 1e-12 ? dirB.Norm() : new P3(0.0, 0.0, 1.0);
+        m.AngleDeg = angleDeg;
+        return m;
+    }
+
+    public AssemblyMate3D Copy() {
+        AssemblyMate3D c = new AssemblyMate3D(Id, Kind, PartAId, PartBId, Axis, Offset);
+        c.AngleDeg = AngleDeg;
+        c.DirA = DirA.Copy();
+        c.DirB = DirB.Copy();
+        c.PtA = PtA.Copy();
+        c.PtB = PtB.Copy();
+        c.Enabled = Enabled;
+        return c;
+    }
+
+    public string AxisName() {
+        if (Axis == 0) { return "X"; }
+        if (Axis == 1) { return "Y"; }
+        return "Z";
+    }
+
+    public string Summary(Document doc) {
+        string na = "#" + Convert.ToString(PartAId);
+        string nb = "#" + Convert.ToString(PartBId);
+        if (doc != null) {
+            Entity ea = doc.FindById(PartAId);
+            Entity eb = doc.FindById(PartBId);
+            if (ea is Solid3DEnt && ((Solid3DEnt)ea).Label != "") { na = ((Solid3DEnt)ea).Label; }
+            if (eb is Solid3DEnt && ((Solid3DEnt)eb).Label != "") { nb = ((Solid3DEnt)eb).Label; }
+        }
+        string offTxt = Math.Abs(Offset) > 1e-6 ? (" @" + Geo.FmtPrec(Offset, 1) + "mm") : "";
+        if (Kind == "angle") { offTxt = " " + Geo.FmtPrec(AngleDeg, 1) + "°"; }
+        return (Enabled ? "" : "[off] ") + Kind.ToUpper() + "(" + AxisName() + offTxt + "): " + na + " -> " + nb;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutInt("id", Id);
+        o.PutStr("kind", Kind);
+        o.PutInt("a", PartAId);
+        o.PutInt("b", PartBId);
+        o.PutInt("axis", Axis);
+        o.PutDouble("offset", Offset);
+        if (Math.Abs(AngleDeg) > 1e-6) { o.PutDouble("ang", AngleDeg); }
+        o.PutBool("enabled", Enabled);
+        JsonValue da = JsonValue.NewArray(); da.AppendDouble(DirA.X); da.AppendDouble(DirA.Y); da.AppendDouble(DirA.Z); o.Put("dirA", da);
+        JsonValue db = JsonValue.NewArray(); db.AppendDouble(DirB.X); db.AppendDouble(DirB.Y); db.AppendDouble(DirB.Z); o.Put("dirB", db);
+        JsonValue pa = JsonValue.NewArray(); pa.AppendDouble(PtA.X); pa.AppendDouble(PtA.Y); pa.AppendDouble(PtA.Z); o.Put("ptA", pa);
+        JsonValue pb = JsonValue.NewArray(); pb.AppendDouble(PtB.X); pb.AppendDouble(PtB.Y); pb.AppendDouble(PtB.Z); o.Put("ptB", pb);
+        return o;
+    }
+
+    static P3 ReadP3(JsonValue o, string key, P3 def) {
+        JsonValue a = o.Get(key);
+        if (a != null && a.IsArray() && a.Count() >= 3) {
+            return new P3(a.At(0).AsDouble(def.X), a.At(1).AsDouble(def.Y), a.At(2).AsDouble(def.Z));
+        }
+        return def;
+    }
+
+    public static AssemblyMate3D FromJson(JsonValue o) {
+        if (o == null || !o.IsObject()) { return null; }
+        AssemblyMate3D m = new AssemblyMate3D(
+            o.Int("id", 1),
+            o.Str("kind", "coincident"),
+            o.Int("a", 0),
+            o.Int("b", 0),
+            o.Int("axis", 2),
+            o.Double("offset", 0.0)
+        );
+        m.AngleDeg = o.Double("ang", 0.0);
+        m.DirA = ReadP3(o, "dirA", m.DirA);
+        m.DirB = ReadP3(o, "dirB", m.DirB);
+        m.PtA = ReadP3(o, "ptA", m.PtA);
+        m.PtB = ReadP3(o, "ptB", m.PtB);
+        m.Enabled = o.Bool("enabled", true);
+        return m;
+    }
+}
+
+public class MateSolver3D {
+    // Rodrigues 任意轴 3D 旋转矩阵（绕过 pivot 且方向为 unitAxis 的轴旋转 rad 弧度）
+    public static Mat4D RotateAroundAxis(P3 pivot, P3 axis, double rad) {
+        P3 k = axis.Norm();
+        double c = Math.Cos(rad);
+        double s = Math.Sin(rad);
+        double omc = 1.0 - c;
+        double x = k.X; double y = k.Y; double z = k.Z;
+        Mat4D r = Mat4D.Identity();
+        r.M[0] = c + x * x * omc;       r.M[4] = x * y * omc - z * s; r.M[8]  = x * z * omc + y * s;
+        r.M[1] = y * x * omc + z * s;   r.M[5] = c + y * y * omc;     r.M[9]  = y * z * omc - x * s;
+        r.M[2] = z * x * omc - y * s;   r.M[6] = z * y * omc + x * s; r.M[10] = c + z * z * omc;
+        return Mat4D.Translate(pivot.X, pivot.Y, pivot.Z).Mul(r.Mul(Mat4D.Translate(-pivot.X, -pivot.Y, -pivot.Z)));
+    }
+
+    static P3 ApplyDir(Mat4D m, P3 v) {
+        P3 r = new P3(
+            m.M[0] * v.X + m.M[4] * v.Y + m.M[8] * v.Z,
+            m.M[1] * v.X + m.M[5] * v.Y + m.M[9] * v.Z,
+            m.M[2] * v.X + m.M[6] * v.Y + m.M[10] * v.Z
+        );
+        return r.LenSq() > 1e-18 ? r.Norm() : v;
+    }
+
+    // 6-DOF 刚体高斯-赛德尔迭代约束求解：同时解 3 个平移自由度与 3 个旋转自由度（遵守接地件 Grounded）
+    public static int Solve(Document doc, List<AssemblyMate3D> mates, out double maxResidual) {
+        maxResidual = 0.0;
+        if (doc == null || mates == null || mates.Count == 0) { return 0; }
+        int totalMoves = 0;
+        for (int iter = 0; iter < 16; iter = iter + 1) {
+            double iterMax = 0.0;
+            for (int i = 0; i < mates.Count; i = i + 1) {
+                AssemblyMate3D m = mates[i];
+                if (m == null || !m.Enabled || m.PartAId == m.PartBId) { continue; }
+                Entity ea = doc.FindById(m.PartAId);
+                Entity eb = doc.FindById(m.PartBId);
+                if (!(ea is Solid3DEnt) || !(eb is Solid3DEnt)) { continue; }
+                Solid3DEnt sa = (Solid3DEnt)ea;
+                Solid3DEnt sb = (Solid3DEnt)eb;
+                if (sb.Grounded) { continue; }
+                BBox3 ba = sa.Bounds3();
+                BBox3 bb = sb.Bounds3();
+                if (ba.Empty || bb.Empty) { continue; }
+
+                // 1) 6-DOF 旋转 + 面/轴配合（parallel / perpendicular / angle / face_coincident / coaxial）
+                if (m.Kind == "parallel" || m.Kind == "perpendicular" || m.Kind == "angle"
+                    || m.Kind == "face_coincident" || m.Kind == "coaxial") {
+                    P3 da = m.DirA.LenSq() > 1e-12 ? m.DirA.Norm() : new P3(0.0, 0.0, 1.0);
+                    P3 db = m.DirB.LenSq() > 1e-12 ? m.DirB.Norm() : new P3(0.0, 0.0, 1.0);
+                    double targetRad = 0.0;
+                    if (m.Kind == "perpendicular") { targetRad = Math.PI * 0.5; }
+                    else if (m.Kind == "face_coincident") { targetRad = Math.PI; }
+                    else if (m.Kind == "angle") { targetRad = Geo.Rad(m.AngleDeg); }
+
+                    double dot = Math.Max(-1.0, Math.Min(1.0, da.Dot(db)));
+                    double curRad = Math.Acos(dot);
+                    double rotDelta = curRad - targetRad;
+                    if (Math.Abs(rotDelta) > 1e-5) {
+                        P3 rotAx = db.Cross(da);
+                        if (rotAx.LenSq() < 1e-12) {
+                            P3 uTmp; P3 vTmp;
+                            Features3D.MakePlaneBasis(da, out uTmp, out vTmp);
+                            rotAx = uTmp;
+                        }
+                        P3 piv = (m.Kind == "face_coincident" || m.Kind == "coaxial") ? m.PtB : bb.Center();
+                        Mat4D rm = RotateAroundAxis(piv, rotAx, rotDelta);
+                        doc.NoteModify(sb);
+                        sb.Transform3D(rm);
+                        m.DirB = ApplyDir(rm, db);
+                        m.PtB = rm.TransformPoint(m.PtB);
+                        totalMoves = totalMoves + 1;
+                        if (Math.Abs(rotDelta) > iterMax) { iterMax = Math.Abs(rotDelta); }
+                    }
+                    if (m.Kind == "face_coincident") {
+                        double curOff = m.PtB.Sub(m.PtA).Dot(da);
+                        double need = m.Offset - curOff;
+                        if (Math.Abs(need) > 1e-5) {
+                            P3 tr = da.Scale(need);
+                            doc.NoteModify(sb);
+                            sb.Transform3D(Mat4D.Translate(tr.X, tr.Y, tr.Z));
+                            m.PtB = m.PtB.Add(tr);
+                            totalMoves = totalMoves + 1;
+                            if (Math.Abs(need) > iterMax) { iterMax = Math.Abs(need); }
+                        }
+                    } else if (m.Kind == "coaxial") {
+                        P3 diff = m.PtB.Sub(m.PtA);
+                        P3 radial = diff.Sub(da.Scale(diff.Dot(da)));
+                        double rErr = radial.Len();
+                        if (rErr > 1e-5) {
+                            P3 tr = radial.Neg();
+                            doc.NoteModify(sb);
+                            sb.Transform3D(Mat4D.Translate(tr.X, tr.Y, tr.Z));
+                            m.PtB = m.PtB.Add(tr);
+                            totalMoves = totalMoves + 1;
+                            if (rErr > iterMax) { iterMax = rErr; }
+                        }
+                    }
+                    continue;
+                }
+
+                // 2) 经典世界轴向 AABB 平移配合（coincident / concentric / distance）
+                P3 ca = ba.Center();
+                P3 cb = bb.Center();
+                double dx = 0.0; double dy = 0.0; double dz = 0.0;
+
+                if (m.Kind == "concentric") {
+                    if (m.Axis == 0) { dy = ca.Y - cb.Y; dz = ca.Z - cb.Z; }
+                    else if (m.Axis == 1) { dx = ca.X - cb.X; dz = ca.Z - cb.Z; }
+                    else { dx = ca.X - cb.X; dy = ca.Y - cb.Y; }
+                } else if (m.Kind == "distance") {
+                    if (m.Axis == 0) { dx = (ca.X + m.Offset) - cb.X; }
+                    else if (m.Axis == 1) { dy = (ca.Y + m.Offset) - cb.Y; }
+                    else { dz = (ca.Z + m.Offset) - cb.Z; }
+                } else {
+                    if (m.Axis == 0) { dx = (ba.MaxX + m.Offset) - bb.MinX; }
+                    else if (m.Axis == 1) { dy = (ba.MaxY + m.Offset) - bb.MinY; }
+                    else { dz = (ba.MaxZ + m.Offset) - bb.MinZ; }
+                }
+
+                double err = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (err > iterMax) { iterMax = err; }
+                if (err > 1e-5) {
+                    doc.NoteModify(sb);
+                    sb.Transform3D(Mat4D.Translate(dx, dy, dz));
+                    totalMoves = totalMoves + 1;
+                }
+            }
+            maxResidual = iterMax;
+            if (iterMax < 1e-4) { break; }
+        }
+        if (totalMoves > 0) { doc.SceneVersion = doc.SceneVersion + 1; }
+        return totalMoves;
+    }
+}
+
+// ---- 2. 高级参数化实体特征：模具拔模 (DRAFT3D)、结构加强筋 (RIB3D) 与 2D 工程剖视图 (VIEWSECTION) ----
+public class DraftRib3D {
+    // 沿拔模方向 pullAxis (0=X, 1=Y, 2=Z) 以底面为中性面施加线性拔模锥度（正角度向顶部收窄，负角度外扩）
+    public static TriMesh3D ApplyDraft(TriMesh3D src, double angleDeg, int pullAxis) {
+        if (src == null || src.TriCount() == 0) { return new TriMesh3D(); }
+        TriMesh3D m = src.Copy();
+        if (Math.Abs(angleDeg) < 1e-4) { return m; }
+        double clampedDeg = Math.Max(-45.0, Math.Min(45.0, angleDeg));
+        double tanA = Math.Tan(Geo.Rad(clampedDeg));
+        BBox3 bb = m.Bounds3();
+        if (bb.Empty) { return m; }
+        P3 cen = bb.Center();
+
+        double minAx = pullAxis == 0 ? bb.MinX : (pullAxis == 1 ? bb.MinY : bb.MinZ);
+        double maxR = 1.0;
+        for (int i = 0; i < m.Verts.Count; i = i + 1) {
+            P3 p = m.Verts[i];
+            double u = pullAxis == 0 ? (p.Y - cen.Y) : (pullAxis == 1 ? (p.X - cen.X) : (p.X - cen.X));
+            double v = pullAxis == 0 ? (p.Z - cen.Z) : (pullAxis == 1 ? (p.Z - cen.Z) : (p.Y - cen.Y));
+            double r = Math.Max(Math.Abs(u), Math.Abs(v));
+            if (r > maxR) { maxR = r; }
+        }
+
+        for (int i = 0; i < m.Verts.Count; i = i + 1) {
+            P3 p = m.Verts[i];
+            double h = (pullAxis == 0 ? p.X : (pullAxis == 1 ? p.Y : p.Z)) - minAx;
+            double sc = 1.0 - (tanA * h) / maxR;
+            if (sc < 0.15) { sc = 0.15; }
+            if (sc > 2.5) { sc = 2.5; }
+            if (pullAxis == 0) {
+                m.Verts[i] = new P3(p.X, cen.Y + (p.Y - cen.Y) * sc, cen.Z + (p.Z - cen.Z) * sc);
+            } else if (pullAxis == 1) {
+                m.Verts[i] = new P3(cen.X + (p.X - cen.X) * sc, p.Y, cen.Z + (p.Z - cen.Z) * sc);
+            } else {
+                m.Verts[i] = new P3(cen.X + (p.X - cen.X) * sc, cen.Y + (p.Y - cen.Y) * sc, p.Z);
+            }
+        }
+        Features3D.EnsurePositiveVolume(m);
+        m.ExtractCreaseEdges(25.0);
+        return m;
+    }
+
+    // 在工作平面上生成商业级梯形加强筋（支持 X/Y 延伸方向）并与目标实体 CSG 并集融合
+    public static TriMesh3D BuildRibOnWorkPlane(TriMesh3D target, WorkPlane3D wp, double thickness, double height, double span, int dirAxis) {
+        if (target == null || target.TriCount() == 0 || wp == null) { return new TriMesh3D(); }
+        BBox3 bb = target.Bounds3();
+        double t = thickness > 0.2 ? thickness : Math.Max(3.0, Math.Min(bb.SizeX(), bb.SizeY()) * 0.12);
+        double h = height > 0.5 ? height : Math.Max(8.0, bb.SizeZ() * 0.45);
+        double L = span > 1.0 ? span : (dirAxis == 1 ? bb.SizeY() * 0.72 : bb.SizeX() * 0.72);
+        double topL = L * 0.36; // 商业加强筋顶部承台 + 两侧 45° 斜坡加强肋
+
+        // 在肋片平面 (s, z) 构造闭合梯形截面，再沿垂直厚度方向拉伸 [-t/2, +t/2]
+        List<P2> prof = new List<P2>();
+        prof.Add(new P2(-L * 0.5, -0.35));
+        prof.Add(new P2(L * 0.5, -0.35));
+        prof.Add(new P2(topL * 0.5, h));
+        prof.Add(new P2(-topL * 0.5, h));
+
+        List<List<P2>> ribLoops = new List<List<P2>>();
+        ribLoops.Add(prof);
+        TriMesh3D ribLocal = TriMesh3D.BuildExtrude(ribLoops, t, -t * 0.5, 0.0);
+        if (ribLocal.TriCount() == 0) { return new TriMesh3D(); }
+
+        // 局部坐标映射：prof.X -> ribSpanAxis, prof.Y -> wp.ZAxis, extrudeZ -> ribThickAxis
+        P3 spanAx = dirAxis == 1 ? wp.YAxis : wp.XAxis;
+        P3 upAx = wp.ZAxis;
+        P3 thickAx = spanAx.Cross(upAx).Norm();
+
+        Mat4D mat = new Mat4D();
+        mat.M[0]  = spanAx.X;  mat.M[1]  = spanAx.Y;  mat.M[2]  = spanAx.Z;
+        mat.M[4]  = upAx.X;    mat.M[5]  = upAx.Y;    mat.M[6]  = upAx.Z;
+        mat.M[8]  = thickAx.X; mat.M[9]  = thickAx.Y; mat.M[10] = thickAx.Z;
+        mat.M[12] = wp.Origin.X; mat.M[13] = wp.Origin.Y; mat.M[14] = wp.Origin.Z;
+        mat.M[15] = 1.0;
+        ribLocal.Transform(mat);
+        Features3D.EnsurePositiveVolume(ribLocal);
+
+        TriMesh3D merged = Csg3D.Boolean(target, ribLocal, Csg3D.Union);
+        if (merged.TriCount() > 0) {
+            Features3D.EnsurePositiveVolume(merged);
+            merged.ExtractCreaseEdges(25.0);
+        }
+        return merged;
+    }
+
+    // 真·2D 工程剖视图生成器（复用 SectionCap3D 切片轮廓 + ANSI31 45° 剖面填充 + A-A 标题 + 1:1 真实毫米标注）
+    public static List<Entity> BuildSectionView2D(List<Solid3DEnt> solids, P3 planeOrig, P3 planeNorm, P2 insertOrigin, double scale, string secName) {
+        List<Entity> outEnts = new List<Entity>();
+        if (solids == null || solids.Count == 0) { return outEnts; }
+        double sc = scale > 0.02 ? scale : 1.0;
+        P3 n = planeNorm != null ? planeNorm.Norm() : new P3(0.0, 1.0, 0.0);
+        if (n.LenSq() < 1e-20) { n = new P3(0.0, 1.0, 0.0); }
+        P3 o = planeOrig != null ? planeOrig : new P3(0.0, 0.0, 0.0);
+        double planeD = -n.Dot(o);
+
+        // 工程正视投影基：V 轴尽量对齐世界 +Z（竖直向上），U 轴水平向右
+        P3 capN = n.Neg();
+        P3 upHint = Math.Abs(capN.Z) < 0.9 ? new P3(0.0, 0.0, 1.0) : new P3(0.0, 1.0, 0.0);
+        P3 uAxis = upHint.Cross(capN).Norm();
+        P3 vAxis = capN.Cross(uAxis).Norm();
+
+        // 第一遍收集所有剖面闭合环并求总体 2D 包围盒
+        List<List<List<P2>>> perSolidLoops = new List<List<List<P2>>>();
+        List<int> solidCols = new List<int>();
+        BBox rawBb = new BBox();
+        for (int si = 0; si < solids.Count; si = si + 1) {
+            Solid3DEnt s = solids[si];
+            if (s == null || s.Mesh == null || s.Mesh.TriCount() == 0) { continue; }
+            List<List<P2>> loops = SectionCap3D.SliceMeshToLoops2D(s.Mesh, n, planeD, o, uAxis, vAxis);
+            if (loops.Count == 0) { continue; }
+            perSolidLoops.Add(loops);
+            solidCols.Add(s.Color);
+            for (int li = 0; li < loops.Count; li = li + 1) {
+                for (int pi = 0; pi < loops[li].Count; pi = pi + 1) {
+                    rawBb.AddPoint(loops[li][pi]);
+                }
+            }
+        }
+        if (perSolidLoops.Count == 0 || rawBb.Empty) { return outEnts; }
+
+        double ox = insertOrigin.X - rawBb.MinX * sc;
+        double oy = insertOrigin.Y - rawBb.MinY * sc;
+        double w2d = (rawBb.MaxX - rawBb.MinX) * sc;
+        double h2d = (rawBb.MaxY - rawBb.MinY) * sc;
+        double hatchSc = Math.Max(0.4, Math.Min(4.0, Math.Max(w2d, h2d) / 80.0));
+
+        // 为每个被剖开的零件生成闭合粗轮廓 PolyEnt + 交替角度的 ANSI31 工程剖面填充 HatchEnt
+        for (int si = 0; si < perSolidLoops.Count; si = si + 1) {
+            List<List<P2>> loops = perSolidLoops[si];
+            List<List<P2>> scaledLoops = new List<List<P2>>();
+            for (int li = 0; li < loops.Count; li = li + 1) {
+                List<P2> lp = loops[li];
+                List<P2> slp = new List<P2>();
+                for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                    slp.Add(new P2(ox + lp[pi].X * sc, oy + lp[pi].Y * sc));
+                }
+                scaledLoops.Add(slp);
+                PolyEnt pe = new PolyEnt(slp, true);
+                pe.LineWeight = 35; // 工程粗实线 0.35mm
+                outEnts.Add(pe);
+            }
+            // 相邻零件自动交替 45° / 135° 剖面线方向（ISO 128 装配剖视图规范！）
+            double hAng = (si % 2) == 0 ? 0.0 : 90.0;
+            HatchEnt ht = new HatchEnt(scaledLoops, "ANSI31", hatchSc, hAng);
+            ht.Color = Palette.ColorAt(8); // 工程细灰剖面线
+            ht.LineWeight = 15;
+            outEnts.Add(ht);
+        }
+
+        // 视图中心点划线
+        double pad = Math.Max(6.0, Math.Max(w2d, h2d) * 0.08);
+        LineEnt clV = new LineEnt(new P2(insertOrigin.X + w2d * 0.5, insertOrigin.Y - pad),
+                                  new P2(insertOrigin.X + w2d * 0.5, insertOrigin.Y + h2d + pad));
+        clV.LineType = "CENTER";
+        clV.Color = Palette.ColorAt(1);
+        outEnts.Add(clV);
+
+        // 真实毫米总体宽高工程尺寸标注
+        double dimOff = Math.Max(10.0, Math.Max(w2d, h2d) * 0.14);
+        double dimHgt = Math.Max(2.4, Math.Min(5.0, Math.Max(w2d, h2d) * 0.04));
+        DimEnt dW = DimEnt.Linear(
+            new P2(insertOrigin.X, insertOrigin.Y),
+            new P2(insertOrigin.X + w2d, insertOrigin.Y),
+            new P2(insertOrigin.X + w2d * 0.5, insertOrigin.Y - dimOff));
+        dW.H = dimHgt; dW.Arr = dimHgt * 0.8; dW.Exo = dimHgt * 0.3; dW.Exe = dimHgt * 0.5;
+        dW.LinearFactor = 1.0 / sc;
+        outEnts.Add(dW);
+
+        DimEnt dH = DimEnt.Linear(
+            new P2(insertOrigin.X + w2d, insertOrigin.Y),
+            new P2(insertOrigin.X + w2d, insertOrigin.Y + h2d),
+            new P2(insertOrigin.X + w2d + dimOff, insertOrigin.Y + h2d * 0.5));
+        dH.H = dimHgt; dH.Arr = dimHgt * 0.8; dH.Exo = dimHgt * 0.3; dH.Exe = dimHgt * 0.5;
+        dH.LinearFactor = 1.0 / sc;
+        outEnts.Add(dH);
+
+        // 剖视图标题标注（位于水平总宽尺寸线下方留足安全间距，避免与标注文字重叠）
+        string tag = (secName != null && secName != "") ? secName : "A-A";
+        double titleH = Math.Max(3.2, Math.Min(6.5, Math.Max(w2d, h2d) * 0.05));
+        TextEnt title = new TextEnt(
+            new P2(insertOrigin.X, insertOrigin.Y - dimOff - dimHgt * 2.6 - titleH),
+            titleH,
+            "SECTION " + tag + " (SCALE " + Geo.FmtPrec(sc, 2) + ")");
+        outEnts.Add(title);
+        return outEnts;
+    }
+}

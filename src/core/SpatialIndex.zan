@@ -1,0 +1,370 @@
+using System;
+
+// R 树节点：叶节点放图元，内部节点放子节点；Box 是全部内容的外包框。
+public class RNode {
+    public BBox Box;
+    public bool Leaf;
+    public List<RNode> Kids;
+    public List<Entity> Items;
+    public List<BBox> ItemBoxes;
+
+    public RNode(bool leaf) {
+        Leaf = leaf;
+        Box = new BBox();
+        Kids = new List<RNode>();
+        Items = new List<Entity>();
+        ItemBoxes = new List<BBox>();
+    }
+
+    public int Count() { return Leaf ? Items.Count : Kids.Count; }
+
+    public void Recompute() {
+        BBox b = new BBox();
+        if (Leaf) {
+            for (int i = 0; i < ItemBoxes.Count; i = i + 1) { b.AddBox(ItemBoxes[i]); }
+        } else {
+            for (int i = 0; i < Kids.Count; i = i + 1) { b.AddBox(Kids[i].Box); }
+        }
+        Box = b;
+    }
+}
+
+// 动态 R 树空间索引：按包围盒插入/删除/查询图元。
+// 每个图元以 Id 登记"入库时的包围盒"，几何变了之后仍能按旧框找到并删除。
+// 分裂策略：沿外包框较长的轴按中心排序后对半分（简单、稳定、查询效果接近二次分裂）。
+public class SpatialIndex {
+    RNode root;
+    Dictionary<int, BBox> indexed;
+    const int MaxEntries = 16;
+    const int MinEntries = 5;
+
+    public SpatialIndex() { Clear(); }
+
+    public void Clear() {
+        root = new RNode(true);
+        indexed = new Dictionary<int, BBox>();
+    }
+
+    static void QuickSortRange(List<int> ord, List<double> keys, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        double pivot = keys[ord[(lo + hi) / 2]];
+        while (i <= j) {
+            while (keys[ord[i]] < pivot) { i = i + 1; }
+            while (keys[ord[j]] > pivot) { j = j - 1; }
+            if (i <= j) {
+                int tmp = ord[i];
+                ord[i] = ord[j];
+                ord[j] = tmp;
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if (lo < j) { SpatialIndex.QuickSortRange(ord, keys, lo, j); }
+        if (i < hi) { SpatialIndex.QuickSortRange(ord, keys, i, hi); }
+    }
+
+    // Sort-Tile-Recursive (STR) 批量建树：O(N log N) 生成近零重叠的紧凑平衡 R 树。
+    public void BulkLoad(List<Entity> ents) {
+        Clear();
+        if (ents == null || ents.Count == 0) { return; }
+        List<Entity> items = new List<Entity>();
+        List<BBox> boxes = new List<BBox>();
+        List<double> xKeys = new List<double>();
+        List<double> yKeys = new List<double>();
+        List<int> ord = new List<int>();
+        for (int i = 0; i < ents.Count; i = i + 1) {
+            Entity e = ents[i];
+            if (indexed.ContainsKey(e.Id)) { continue; }
+            BBox b = SpatialIndex.KeyBox(e);
+            indexed.Add(e.Id, b);
+            ord.Add(items.Count);
+            items.Add(e);
+            boxes.Add(b);
+            xKeys.Add(b.MinX + b.MaxX);
+            yKeys.Add(b.MinY + b.MaxY);
+        }
+        int n = items.Count;
+        if (n == 0) { return; }
+        if (n <= SpatialIndex.MaxEntries) {
+            RNode leaf = new RNode(true);
+            for (int i = 0; i < n; i = i + 1) {
+                leaf.Items.Add(items[i]);
+                leaf.ItemBoxes.Add(boxes[i]);
+            }
+            leaf.Recompute();
+            root = leaf;
+            return;
+        }
+        int leafCount = (n + SpatialIndex.MaxEntries - 1) / SpatialIndex.MaxEntries;
+        int slices = (int)Math.Ceiling(Math.Sqrt((double)leafCount));
+        if (slices < 1) { slices = 1; }
+        int sliceLeaves = (leafCount + slices - 1) / slices;
+        int sliceCap = sliceLeaves * SpatialIndex.MaxEntries;
+        SpatialIndex.QuickSortRange(ord, xKeys, 0, n - 1);
+
+        List<RNode> level = new List<RNode>();
+        int sStart = 0;
+        while (sStart < n) {
+            int sEnd = sStart + sliceCap;
+            if (sEnd > n) { sEnd = n; }
+            SpatialIndex.QuickSortRange(ord, yKeys, sStart, sEnd - 1);
+            int p = sStart;
+            while (p < sEnd) {
+                int pEnd = p + SpatialIndex.MaxEntries;
+                if (pEnd > sEnd) { pEnd = sEnd; }
+                RNode leaf = new RNode(true);
+                for (int k = p; k < pEnd; k = k + 1) {
+                    int idx = ord[k];
+                    leaf.Items.Add(items[idx]);
+                    leaf.ItemBoxes.Add(boxes[idx]);
+                }
+                leaf.Recompute();
+                level.Add(leaf);
+                p = pEnd;
+            }
+            sStart = sEnd;
+        }
+
+        while (level.Count > 1) {
+            int m = level.Count;
+            if (m <= SpatialIndex.MaxEntries) {
+                RNode nr = new RNode(false);
+                for (int i = 0; i < m; i = i + 1) { nr.Kids.Add(level[i]); }
+                nr.Recompute();
+                root = nr;
+                return;
+            }
+            int nodeCount = (m + SpatialIndex.MaxEntries - 1) / SpatialIndex.MaxEntries;
+            int ns = (int)Math.Ceiling(Math.Sqrt((double)nodeCount));
+            if (ns < 1) { ns = 1; }
+            int nSliceNodes = (nodeCount + ns - 1) / ns;
+            int nSliceCap = nSliceNodes * SpatialIndex.MaxEntries;
+
+            List<int> nord = new List<int>();
+            List<double> nxKeys = new List<double>();
+            List<double> nyKeys = new List<double>();
+            for (int i = 0; i < m; i = i + 1) {
+                BBox nb = level[i].Box;
+                nord.Add(i);
+                nxKeys.Add(nb.MinX + nb.MaxX);
+                nyKeys.Add(nb.MinY + nb.MaxY);
+            }
+            SpatialIndex.QuickSortRange(nord, nxKeys, 0, m - 1);
+
+            List<RNode> nextLevel = new List<RNode>();
+            int nsStart = 0;
+            while (nsStart < m) {
+                int nsEnd = nsStart + nSliceCap;
+                if (nsEnd > m) { nsEnd = m; }
+                SpatialIndex.QuickSortRange(nord, nyKeys, nsStart, nsEnd - 1);
+                int p = nsStart;
+                while (p < nsEnd) {
+                    int pEnd = p + SpatialIndex.MaxEntries;
+                    if (pEnd > nsEnd) { pEnd = nsEnd; }
+                    RNode par = new RNode(false);
+                    for (int k = p; k < pEnd; k = k + 1) { par.Kids.Add(level[nord[k]]); }
+                    par.Recompute();
+                    nextLevel.Add(par);
+                    p = pEnd;
+                }
+                nsStart = nsEnd;
+            }
+            level = nextLevel;
+        }
+        root = level[0];
+    }
+
+    public int Count() { return indexed.Count; }
+    public BBox Bounds() { return root.Box; }
+    public bool Contains(Entity e) { return indexed.ContainsKey(e.Id); }
+
+    // 图元的入库框：空框按原点处的点处理，保证每个图元都可被删除。
+    static BBox KeyBox(Entity e) {
+        BBox b = e.Bounds();
+        if (b.Empty) { return BBox.FromCorners(0.0, 0.0, 0.0, 0.0); }
+        return b.Copy();
+    }
+
+    public void Insert(Entity e) {
+        if (indexed.ContainsKey(e.Id)) { Remove(e); }
+        BBox b = SpatialIndex.KeyBox(e);
+        indexed.Add(e.Id, b);
+        InsertItem(e, b);
+    }
+
+    void InsertItem(Entity e, BBox b) {
+        RNode split = InsertRec(root, e, b);
+        if (split != null) {
+            RNode nr = new RNode(false);
+            nr.Kids.Add(root);
+            nr.Kids.Add(split);
+            nr.Recompute();
+            root = nr;
+        }
+    }
+
+    RNode InsertRec(RNode n, Entity e, BBox b) {
+        n.Box.AddBox(b);
+        if (n.Leaf) {
+            n.Items.Add(e);
+            n.ItemBoxes.Add(b);
+            if (n.Items.Count > SpatialIndex.MaxEntries) { return Split(n); }
+            return null;
+        }
+        RNode best = n.Kids[0];
+        double bestGrow = 1e300;
+        double bestArea = 1e300;
+        for (int i = 0; i < n.Kids.Count; i = i + 1) {
+            RNode k = n.Kids[i];
+            double area = SpatialIndex.Area(k.Box);
+            double grow = SpatialIndex.AreaWith(k.Box, b) - area;
+            if (grow < bestGrow || (grow == bestGrow && area < bestArea)) {
+                best = k; bestGrow = grow; bestArea = area;
+            }
+        }
+        RNode s = InsertRec(best, e, b);
+        if (s != null) {
+            n.Kids.Add(s);
+            if (n.Kids.Count > SpatialIndex.MaxEntries) { return Split(n); }
+        }
+        return null;
+    }
+
+    // 把 n 对半分：n 保留前一半，返回装后一半的新节点。
+    RNode Split(RNode n) {
+        int cnt = n.Count();
+        bool alongX = n.Box.Width() >= n.Box.Height();
+        List<int> order = new List<int>();
+        List<double> keys = new List<double>();
+        for (int i = 0; i < cnt; i = i + 1) {
+            BBox b = n.Leaf ? n.ItemBoxes[i] : n.Kids[i].Box;
+            order.Add(i);
+            keys.Add(alongX ? b.MinX + b.MaxX : b.MinY + b.MaxY);
+        }
+        // 插入排序：节点最多 17 项
+        for (int i = 1; i < cnt; i = i + 1) {
+            int oi = order[i];
+            double k = keys[oi];
+            int j = i - 1;
+            while (j >= 0 && keys[order[j]] > k) { order[j + 1] = order[j]; j = j - 1; }
+            order[j + 1] = oi;
+        }
+        RNode sib = new RNode(n.Leaf);
+        int half = cnt / 2;
+        if (n.Leaf) {
+            List<Entity> items = new List<Entity>();
+            List<BBox> boxes = new List<BBox>();
+            for (int i = 0; i < cnt; i = i + 1) {
+                int src = order[i];
+                if (i < half) { items.Add(n.Items[src]); boxes.Add(n.ItemBoxes[src]); }
+                else { sib.Items.Add(n.Items[src]); sib.ItemBoxes.Add(n.ItemBoxes[src]); }
+            }
+            n.Items = items;
+            n.ItemBoxes = boxes;
+        } else {
+            List<RNode> kids = new List<RNode>();
+            for (int i = 0; i < cnt; i = i + 1) {
+                RNode kd = n.Kids[order[i]];
+                if (i < half) { kids.Add(kd); } else { sib.Kids.Add(kd); }
+            }
+            n.Kids = kids;
+        }
+        n.Recompute();
+        sib.Recompute();
+        return sib;
+    }
+
+    public bool Remove(Entity e) {
+        if (!indexed.ContainsKey(e.Id)) { return false; }
+        BBox b = indexed[e.Id];
+        indexed.Remove(e.Id);
+        List<Entity> orphans = new List<Entity>();
+        List<BBox> orphanBoxes = new List<BBox>();
+        bool ok = RemoveRec(root, e.Id, b, orphans, orphanBoxes);
+        if (!root.Leaf && root.Kids.Count == 1) { root = root.Kids[0]; }
+        if (!root.Leaf && root.Kids.Count == 0) { root = new RNode(true); }
+        for (int i = 0; i < orphans.Count; i = i + 1) { InsertItem(orphans[i], orphanBoxes[i]); }
+        return ok;
+    }
+
+    bool RemoveRec(RNode n, int id, BBox b, List<Entity> orphans, List<BBox> orphanBoxes) {
+        if (n.Leaf) {
+            for (int i = 0; i < n.Items.Count; i = i + 1) {
+                if (n.Items[i].Id == id) {
+                    n.Items.RemoveAt(i);
+                    n.ItemBoxes.RemoveAt(i);
+                    n.Recompute();
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (int i = 0; i < n.Kids.Count; i = i + 1) {
+            RNode k = n.Kids[i];
+            if (!SpatialIndex.Encloses(k.Box, b)) { continue; }
+            if (RemoveRec(k, id, b, orphans, orphanBoxes)) {
+                if (k.Count() < SpatialIndex.MinEntries) {
+                    n.Kids.RemoveAt(i);
+                    SpatialIndex.Collect(k, orphans, orphanBoxes);
+                }
+                n.Recompute();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void Collect(RNode n, List<Entity> items, List<BBox> boxes) {
+        if (n.Leaf) {
+            for (int i = 0; i < n.Items.Count; i = i + 1) { items.Add(n.Items[i]); boxes.Add(n.ItemBoxes[i]); }
+            return;
+        }
+        for (int i = 0; i < n.Kids.Count; i = i + 1) { SpatialIndex.Collect(n.Kids[i], items, boxes); }
+    }
+
+    // 包围盒与 r 相交的全部图元（不做可见性过滤）。
+    public void Search(BBox r, List<Entity> outp) {
+        if (r.Empty) { return; }
+        SearchRec(root, r, outp);
+    }
+
+    void SearchRec(RNode n, BBox r, List<Entity> outp) {
+        if (n.Box.Empty || !n.Box.Overlaps(r)) { return; }
+        if (n.Leaf) {
+            for (int i = 0; i < n.Items.Count; i = i + 1) {
+                if (n.ItemBoxes[i].Overlaps(r)) { outp.Add(n.Items[i]); }
+            }
+            return;
+        }
+        for (int i = 0; i < n.Kids.Count; i = i + 1) { SearchRec(n.Kids[i], r, outp); }
+    }
+
+    // 树高（测试与诊断用）。
+    public int Height() {
+        int h = 1;
+        RNode n = root;
+        while (!n.Leaf) { n = n.Kids[0]; h = h + 1; }
+        return h;
+    }
+
+    static bool Encloses(BBox outer, BBox inner) {
+        if (outer.Empty) { return false; }
+        return inner.MinX >= outer.MinX && inner.MaxX <= outer.MaxX && inner.MinY >= outer.MinY && inner.MaxY <= outer.MaxY;
+    }
+
+    static double Area(BBox b) {
+        if (b.Empty) { return 0.0; }
+        return (b.MaxX - b.MinX) * (b.MaxY - b.MinY);
+    }
+
+    static double AreaWith(BBox a, BBox b) {
+        if (a.Empty) { return SpatialIndex.Area(b); }
+        double x0 = a.MinX < b.MinX ? a.MinX : b.MinX;
+        double y0 = a.MinY < b.MinY ? a.MinY : b.MinY;
+        double x1 = a.MaxX > b.MaxX ? a.MaxX : b.MaxX;
+        double y1 = a.MaxY > b.MaxY ? a.MaxY : b.MaxY;
+        return (x1 - x0) * (y1 - y0);
+    }
+}

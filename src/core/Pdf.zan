@@ -1,0 +1,1140 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.IO.Compression;
+
+// 矢量 PDF 写出器（PDF 1.4）。坐标单位毫米，原点在页面左下角。
+// 文字：ASCII 与 Latin-1 用标准 Helvetica（WinAnsi）；其余字符用 Adobe 标准 CJK 字体
+// （STSong-Light / MSung-Light / HeiseiMin-W3 / HYSMyeongJo-Medium，UCS-2 编码，不嵌入）——
+// Acrobat、Chrome、macOS 预览等阅读器都自带替代字体，文档小且文字可检索。
+public class PdfOut {
+    List<string> pages;          // 每页的内容流（未压缩文本）
+    List<double> pageW;
+    List<double> pageH;
+    StringBuilder cur;
+    // 当前图形状态（避免重复输出）
+    int strokeRgb = -1;
+    int fillRgb = -1;
+    double lineW = -1.0;
+    string dash = "?";
+    public string Title = "";
+    public bool Compress = true;
+    public string CjkFont = "GB";   // GB / CNS / JP / KR：没有假名、谚文时使用的 CJK 字体
+    public string DefaultTtfAlias = "";
+    List<TtfFont> ttfFonts;
+    Dictionary<string, int> ttfByAlias;
+    List<int> imgWidths;
+    List<int> imgHeights;
+    List<byte[]> imgRgbs;
+    const double Pt = 2.834645669;  // 1 mm = 2.8346 pt
+
+    public PdfOut() {
+        pages = new List<string>();
+        pageW = new List<double>();
+        pageH = new List<double>();
+        ttfFonts = new List<TtfFont>();
+        ttfByAlias = new Dictionary<string, int>();
+        imgWidths = new List<int>();
+        imgHeights = new List<int>();
+        imgRgbs = new List<byte[]>();
+    }
+
+    public int EmbeddedFontCount() { return ttfFonts.Count; }
+
+    public bool RegisterTtf(string alias, string path) {
+        if (path == null || path == "" || !File.Exists(path)) { return false; }
+        byte[] data = null;
+        try { data = File.ReadAllBytes(path); }
+        catch (Exception) { return false; }
+        return RegisterTtfBytes(alias, "", data);
+    }
+
+    public bool RegisterTtfBytes(string alias, string psName, byte[] data) {
+        if (alias == null || alias.Trim() == "" || data == null || data.Length < 12) { return false; }
+        string key = alias.Trim().ToLower();
+        if (ttfByAlias.ContainsKey(key)) { return true; }
+        TtfFont tf = TtfFont.Parse(data, psName);
+        if (tf == null) { return false; }
+        ttfByAlias.Add(key, ttfFonts.Count);
+        ttfFonts.Add(tf);
+        return true;
+    }
+
+    public TtfFont FindTtf(string alias) {
+        if (alias == null || alias.Trim() == "") { return null; }
+        string key = alias.Trim().ToLower();
+        int idx = -1;
+        if (ttfByAlias.TryGetValue(key, out idx) && idx >= 0 && idx < ttfFonts.Count) {
+            return ttfFonts[idx];
+        }
+        return null;
+    }
+
+    int FindTtfIndex(string alias) {
+        if (alias == null || alias.Trim() == "") { return -1; }
+        string key = alias.Trim().ToLower();
+        int idx = -1;
+        if (ttfByAlias.TryGetValue(key, out idx)) { return idx; }
+        return -1;
+    }
+
+    public int PageCount() { return pages.Count; }
+
+    public void BeginPage(double wmm, double hmm) {
+        cur = new StringBuilder();
+        pageW.Add(wmm);
+        pageH.Add(hmm);
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+        cur.Append("1 J 1 j\n");   // 圆头、圆角
+    }
+
+    public void EndPage() {
+        pages.Add(cur.ToString());
+        cur = null;
+    }
+
+    // ---- 数字格式：定点、点号小数，与区域设置无关 ----
+    public static string N(double v) {
+        double r = Math.Round(v * 1000.0) / 1000.0;
+        if (Math.Abs(r) < 0.0005) { return "0"; }
+        bool neg = r < 0.0;
+        double a = Math.Abs(r);
+        long whole = (long)Math.Floor(a);
+        long frac = (long)Math.Round((a - (double)whole) * 1000.0);
+        if (frac >= 1000) { whole = whole + 1; frac = frac - 1000; }
+        string s = Convert.ToString(whole);
+        if (frac > 0) {
+            string f = Convert.ToString(frac);
+            while (f.Length < 3) { f = "0" + f; }
+            while (f.EndsWith("0")) { f = f.Substring(0, f.Length - 1); }
+            s = s + "." + f;
+        }
+        return neg ? "-" + s : s;
+    }
+
+    static string Rgb(int c) {
+        return PdfOut.N((double)Palette.R(c) / 255.0) + " " + PdfOut.N((double)Palette.G(c) / 255.0) + " " + PdfOut.N((double)Palette.B(c) / 255.0);
+    }
+
+    // 线宽（mm）、颜色、虚线（mm，null/空 = 实线）。
+    public void SetStroke(int rgb, double widthMm, List<double> dashMm) {
+        if (rgb != strokeRgb) { cur.Append(PdfOut.Rgb(rgb) + " RG\n"); strokeRgb = rgb; }
+        if (Math.Abs(widthMm - lineW) > 1e-9) { cur.Append(PdfOut.N(widthMm * PdfOut.Pt) + " w\n"); lineW = widthMm; }
+        string d = "[] 0 d";
+        if (dashMm != null && dashMm.Count > 0) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[");
+            for (int i = 0; i < dashMm.Count; i = i + 1) {
+                if (i > 0) { sb.Append(" "); }
+                double v = Math.Abs(dashMm[i]) * PdfOut.Pt;
+                if (dashMm[i] == 0.0) { v = 0.0; }
+                sb.Append(PdfOut.N(v));
+            }
+            sb.Append("] 0 d");
+            d = sb.ToString();
+        }
+        if (d != dash) { cur.Append(d + "\n"); dash = d; }
+    }
+
+    public void SetFill(int rgb) {
+        if (rgb != fillRgb) { cur.Append(PdfOut.Rgb(rgb) + " rg\n"); fillRgb = rgb; }
+    }
+
+    // 折线（平铺 xy，mm）。
+    public void Polyline(List<double> xy) {
+        if (xy.Count < 4) { return; }
+        cur.Append(PdfOut.N(xy[0] * PdfOut.Pt) + " " + PdfOut.N(xy[1] * PdfOut.Pt) + " m");
+        for (int i = 2; i + 1 < xy.Count; i = i + 2) {
+            cur.Append(" " + PdfOut.N(xy[i] * PdfOut.Pt) + " " + PdfOut.N(xy[i + 1] * PdfOut.Pt) + " l");
+        }
+        cur.Append(" S\n");
+    }
+
+    public void Line(double x0, double y0, double x1, double y1) {
+        cur.Append(PdfOut.N(x0 * PdfOut.Pt) + " " + PdfOut.N(y0 * PdfOut.Pt) + " m " + PdfOut.N(x1 * PdfOut.Pt) + " " + PdfOut.N(y1 * PdfOut.Pt) + " l S\n");
+    }
+
+    public void Rect(double x, double y, double w, double h) {
+        cur.Append(PdfOut.N(x * PdfOut.Pt) + " " + PdfOut.N(y * PdfOut.Pt) + " " + PdfOut.N(w * PdfOut.Pt) + " " + PdfOut.N(h * PdfOut.Pt) + " re S\n");
+    }
+
+    // 奇偶规则填充若干闭合环（每环平铺 xy，mm）。
+    public void FillLoops(List<List<double>> loops) {
+        for (int i = 0; i < loops.Count; i = i + 1) {
+            List<double> xy = loops[i];
+            if (xy.Count < 6) { continue; }
+            cur.Append(PdfOut.N(xy[0] * PdfOut.Pt) + " " + PdfOut.N(xy[1] * PdfOut.Pt) + " m");
+            for (int k = 2; k + 1 < xy.Count; k = k + 2) {
+                cur.Append(" " + PdfOut.N(xy[k] * PdfOut.Pt) + " " + PdfOut.N(xy[k + 1] * PdfOut.Pt) + " l");
+            }
+            cur.Append(" h\n");
+        }
+        cur.Append("f*\n");
+    }
+
+    // 后续内容裁剪到矩形内，直到 PopClip。
+    public void PushClip(double x, double y, double w, double h) {
+        cur.Append("q " + PdfOut.N(x * PdfOut.Pt) + " " + PdfOut.N(y * PdfOut.Pt) + " " + PdfOut.N(w * PdfOut.Pt) + " " + PdfOut.N(h * PdfOut.Pt) + " re W n\n");
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+    }
+
+    // 后续内容裁剪到多边形内，直到 PopClip。
+    public void PushClipPoly(List<double> xy) {
+        if (xy == null || xy.Count < 6) { return; }
+        cur.Append("q " + PdfOut.N(xy[0] * PdfOut.Pt) + " " + PdfOut.N(xy[1] * PdfOut.Pt) + " m");
+        for (int i = 2; i + 1 < xy.Count; i = i + 2) {
+            cur.Append(" " + PdfOut.N(xy[i] * PdfOut.Pt) + " " + PdfOut.N(xy[i + 1] * PdfOut.Pt) + " l");
+        }
+        cur.Append(" h W n\n");
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+    }
+
+    public void PopClip() {
+        cur.Append("Q\n");
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+    }
+
+    // 围绕纸张点 (cxMm, cyMm) 逆时针旋转 deg 度，直到 PopClip。
+    public void PushRotate(double cxMm, double cyMm, double deg) {
+        double r = Geo.Rad(deg);
+        double cs = Math.Cos(r);
+        double sn = Math.Sin(r);
+        double cx = cxMm * PdfOut.Pt;
+        double cy = cyMm * PdfOut.Pt;
+        double tx = cx - cs * cx + sn * cy;
+        double ty = cy - sn * cx - cs * cy;
+        cur.Append("q " + PdfOut.N(cs) + " " + PdfOut.N(sn) + " " + PdfOut.N(-sn) + " " + PdfOut.N(cs)
+            + " " + PdfOut.N(tx) + " " + PdfOut.N(ty) + " cm\n");
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+    }
+
+    public void Image(double xMm, double yMm, double wMm, double hMm, double rotDeg, byte[] rgb24, int pxW, int pxH) {
+        if (rgb24 == null || pxW <= 0 || pxH <= 0 || wMm <= 0.0 || hMm <= 0.0) { return; }
+        if (rgb24.Length < pxW * pxH * 3) { return; }
+        imgWidths.Add(pxW);
+        imgHeights.Add(pxH);
+        imgRgbs.Add(rgb24);
+        string imName = "/Im" + Convert.ToString(imgWidths.Count);
+        double r = rotDeg * Math.PI / 180.0;
+        double ca = Math.Cos(r);
+        double sa = Math.Sin(r);
+        double wp = wMm * PdfOut.Pt;
+        double hp = hMm * PdfOut.Pt;
+        cur.Append("q " + PdfOut.N(wp * ca) + " " + PdfOut.N(wp * sa) + " "
+                   + PdfOut.N(-hp * sa) + " " + PdfOut.N(hp * ca) + " "
+                   + PdfOut.N(xMm * PdfOut.Pt) + " " + PdfOut.N(yMm * PdfOut.Pt)
+                   + " cm " + imName + " Do Q\n");
+        strokeRgb = -1; fillRgb = -1; lineW = -1.0; dash = "?";
+    }
+
+    // ---- 文字 ----
+
+    // 字高（mm，大写字母高度）对应的字号：Helvetica 大写高 0.718 em。
+    public static double FontSizePt(double hMm) { return hMm * PdfOut.Pt / 0.718; }
+
+    // Helvetica 字宽（1/1000 em），32..126；其余 Latin-1 取平均值。
+    static string HelvWidths = "278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584";
+    static List<int> helv;
+
+    static int HelvWidth(int cp) {
+        if (PdfOut.helv == null) {
+            PdfOut.helv = new List<int>();
+            List<string> parts = PdfOut.HelvWidths.Split(",");
+            for (int i = 0; i < parts.Count; i = i + 1) { PdfOut.helv.Add(Convert.ToInt32(parts[i])); }
+        }
+        if (cp >= 32 && cp <= 126) { return PdfOut.helv[cp - 32]; }
+        return 556;
+    }
+
+    // 文字：(x,y) 为基线左端（mm），hMm 字高，rotDeg 逆时针。
+    public void Text(double x, double y, double hMm, double rotDeg, string text, int rgb) {
+        TextWithStyle(x, y, hMm, rotDeg, text, rgb, DefaultTtfAlias);
+    }
+
+    // 带样式/字体别名的文字输出：若对应 TTF 已注册且包含字符则用 /FTn (Type0 Identity-H) 嵌入输出，否则回落到 Helvetica / Adobe CJK。
+    public void TextWithStyle(double x, double y, double hMm, double rotDeg, string text, int rgb, string fontAlias) {
+        if (text == "") { return; }
+        string alias = fontAlias != null && fontAlias != "" ? fontAlias : DefaultTtfAlias;
+        int ttfIdx = FindTtfIndex(alias);
+        if (ttfIdx < 0 && DefaultTtfAlias != "" && alias != DefaultTtfAlias) {
+            ttfIdx = FindTtfIndex(DefaultTtfAlias);
+        }
+        TtfFont tf = ttfIdx >= 0 ? ttfFonts[ttfIdx] : null;
+        List<int> cps = PdfOut.CodePoints(text);
+        string cjk = PdfOut.PickCjk(cps, CjkFont);
+        double size = PdfOut.FontSizePt(hMm);
+        double ttfSize = tf != null ? PdfOut.TtfFontSizePt(tf, hMm) : size;
+        double r = Geo.Rad(rotDeg);
+        double c = Math.Cos(r);
+        double s = Math.Sin(r);
+        SetFill(rgb);
+        cur.Append("BT\n");
+        double adv = 0.0;     // 已前进的长度（pt）
+        int i = 0;
+        while (i < cps.Count) {
+            int gid0 = tf != null ? tf.GlyphId(cps[i]) : 0;
+            if (tf != null && gid0 > 0) {
+                int j = i;
+                while (j < cps.Count && tf.GlyphId(cps[j]) > 0) { j = j + 1; }
+                double ox = x * PdfOut.Pt + c * adv;
+                double oy = y * PdfOut.Pt + s * adv;
+                string font = "/FT" + Convert.ToString(ttfIdx + 1);
+                cur.Append(font + " " + PdfOut.N(ttfSize) + " Tf " + PdfOut.N(c) + " " + PdfOut.N(s) + " " + PdfOut.N(-s) + " " + PdfOut.N(c) + " "
+                           + PdfOut.N(ox) + " " + PdfOut.N(oy) + " Tm <");
+                double w = 0.0;
+                for (int k = i; k < j; k = k + 1) {
+                    int cp = cps[k];
+                    int gid = tf.GlyphId(cp);
+                    tf.MarkUsed(gid, cp);
+                    cur.Append(PdfOut.Hex4(gid));
+                    w = w + (double)tf.Width1000(gid);
+                }
+                cur.Append("> Tj\n");
+                adv = adv + w / 1000.0 * ttfSize;
+                i = j;
+                continue;
+            }
+            bool latin = cps[i] <= 0xFF;
+            int j2 = i;
+            while (j2 < cps.Count && (cps[j2] <= 0xFF) == latin && (tf == null || tf.GlyphId(cps[j2]) == 0)) { j2 = j2 + 1; }
+            double ox2 = x * PdfOut.Pt + c * adv;
+            double oy2 = y * PdfOut.Pt + s * adv;
+            string font2 = latin ? "/F1" : "/F" + cjk;
+            cur.Append(font2 + " " + PdfOut.N(size) + " Tf " + PdfOut.N(c) + " " + PdfOut.N(s) + " " + PdfOut.N(-s) + " " + PdfOut.N(c) + " "
+                       + PdfOut.N(ox2) + " " + PdfOut.N(oy2) + " Tm ");
+            double w2 = 0.0;
+            if (latin) {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("(");
+                for (int k = i; k < j2; k = k + 1) {
+                    int cp = cps[k];
+                    w2 = w2 + (double)PdfOut.HelvWidth(cp);
+                    if (cp == 40 || cp == 41 || cp == 92) { sb.Append("\\"); sb.Append(DxfText.FromCodePoint(cp)); }
+                    else if (cp < 32 || cp > 126) { sb.Append("\\" + PdfOut.Octal(cp)); }
+                    else { sb.Append(DxfText.FromCodePoint(cp)); }
+                }
+                sb.Append(") Tj\n");
+                cur.Append(sb.ToString());
+            } else {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("<");
+                for (int k = i; k < j2; k = k + 1) {
+                    int cp = cps[k];
+                    if (cp > 0xFFFF) { cp = 0x3013; }   // 超出 BMP：用替代符
+                    sb.Append(PdfOut.Hex4(cp));
+                    w2 = w2 + 1000.0;
+                }
+                sb.Append("> Tj\n");
+                cur.Append(sb.ToString());
+            }
+            adv = adv + w2 / 1000.0 * size;
+            i = j2;
+        }
+        cur.Append("ET\n");
+    }
+
+    public static double TtfFontSizePt(TtfFont tf, double hMm) {
+        double cap = tf != null && tf.CapHeight1000 > 300 ? (double)tf.CapHeight1000 / 1000.0 : 0.718;
+        return hMm * PdfOut.Pt / cap;
+    }
+
+    // 文字宽度（mm），与 Text 的排布一致。
+    public static double TextWidthMm(string text, double hMm) {
+        List<int> cps = PdfOut.CodePoints(text);
+        double w = 0.0;
+        for (int i = 0; i < cps.Count; i = i + 1) { w = w + (cps[i] <= 0xFF ? (double)PdfOut.HelvWidth(cps[i]) : 1000.0); }
+        return w / 1000.0 * PdfOut.FontSizePt(hMm) / PdfOut.Pt;
+    }
+
+    // 整串里有假名用日文、有谚文用韩文，否则用 fallback（按界面语言选的简/繁中文等）。
+    static string PickCjk(List<int> cps, string fallback) {
+        for (int i = 0; i < cps.Count; i = i + 1) {
+            int c = cps[i];
+            if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)) { return "JP"; }
+            if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) { return "KR"; }
+        }
+        return fallback;
+    }
+
+    public static List<int> CodePoints(string s) {
+        List<int> outp = new List<int>();
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            int b = s[i];
+            if (b < 0x80) { outp.Add(b); i = i + 1; }
+            else if (b >= 0xF0 && i + 3 < n) { outp.Add(((b & 7) << 18) | ((s[i + 1] & 63) << 12) | ((s[i + 2] & 63) << 6) | (s[i + 3] & 63)); i = i + 4; }
+            else if (b >= 0xE0 && i + 2 < n) { outp.Add(((b & 15) << 12) | ((s[i + 1] & 63) << 6) | (s[i + 2] & 63)); i = i + 3; }
+            else if (b >= 0xC0 && i + 1 < n) { outp.Add(((b & 31) << 6) | (s[i + 1] & 63)); i = i + 2; }
+            else { i = i + 1; }
+        }
+        return outp;
+    }
+
+    static string Hex4(int v) {
+        string d = "0123456789ABCDEF";
+        return d.Substring((v >> 12) & 15, 1) + d.Substring((v >> 8) & 15, 1) + d.Substring((v >> 4) & 15, 1) + d.Substring(v & 15, 1);
+    }
+
+    static string Octal(int v) {
+        return Convert.ToString((v >> 6) & 7) + Convert.ToString((v >> 3) & 7) + Convert.ToString(v & 7);
+    }
+
+    // ---- 写文件 ----
+
+    // 写到 path（临时文件写完、检查后替换）。返回 "" 或错误键。
+    public string Save(string path) {
+        string tmp = SafeFile.TempPath(path);
+        try {
+            Document.EnsureParentDir(path);
+            byte[] data = Build();
+            File.WriteAllBytes(tmp, data);
+            byte[] back = File.ReadAllBytes(tmp);
+            if (back.Length != data.Length) {
+                SafeFile.DeleteQuiet(tmp);
+                return "Save verification failed";
+            }
+            SafeFile.Replace(tmp, path);
+        } catch (Exception) {
+            SafeFile.DeleteQuiet(tmp);
+            return "Cannot write file";
+        }
+        return "";
+    }
+
+    // 对象编号：1 目录，2 页树，3 信息，4 Helvetica，5..8 四种 CJK 字体（Type0），9..12 其后代字体；
+    // 13..13+5*ttfCount-1 为嵌入 TTF 字体组（每字体 5 个对象：Type0 / CIDFontType2 / FontDescriptor / FontFile2 / ToUnicode）；
+    // 之后每页 2 个对象（Page / Contents）。
+    public byte[] Build() {
+        PdfBin bin = new PdfBin();
+        List<long> offsets = new List<long>();
+        int ttfBase = 13;
+        int imgBase = ttfBase + ttfFonts.Count * 5;
+        int pageObj0 = imgBase + imgWidths.Count;
+        int nObj = pageObj0 + pages.Count * 2;
+        for (int i = 0; i < nObj; i = i + 1) { offsets.Add(0); }
+        bin.Ascii("%PDF-1.4\n%âãÏÓ\n");
+
+        offsets[1] = bin.Length();
+        bin.Ascii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        offsets[2] = bin.Length();
+        StringBuilder kids = new StringBuilder();
+        for (int p = 0; p < pages.Count; p = p + 1) { kids.Append(Convert.ToString(pageObj0 + p * 2) + " 0 R "); }
+        bin.Ascii("2 0 obj\n<< /Type /Pages /Kids [" + kids.ToString() + "] /Count " + Convert.ToString(pages.Count) + " >>\nendobj\n");
+
+        offsets[3] = bin.Length();
+        bin.Ascii("3 0 obj\n<< /Producer (ZanCAD) /Title <FEFF" + PdfOut.Utf16Hex(Title) + "> >>\nendobj\n");
+
+        offsets[4] = bin.Length();
+        bin.Ascii("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
+
+        string[] names = new string[] { "STSong-Light", "MSung-Light", "HeiseiMin-W3", "HYSMyeongJo-Medium" };
+        string[] cmaps = new string[] { "UniGB-UCS2-H", "UniCNS-UCS2-H", "UniJIS-UCS2-H", "UniKS-UCS2-H" };
+        string[] orders = new string[] { "GB1", "CNS1", "Japan1", "Korea1" };
+        string[] supps = new string[] { "2", "0", "2", "1" };
+        for (int f = 0; f < 4; f = f + 1) {
+            offsets[5 + f] = bin.Length();
+            bin.Ascii(Convert.ToString(5 + f) + " 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /" + names[f] + " /Encoding /" + cmaps[f]
+                      + " /DescendantFonts [" + Convert.ToString(9 + f) + " 0 R] >>\nendobj\n");
+        }
+        for (int f = 0; f < 4; f = f + 1) {
+            offsets[9 + f] = bin.Length();
+            bin.Ascii(Convert.ToString(9 + f) + " 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /" + names[f]
+                      + " /CIDSystemInfo << /Registry (Adobe) /Ordering (" + orders[f] + ") /Supplement " + supps[f] + " >>"
+                      + " /FontDescriptor << /Type /FontDescriptor /FontName /" + names[f]
+                      + " /Flags 6 /FontBBox [-200 -300 1200 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80 >>"
+                      + " /DW 1000 >>\nendobj\n");
+        }
+
+        StringBuilder fontRes = new StringBuilder();
+        fontRes.Append("/F1 4 0 R /FGB 5 0 R /FCNS 6 0 R /FJP 7 0 R /FKR 8 0 R");
+        for (int ti = 0; ti < ttfFonts.Count; ti = ti + 1) {
+            TtfFont tf = ttfFonts[ti];
+            int type0Obj = ttfBase + ti * 5;
+            int cidObj = type0Obj + 1;
+            int fdObj = type0Obj + 2;
+            int ff2Obj = type0Obj + 3;
+            int toUniObj = type0Obj + 4;
+            fontRes.Append(" /FT" + Convert.ToString(ti + 1) + " " + Convert.ToString(type0Obj) + " 0 R");
+
+            byte[] ttfRaw = tf.BuildSubset();
+            string baseFontName = (ttfRaw.Length < tf.RawData.Length) ? ("ZANCAD+" + tf.PdfName) : tf.PdfName;
+
+            offsets[type0Obj] = bin.Length();
+            bin.Ascii(Convert.ToString(type0Obj) + " 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /" + baseFontName
+                      + " /Encoding /Identity-H /DescendantFonts [" + Convert.ToString(cidObj) + " 0 R]"
+                      + " /ToUnicode " + Convert.ToString(toUniObj) + " 0 R >>\nendobj\n");
+
+            offsets[cidObj] = bin.Length();
+            bin.Ascii(Convert.ToString(cidObj) + " 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /" + baseFontName
+                      + " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+                      + " /FontDescriptor " + Convert.ToString(fdObj) + " 0 R /DW 1000 /W [" + tf.WidthArrayText()
+                      + "] /CIDToGIDMap /Identity >>\nendobj\n");
+
+            offsets[fdObj] = bin.Length();
+            bin.Ascii(Convert.ToString(fdObj) + " 0 obj\n<< /Type /FontDescriptor /FontName /" + baseFontName
+                      + " /Flags 32 /FontBBox [" + Convert.ToString(tf.XMin1000) + " " + Convert.ToString(tf.YMin1000) + " "
+                      + Convert.ToString(tf.XMax1000) + " " + Convert.ToString(tf.YMax1000) + "]"
+                      + " /ItalicAngle 0 /Ascent " + Convert.ToString(tf.Ascent1000) + " /Descent " + Convert.ToString(tf.Descent1000)
+                      + " /CapHeight " + Convert.ToString(tf.CapHeight1000) + " /StemV 80"
+                      + " /FontFile2 " + Convert.ToString(ff2Obj) + " 0 R >>\nendobj\n");
+
+            offsets[ff2Obj] = bin.Length();
+            byte[] ttfBody = ttfRaw;
+            string ttfFilter = "";
+            if (Compress) {
+                ttfBody = Deflate.ZlibCompress(ttfRaw, 6);
+                ttfFilter = " /Filter /FlateDecode";
+            }
+            bin.Ascii(Convert.ToString(ff2Obj) + " 0 obj\n<< /Length " + Convert.ToString(ttfBody.Length)
+                      + " /Length1 " + Convert.ToString(ttfRaw.Length) + ttfFilter + " >>\nstream\n");
+            bin.Bytes(ttfBody);
+            bin.Ascii("\nendstream\nendobj\n");
+
+            offsets[toUniObj] = bin.Length();
+            byte[] tuRaw = Encoding.GetBytes(tf.ToUnicodeCMap());
+            byte[] tuBody = tuRaw;
+            string tuFilter = "";
+            if (Compress) {
+                tuBody = Deflate.ZlibCompress(tuRaw, 6);
+                tuFilter = " /Filter /FlateDecode";
+            }
+            bin.Ascii(Convert.ToString(toUniObj) + " 0 obj\n<< /Length " + Convert.ToString(tuBody.Length) + tuFilter + " >>\nstream\n");
+            bin.Bytes(tuBody);
+            bin.Ascii("\nendstream\nendobj\n");
+        }
+
+        StringBuilder xobjRes = new StringBuilder();
+        for (int ii = 0; ii < imgWidths.Count; ii = ii + 1) {
+            int imObj = imgBase + ii;
+            xobjRes.Append(" /Im" + Convert.ToString(ii + 1) + " " + Convert.ToString(imObj) + " 0 R");
+            offsets[imObj] = bin.Length();
+            byte[] rgbRaw = imgRgbs[ii];
+            byte[] rgbBody = rgbRaw;
+            string imFilter = "";
+            if (Compress) {
+                rgbBody = Deflate.ZlibCompress(rgbRaw, 6);
+                imFilter = " /Filter /FlateDecode";
+            }
+            bin.Ascii(Convert.ToString(imObj) + " 0 obj\n<< /Type /XObject /Subtype /Image /Width "
+                      + Convert.ToString(imgWidths[ii]) + " /Height " + Convert.ToString(imgHeights[ii])
+                      + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length " + Convert.ToString(rgbBody.Length)
+                      + imFilter + " >>\nstream\n");
+            bin.Bytes(rgbBody);
+            bin.Ascii("\nendstream\nendobj\n");
+        }
+
+        string xobjEntry = imgWidths.Count > 0 ? " /XObject <<" + xobjRes.ToString() + " >>" : "";
+        string res = "<< /Font << " + fontRes.ToString() + " >>" + xobjEntry + " >>";
+        for (int p = 0; p < pages.Count; p = p + 1) {
+            int po = pageObj0 + p * 2;
+            offsets[po] = bin.Length();
+            bin.Ascii(Convert.ToString(po) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + PdfOut.N(pageW[p] * PdfOut.Pt) + " "
+                      + PdfOut.N(pageH[p] * PdfOut.Pt) + "] /Resources " + res + " /Contents " + Convert.ToString(po + 1) + " 0 R >>\nendobj\n");
+            offsets[po + 1] = bin.Length();
+            byte[] raw = Encoding.GetBytes(pages[p]);
+            byte[] body = raw;
+            string filter = "";
+            if (Compress) {
+                body = Deflate.ZlibCompress(raw, 6);
+                filter = " /Filter /FlateDecode";
+            }
+            bin.Ascii(Convert.ToString(po + 1) + " 0 obj\n<< /Length " + Convert.ToString(body.Length) + filter + " >>\nstream\n");
+            bin.Bytes(body);
+            bin.Ascii("\nendstream\nendobj\n");
+        }
+        long xref = bin.Length();
+        StringBuilder x = new StringBuilder();
+        x.Append("xref\n0 " + Convert.ToString(nObj) + "\n0000000000 65535 f \n");
+        for (int i = 1; i < nObj; i = i + 1) {
+            string o = Convert.ToString(offsets[i]);
+            while (o.Length < 10) { o = "0" + o; }
+            x.Append(o + " 00000 n \n");
+        }
+        x.Append("trailer\n<< /Size " + Convert.ToString(nObj) + " /Root 1 0 R /Info 3 0 R >>\nstartxref\n" + Convert.ToString(xref) + "\n%%EOF\n");
+        bin.Ascii(x.ToString());
+        return bin.ToArray();
+    }
+
+    static string Utf16Hex(string s) {
+        List<int> cps = PdfOut.CodePoints(s);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < cps.Count; i = i + 1) {
+            int c = cps[i];
+            if (c > 0xFFFF) {
+                int v = c - 0x10000;
+                sb.Append(PdfOut.Hex4(0xD800 + (v >> 10)));
+                sb.Append(PdfOut.Hex4(0xDC00 + (v & 0x3FF)));
+            } else {
+                sb.Append(PdfOut.Hex4(c));
+            }
+        }
+        return sb.ToString();
+    }
+}
+
+// 二进制拼接缓冲：记录偏移，最后一次性合并。
+public class PdfBin {
+    List<byte[]> parts;
+    long length;
+
+    public PdfBin() { parts = new List<byte[]>(); length = 0; }
+
+    public long Length() { return length; }
+
+    // 头部的二进制注释行用 â 等字符，按 Latin-1 写成单字节；其余内容都是 ASCII。
+    public void Ascii(string s) {
+        List<int> cps = PdfOut.CodePoints(s);
+        byte[] b = new byte[cps.Count];
+        for (int i = 0; i < cps.Count; i = i + 1) { b[i] = (byte)(cps[i] & 0xFF); }
+        Bytes(b);
+    }
+
+    public void Bytes(byte[] b) {
+        parts.Add(b);
+        length = length + (long)b.Length;
+    }
+
+    public byte[] ToArray() {
+        byte[] outp = new byte[(int)length];
+        int pos = 0;
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            byte[] p = parts[i];
+            for (int k = 0; k < p.Length; k = k + 1) { outp[pos + k] = p[k]; }
+            pos = pos + p.Length;
+        }
+        return outp;
+    }
+}
+
+// 轻量 TrueType (SFNT .ttf) 解析器：读取度量、hmtx 字宽、cmap(format 4/12) 映射，供 PDF Type0/CIDFontType2 嵌入。
+public class TtfFont {
+    public byte[] RawData;
+    public string PdfName = "ZanCAD-TTF";
+    public int UnitsPerEm = 1000;
+    public int Ascent1000 = 880;
+    public int Descent1000 = -120;
+    public int CapHeight1000 = 718;
+    public int XMin1000 = -200;
+    public int YMin1000 = -300;
+    public int XMax1000 = 1200;
+    public int YMax1000 = 1000;
+    public int NumGlyphs = 1;
+
+    int[] advWidths1000;
+    int[] fmt4Start;
+    int[] fmt4End;
+    int[] fmt4Delta;
+    int[] fmt4RangeOff;
+    int[] fmt4RangeAddr;
+    int[] fmt12Start;
+    int[] fmt12End;
+    int[] fmt12Gid;
+    Dictionary<int, int> gidCache;
+    List<int> usedGids;
+    Dictionary<int, int> usedGidToCp;
+
+    public TtfFont() {
+        gidCache = new Dictionary<int, int>();
+        usedGids = new List<int>();
+        usedGidToCp = new Dictionary<int, int>();
+    }
+
+    static int U16(byte[] b, int o) {
+        if (o < 0 || o + 1 >= b.Length) { return 0; }
+        return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF);
+    }
+
+    static int S16(byte[] b, int o) {
+        int v = TtfFont.U16(b, o);
+        return v >= 32768 ? v - 65536 : v;
+    }
+
+    static long U32(byte[] b, int o) {
+        if (o < 0 || o + 3 >= b.Length) { return 0; }
+        return ((long)(b[o] & 0xFF) << 24) | ((long)(b[o + 1] & 0xFF) << 16) | ((long)(b[o + 2] & 0xFF) << 8) | (long)(b[o + 3] & 0xFF);
+    }
+
+    static string Tag(byte[] b, int o) {
+        if (o < 0 || o + 3 >= b.Length) { return ""; }
+        return DxfText.FromCodePoint(b[o] & 0xFF) + DxfText.FromCodePoint(b[o + 1] & 0xFF)
+             + DxfText.FromCodePoint(b[o + 2] & 0xFF) + DxfText.FromCodePoint(b[o + 3] & 0xFF);
+    }
+
+    static int Scale1000(int v, int upem) {
+        return (int)Math.Round((double)v * 1000.0 / (double)Math.Max(upem, 1));
+    }
+
+    static string SanitizePdfName(string s) {
+        if (s == null) { return "ZanCAD-TTF"; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 0xFF;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) {
+                sb.Append(DxfText.FromCodePoint(c));
+            }
+        }
+        string r = sb.ToString();
+        return r == "" ? "ZanCAD-TTF" : r;
+    }
+
+    public static TtfFont Parse(byte[] data, string nameOverride) {
+        if (data == null || data.Length < 12) { return null; }
+        long sf = TtfFont.U32(data, 0);
+        // TrueType SFNT: 0x00010000 或 'true' (0x74727565)
+        if (sf != 0x00010000 && sf != 0x74727565) { return null; }
+        int numTables = TtfFont.U16(data, 4);
+        if (numTables <= 0 || 12 + numTables * 16 > data.Length) { return null; }
+
+        int headOff = -1; int hheaOff = -1; int maxpOff = -1; int hmtxOff = -1; int cmapOff = -1; int nameOff = -1;
+        int hmtxLen = 0;
+        for (int i = 0; i < numTables; i = i + 1) {
+            int rec = 12 + i * 16;
+            string tg = TtfFont.Tag(data, rec);
+            int off = (int)TtfFont.U32(data, rec + 8);
+            int len = (int)TtfFont.U32(data, rec + 12);
+            if (off < 0 || off + len > data.Length) { continue; }
+            if (tg == "head") { headOff = off; }
+            else if (tg == "hhea") { hheaOff = off; }
+            else if (tg == "maxp") { maxpOff = off; }
+            else if (tg == "hmtx") { hmtxOff = off; hmtxLen = len; }
+            else if (tg == "cmap") { cmapOff = off; }
+            else if (tg == "name") { nameOff = off; }
+        }
+        if (headOff < 0 || hheaOff < 0 || maxpOff < 0 || hmtxOff < 0 || cmapOff < 0) { return null; }
+
+        TtfFont tf = new TtfFont();
+        tf.RawData = data;
+        tf.UnitsPerEm = TtfFont.U16(data, headOff + 18);
+        if (tf.UnitsPerEm <= 0) { tf.UnitsPerEm = 1000; }
+        tf.XMin1000 = TtfFont.Scale1000(TtfFont.S16(data, headOff + 36), tf.UnitsPerEm);
+        tf.YMin1000 = TtfFont.Scale1000(TtfFont.S16(data, headOff + 38), tf.UnitsPerEm);
+        tf.XMax1000 = TtfFont.Scale1000(TtfFont.S16(data, headOff + 40), tf.UnitsPerEm);
+        tf.YMax1000 = TtfFont.Scale1000(TtfFont.S16(data, headOff + 42), tf.UnitsPerEm);
+
+        tf.Ascent1000 = TtfFont.Scale1000(TtfFont.S16(data, hheaOff + 4), tf.UnitsPerEm);
+        tf.Descent1000 = TtfFont.Scale1000(TtfFont.S16(data, hheaOff + 6), tf.UnitsPerEm);
+        tf.CapHeight1000 = tf.Ascent1000 > 300 ? (int)Math.Round((double)tf.Ascent1000 * 0.82) : 718;
+        int numHMetrics = TtfFont.U16(data, hheaOff + 34);
+        tf.NumGlyphs = TtfFont.U16(data, maxpOff + 4);
+        if (tf.NumGlyphs <= 0) { tf.NumGlyphs = 1; }
+
+        tf.advWidths1000 = new int[tf.NumGlyphs];
+        int lastAw = 500;
+        for (int g = 0; g < tf.NumGlyphs; g = g + 1) {
+            if (g < numHMetrics && hmtxOff + g * 4 + 2 <= hmtxOff + hmtxLen) {
+                lastAw = TtfFont.Scale1000(TtfFont.U16(data, hmtxOff + g * 4), tf.UnitsPerEm);
+            }
+            tf.advWidths1000[g] = lastAw;
+        }
+
+        // 解析 cmap：优先 format 12 (3,10) 与 format 4 (3,1)/(0,3)/(0,4)
+        int numSub = TtfFont.U16(data, cmapOff + 2);
+        int sub4Off = -1;
+        int sub12Off = -1;
+        for (int i = 0; i < numSub; i = i + 1) {
+            int rec = cmapOff + 4 + i * 8;
+            if (rec + 8 > data.Length) { break; }
+            int pid = TtfFont.U16(data, rec);
+            int eid = TtfFont.U16(data, rec + 2);
+            int sub = cmapOff + (int)TtfFont.U32(data, rec + 4);
+            if (sub < cmapOff || sub + 4 > data.Length) { continue; }
+            int fmt = TtfFont.U16(data, sub);
+            if (fmt == 12 && ((pid == 3 && eid == 10) || pid == 0)) { sub12Off = sub; }
+            else if (fmt == 4 && ((pid == 3 && eid == 1) || pid == 0)) {
+                if (sub4Off < 0 || pid == 3) { sub4Off = sub; }
+            }
+        }
+        if (sub4Off >= 0) {
+            int segCount = TtfFont.U16(data, sub4Off + 6) / 2;
+            int endOff = sub4Off + 14;
+            int startOff = endOff + segCount * 2 + 2;
+            int deltaOff = startOff + segCount * 2;
+            int rangeOff = deltaOff + segCount * 2;
+            if (rangeOff + segCount * 2 <= data.Length) {
+                tf.fmt4Start = new int[segCount];
+                tf.fmt4End = new int[segCount];
+                tf.fmt4Delta = new int[segCount];
+                tf.fmt4RangeOff = new int[segCount];
+                tf.fmt4RangeAddr = new int[segCount];
+                for (int i = 0; i < segCount; i = i + 1) {
+                    tf.fmt4End[i] = TtfFont.U16(data, endOff + i * 2);
+                    tf.fmt4Start[i] = TtfFont.U16(data, startOff + i * 2);
+                    tf.fmt4Delta[i] = TtfFont.S16(data, deltaOff + i * 2);
+                    tf.fmt4RangeOff[i] = TtfFont.U16(data, rangeOff + i * 2);
+                    tf.fmt4RangeAddr[i] = rangeOff + i * 2;
+                }
+            }
+        }
+        if (sub12Off >= 0 && sub12Off + 16 <= data.Length) {
+            int ng = (int)TtfFont.U32(data, sub12Off + 12);
+            if (ng > 0 && sub12Off + 16 + ng * 12 <= data.Length) {
+                tf.fmt12Start = new int[ng];
+                tf.fmt12End = new int[ng];
+                tf.fmt12Gid = new int[ng];
+                for (int i = 0; i < ng; i = i + 1) {
+                    int gRec = sub12Off + 16 + i * 12;
+                    tf.fmt12Start[i] = (int)TtfFont.U32(data, gRec);
+                    tf.fmt12End[i] = (int)TtfFont.U32(data, gRec + 4);
+                    tf.fmt12Gid[i] = (int)TtfFont.U32(data, gRec + 8);
+                }
+            }
+        }
+        if (tf.fmt4Start == null && tf.fmt12Start == null) { return null; }
+
+        if (nameOverride != null && nameOverride.Trim() != "") {
+            tf.PdfName = TtfFont.SanitizePdfName(nameOverride);
+        } else if (nameOff >= 0 && nameOff + 6 <= data.Length) {
+            int cnt = TtfFont.U16(data, nameOff + 2);
+            int strOff = nameOff + TtfFont.U16(data, nameOff + 4);
+            string extracted = "";
+            for (int i = 0; i < cnt; i = i + 1) {
+                int nr = nameOff + 6 + i * 12;
+                if (nr + 12 > data.Length) { break; }
+                int pid = TtfFont.U16(data, nr);
+                int nid = TtfFont.U16(data, nr + 6);
+                if (nid != 6 && nid != 4) { continue; }
+                int slen = TtfFont.U16(data, nr + 8);
+                int soff = strOff + TtfFont.U16(data, nr + 10);
+                if (soff + slen > data.Length) { continue; }
+                StringBuilder sb = new StringBuilder();
+                if (pid == 3) {
+                    for (int k = 0; k + 1 < slen; k = k + 2) {
+                        int ch = TtfFont.U16(data, soff + k);
+                        if (ch >= 32 && ch < 127) { sb.Append(DxfText.FromCodePoint(ch)); }
+                    }
+                } else if (pid == 1) {
+                    for (int k = 0; k < slen; k = k + 1) {
+                        int ch = data[soff + k] & 0xFF;
+                        if (ch >= 32 && ch < 127) { sb.Append(DxfText.FromCodePoint(ch)); }
+                    }
+                }
+                if (sb.Length > 0) {
+                    extracted = sb.ToString();
+                    if (nid == 6) { break; }
+                }
+            }
+            if (extracted != "") { tf.PdfName = TtfFont.SanitizePdfName(extracted); }
+        }
+        return tf;
+    }
+
+    public int GlyphId(int cp) {
+        int cached = 0;
+        if (gidCache.TryGetValue(cp, out cached)) { return cached; }
+        int gid = 0;
+        if (fmt12Start != null) {
+            int lo = 0;
+            int hi = fmt12Start.Length - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                if (cp < fmt12Start[mid]) { hi = mid - 1; }
+                else if (cp > fmt12End[mid]) { lo = mid + 1; }
+                else { gid = fmt12Gid[mid] + (cp - fmt12Start[mid]); break; }
+            }
+        }
+        if (gid == 0 && cp <= 0xFFFF && fmt4Start != null) {
+            int lo = 0;
+            int hi = fmt4Start.Length - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                if (cp < fmt4Start[mid]) { hi = mid - 1; }
+                else if (cp > fmt4End[mid]) { lo = mid + 1; }
+                else {
+                    int ro = fmt4RangeOff[mid];
+                    if (ro == 0) {
+                        gid = (cp + fmt4Delta[mid]) & 0xFFFF;
+                    } else {
+                        int addr = fmt4RangeAddr[mid] + ro + (cp - fmt4Start[mid]) * 2;
+                        int g = TtfFont.U16(RawData, addr);
+                        if (g != 0) { gid = (g + fmt4Delta[mid]) & 0xFFFF; }
+                    }
+                    break;
+                }
+            }
+        }
+        if (gid < 0 || gid >= NumGlyphs) { gid = 0; }
+        gidCache.Add(cp, gid);
+        return gid;
+    }
+
+    public int Width1000(int gid) {
+        if (gid >= 0 && gid < advWidths1000.Length) { return advWidths1000[gid]; }
+        return 500;
+    }
+
+    public void MarkUsed(int gid, int cp) {
+        if (!usedGidToCp.ContainsKey(gid)) {
+            usedGidToCp.Add(gid, cp);
+            usedGids.Add(gid);
+        }
+    }
+
+    public string WidthArrayText() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < usedGids.Count; i = i + 1) {
+            int gid = usedGids[i];
+            if (i > 0) { sb.Append(" "); }
+            sb.Append(Convert.ToString(gid) + " [" + Convert.ToString(Width1000(gid)) + "]");
+        }
+        return sb.ToString();
+    }
+
+    public string ToUnicodeCMap() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
+        sb.Append("/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n");
+        sb.Append("/CMapName /Identity-H def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+        if (usedGids.Count == 0) {
+            sb.Append("1 beginbfchar\n<0000> <0000>\nendbfchar\n");
+        } else {
+            int pos = 0;
+            while (pos < usedGids.Count) {
+                int chunk = Math.Min(100, usedGids.Count - pos);
+                sb.Append(Convert.ToString(chunk) + " beginbfchar\n");
+                for (int k = 0; k < chunk; k = k + 1) {
+                    int gid = usedGids[pos + k];
+                    int cp = usedGidToCp[gid];
+                    sb.Append("<" + TtfFont.Hex4S(gid) + "> <" + TtfFont.Utf16HexCp(cp) + ">\n");
+                }
+                sb.Append("endbfchar\n");
+                pos = pos + chunk;
+            }
+        }
+        sb.Append("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+        return sb.ToString();
+    }
+
+    static string Hex4S(int v) {
+        string d = "0123456789ABCDEF";
+        return d.Substring((v >> 12) & 15, 1) + d.Substring((v >> 8) & 15, 1) + d.Substring((v >> 4) & 15, 1) + d.Substring(v & 15, 1);
+    }
+
+    static string Utf16HexCp(int c) {
+        if (c > 0xFFFF) {
+            int v = c - 0x10000;
+            return TtfFont.Hex4S(0xD800 + (v >> 10)) + TtfFont.Hex4S(0xDC00 + (v & 0x3FF));
+        }
+        return TtfFont.Hex4S(c);
+    }
+
+    static void PutU16(byte[] b, int o, int v) {
+        b[o] = (byte)((v >> 8) & 0xFF);
+        b[o + 1] = (byte)(v & 0xFF);
+    }
+
+    static void PutU32(byte[] b, int o, long v) {
+        b[o] = (byte)((v >> 24) & 0xFF);
+        b[o + 1] = (byte)((v >> 16) & 0xFF);
+        b[o + 2] = (byte)((v >> 8) & 0xFF);
+        b[o + 3] = (byte)(v & 0xFF);
+    }
+
+    static long TableChecksum(byte[] b) {
+        long sum = 0;
+        int n = b.Length;
+        for (int i = 0; i < n; i = i + 4) {
+            long w = ((long)(b[i] & 0xFF) << 24)
+                   | (i + 1 < n ? ((long)(b[i + 1] & 0xFF) << 16) : 0L)
+                   | (i + 2 < n ? ((long)(b[i + 2] & 0xFF) << 8) : 0L)
+                   | (i + 3 < n ? (long)(b[i + 3] & 0xFF) : 0L);
+            sum = (sum + w) & 0xFFFFFFFFL;
+        }
+        return sum;
+    }
+
+    static byte[] SliceBytes(byte[] src, int off, int len) {
+        byte[] dst = new byte[len];
+        for (int i = 0; i < len; i = i + 1) { dst[i] = src[off + i]; }
+        return dst;
+    }
+
+    // 保留原 GID 的 TrueType 子集化器：只保留已用字形（含复合字形递归依赖）及核心必需表，
+    // 零 GID 重映射即可与 /CIDToGIDMap /Identity 与 /ToUnicode 严丝合缝，大幅压缩中文字体 PDF 体积。
+    public byte[] BuildSubset() {
+        if (RawData == null || RawData.Length < 12 || usedGids == null || usedGids.Count == 0 || NumGlyphs <= 1) {
+            return RawData;
+        }
+        int numTables = TtfFont.U16(RawData, 4);
+        if (numTables <= 0 || 12 + numTables * 16 > RawData.Length) { return RawData; }
+        Dictionary<string, int> tOff = new Dictionary<string, int>();
+        Dictionary<string, int> tLen = new Dictionary<string, int>();
+        for (int i = 0; i < numTables; i = i + 1) {
+            int rec = 12 + i * 16;
+            string tg = TtfFont.Tag(RawData, rec);
+            int off = (int)TtfFont.U32(RawData, rec + 8);
+            int len = (int)TtfFont.U32(RawData, rec + 12);
+            if (off >= 0 && len >= 0 && off + len <= RawData.Length && !tOff.ContainsKey(tg)) {
+                tOff[tg] = off;
+                tLen[tg] = len;
+            }
+        }
+        if (!tOff.ContainsKey("head") || !tOff.ContainsKey("hhea") || !tOff.ContainsKey("maxp")
+            || !tOff.ContainsKey("hmtx") || !tOff.ContainsKey("loca") || !tOff.ContainsKey("glyf")) {
+            return RawData;
+        }
+        int headOff = tOff["head"]; int headLen = tLen["head"];
+        int locaOff = tOff["loca"]; int locaLen = tLen["loca"];
+        int glyfOff = tOff["glyf"]; int glyfLen = tLen["glyf"];
+        if (headLen < 54) { return RawData; }
+        int locFmt = TtfFont.S16(RawData, headOff + 50);
+        int needLoca = locFmt == 0 ? ((NumGlyphs + 1) * 2) : ((NumGlyphs + 1) * 4);
+        if (locaLen < needLoca) { return RawData; }
+
+        int[] gStart = new int[NumGlyphs + 1];
+        for (int g = 0; g <= NumGlyphs; g = g + 1) {
+            int v = locFmt == 0 ? (TtfFont.U16(RawData, locaOff + g * 2) * 2) : (int)TtfFont.U32(RawData, locaOff + g * 4);
+            if (v < 0) { v = 0; }
+            if (v > glyfLen) { v = glyfLen; }
+            gStart[g] = v;
+        }
+
+        // 收集所有被引用 GID（含 GID 0 与复合字形递归子组件）
+        Dictionary<int, bool> keep = new Dictionary<int, bool>();
+        List<int> queue = new List<int>();
+        keep[0] = true; queue.Add(0);
+        for (int i = 0; i < usedGids.Count; i = i + 1) {
+            int g = usedGids[i];
+            if (g >= 0 && g < NumGlyphs && !keep.ContainsKey(g)) { keep[g] = true; queue.Add(g); }
+        }
+        int qi = 0;
+        while (qi < queue.Count) {
+            int g = queue[qi]; qi = qi + 1;
+            int gs = gStart[g]; int ge = gStart[g + 1];
+            if (ge - gs < 10) { continue; }
+            int nContours = TtfFont.S16(RawData, glyfOff + gs);
+            if (nContours < 0) {
+                int pos = glyfOff + gs + 10;
+                int limit = glyfOff + ge;
+                while (pos + 4 <= limit) {
+                    int flags = TtfFont.U16(RawData, pos);
+                    int compGid = TtfFont.U16(RawData, pos + 2);
+                    if (compGid >= 0 && compGid < NumGlyphs && !keep.ContainsKey(compGid)) {
+                        keep[compGid] = true; queue.Add(compGid);
+                    }
+                    pos = pos + 4;
+                    pos = pos + ((flags & 1) != 0 ? 4 : 2);
+                    if ((flags & 8) != 0) { pos = pos + 2; }
+                    else if ((flags & 64) != 0) { pos = pos + 4; }
+                    else if ((flags & 128) != 0) { pos = pos + 8; }
+                    if ((flags & 32) == 0) { break; }
+                }
+            }
+        }
+
+        // 构建精简 glyf 与 32 位 loca 表（未用字形长度为 0，保留原 GID 槽位）
+        int totalGlyf = 0;
+        for (int g = 0; g < NumGlyphs; g = g + 1) {
+            if (keep.ContainsKey(g)) {
+                int sz = gStart[g + 1] - gStart[g];
+                if (sz > 0) { totalGlyf = totalGlyf + ((sz + 3) & ~3); }
+            }
+        }
+        if (totalGlyf == 0) { totalGlyf = 4; }
+        byte[] newGlyf = new byte[totalGlyf];
+        byte[] newLoca = new byte[(NumGlyphs + 1) * 4];
+        int cursor = 0;
+        for (int g = 0; g < NumGlyphs; g = g + 1) {
+            TtfFont.PutU32(newLoca, g * 4, (long)cursor);
+            if (keep.ContainsKey(g)) {
+                int sz = gStart[g + 1] - gStart[g];
+                if (sz > 0 && glyfOff + gStart[g] + sz <= RawData.Length) {
+                    for (int k = 0; k < sz; k = k + 1) { newGlyf[cursor + k] = RawData[glyfOff + gStart[g] + k]; }
+                    cursor = cursor + ((sz + 3) & ~3);
+                }
+            }
+        }
+        TtfFont.PutU32(newLoca, NumGlyphs * 4, (long)cursor);
+
+        // 复制并更新 head（设 indexToLocFormat=1、清零 checkSumAdjustment）
+        byte[] newHead = TtfFont.SliceBytes(RawData, headOff, headLen);
+        TtfFont.PutU32(newHead, 8, 0L);
+        TtfFont.PutU16(newHead, 50, 1);
+
+        // 组装子集表列表（按 ASCII 标签字典序，符合 OpenType SFNT 规范）
+        List<string> tags = new List<string>();
+        List<byte[]> datas = new List<byte[]>();
+        string[] optOrder = new string[] { "cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep" };
+        for (int i = 0; i < optOrder.Length; i = i + 1) {
+            string tg = optOrder[i];
+            if (tg == "glyf") { tags.Add(tg); datas.Add(newGlyf); }
+            else if (tg == "head") { tags.Add(tg); datas.Add(newHead); }
+            else if (tg == "loca") { tags.Add(tg); datas.Add(newLoca); }
+            else if (tOff.ContainsKey(tg)) { tags.Add(tg); datas.Add(TtfFont.SliceBytes(RawData, tOff[tg], tLen[tg])); }
+        }
+        int nt = tags.Count;
+        int entrySel = 0; int searchRange = 16;
+        while (searchRange * 2 <= nt * 16) { searchRange = searchRange * 2; entrySel = entrySel + 1; }
+        int rangeShift = nt * 16 - searchRange;
+        int headerSz = 12 + nt * 16;
+        int totalSz = headerSz;
+        for (int i = 0; i < nt; i = i + 1) { totalSz = totalSz + ((datas[i].Length + 3) & ~3); }
+        if (totalSz >= RawData.Length) { return RawData; }
+
+        byte[] outBytes = new byte[totalSz];
+        TtfFont.PutU32(outBytes, 0, 0x00010000L);
+        TtfFont.PutU16(outBytes, 4, nt);
+        TtfFont.PutU16(outBytes, 6, searchRange);
+        TtfFont.PutU16(outBytes, 8, entrySel);
+        TtfFont.PutU16(outBytes, 10, rangeShift);
+
+        int dataOff = headerSz;
+        int outHeadOff = -1;
+        for (int i = 0; i < nt; i = i + 1) {
+            string tg = tags[i];
+            byte[] td = datas[i];
+            int rec = 12 + i * 16;
+            for (int c = 0; c < 4; c = c + 1) { outBytes[rec + c] = (byte)(tg[c] & 0xFF); }
+            TtfFont.PutU32(outBytes, rec + 4, TtfFont.TableChecksum(td));
+            TtfFont.PutU32(outBytes, rec + 8, (long)dataOff);
+            TtfFont.PutU32(outBytes, rec + 12, (long)td.Length);
+            if (tg == "head") { outHeadOff = dataOff; }
+            for (int k = 0; k < td.Length; k = k + 1) { outBytes[dataOff + k] = td[k]; }
+            dataOff = dataOff + ((td.Length + 3) & ~3);
+        }
+        if (outHeadOff >= 0) {
+            long adj = (0xB1B0AFBAL - TtfFont.TableChecksum(outBytes)) & 0xFFFFFFFFL;
+            TtfFont.PutU32(outBytes, outHeadOff + 8, adj);
+        }
+        return outBytes;
+    }
+
+    // 尝试定位本地系统中的 TrueType (.ttf) 文件路径；找不到时返回 ""（不影响内置字体回落）。
+    public static string FindSystemTtf(string fontSpec) {
+        if (fontSpec == null) { return ""; }
+        string s = fontSpec.Trim();
+        if (s == "") { return ""; }
+        if (File.Exists(s) && s.ToLower().EndsWith(".ttf")) { return s; }
+        string low = s.ToLower();
+        List<string> dirs = new List<string>();
+        dirs.Add("C:/Windows/Fonts");
+        dirs.Add("/usr/share/fonts/truetype");
+        dirs.Add("/usr/share/fonts/truetype/dejavu");
+        dirs.Add("/usr/share/fonts/truetype/liberation");
+        dirs.Add("/Library/Fonts");
+        dirs.Add("/System/Library/Fonts/Supplemental");
+
+        List<string> cands = new List<string>();
+        if (low.EndsWith(".ttf")) { cands.Add(s); }
+        else {
+            cands.Add(s + ".ttf");
+            cands.Add(low + ".ttf");
+            if (low == "arial") { cands.Add("arial.ttf"); cands.Add("LiberationSans-Regular.ttf"); cands.Add("DejaVuSans.ttf"); }
+            else if (low == "times" || low == "times new roman") { cands.Add("times.ttf"); cands.Add("LiberationSerif-Regular.ttf"); }
+            else if (low == "courier" || low == "courier new") { cands.Add("cour.ttf"); cands.Add("LiberationMono-Regular.ttf"); }
+            else if (low == "consolas") { cands.Add("consola.ttf"); }
+            else if (low == "simhei" || low == "黑体") { cands.Add("simhei.ttf"); }
+            else if (low == "kaiti" || low == "楷体") { cands.Add("simkai.ttf"); }
+            else if (low == "fangsong" || low == "仿宋") { cands.Add("simfang.ttf"); }
+        }
+        for (int di = 0; di < dirs.Count; di = di + 1) {
+            if (!Directory.Exists(dirs[di])) { continue; }
+            for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+                string p = dirs[di] + "/" + cands[ci];
+                if (File.Exists(p)) { return p; }
+            }
+        }
+        return "";
+    }
+}

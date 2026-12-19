@@ -1,0 +1,62 @@
+using System;
+
+// Advisory only. The candidate can be intentionally crossed or retraced.
+public class ChainWarning {
+    public P2 Point;
+    public int Segment;
+    public bool CanStop;
+    public string Kind;
+    public ChainWarning(string kind, P2 point, int segment, bool stop) {
+        Kind = kind; Point = point; Segment = segment; CanStop = stop;
+    }
+    public string Label() {
+        string label = I18n.T(Kind);
+        if (Segment > 0) { label = label + " " + Convert.ToString(Segment); }
+        if (CanStop) { label = label + I18n.T("  ·  F6 stop here"); }
+        return label;
+    }
+}
+
+// Cache committed segments for the current command. Only the moving segment
+// is tested against the chain. Do not query unrelated drawing entities here.
+public class ChainGuard {
+    int revision = -1;
+    List<Prim> parts = new List<Prim>();
+    List<BBox> boxes = new List<BBox>();
+    List<P2> xs = new List<P2>();
+    public void Clear() { parts.Clear(); boxes.Clear(); xs.Clear(); revision = -1; }
+    public ChainWarning Check(Editor ed, Prim next, double shortLimit) {
+        int n = ed.Pts.Count;
+        if (revision != ed.Revision || parts.Count != n-1) {
+            Clear(); revision = ed.Revision;
+            for (int i = 0; i+1 < n; i = i+1) {
+                double bulge = ed.Tool == "pline" ? ed.Bulges[i] : 0.0;
+                Prim part = Kernel.BulgePrim(ed.Pts[i],ed.Pts[i+1],bulge);
+                BBox b = new BBox(); Kernel.AddBounds(part,b);
+                parts.Add(part); boxes.Add(b);
+            }
+        }
+        BBox area = new BBox(); Kernel.AddBounds(next,area); area = area.Inflate(1e-6);
+        double nearest = 2.0; ChainWarning warning = null;
+        P2 start = ed.Pts[n-1]; P2 end = next.End();
+        for (int i = parts.Count-1; i >= 0; i = i-1) {
+            if (!area.Overlaps(boxes[i])) { continue; }
+            bool overlap = Manufacturing.SegmentContacts(parts[i],next,xs);
+            if (overlap) {
+                bool duplicate = (start.Same(ed.Pts[i]) && end.Same(ed.Pts[i+1]))
+                    || (start.Same(ed.Pts[i+1]) && end.Same(ed.Pts[i]));
+                return new ChainWarning(duplicate ? "Repeats segment" : "Overlaps segment",xs[0],i+1,false);
+            }
+            for (int k = 0; k < xs.Count; k = k+1) {
+                P2 x = xs[k]; double t = next.ParamOf(x);
+                if (x.DistTo(start) <= 1e-6 || t < 0.0 || t >= nearest) { continue; }
+                nearest = t;
+                bool inside = Kernel.InsideSegment(next,x);
+                warning = new ChainWarning(inside ? "Crosses or touches segment" : "Ends on segment",x,i+1,inside && !next.IsArc);
+            }
+        }
+        if (warning != null) { return warning; }
+        if (shortLimit > 0.0 && next.Length() < shortLimit) { return new ChainWarning("Shorter than 3 pixels",end,0,false); }
+        return null;
+    }
+}

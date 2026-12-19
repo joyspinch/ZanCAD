@@ -1,0 +1,128 @@
+using System;
+
+// Retain the original values without cloning potentially large block definitions.
+class StyleSource {
+    public Entity Item;
+    public CadLayer Layer;
+    public int Color;
+    public int Weight;
+    public string Pattern;
+    int version;
+    public StyleSource(Entity e, CadLayer l) {
+        Item = e; Layer = l; version = e.Version;
+        Color = e.Color; Weight = e.LineWeight; Pattern = e.LineType;
+    }
+    public bool Current(Document doc) {
+        return Item.Selected && doc.FindById(Item.Id) == Item && version == Item.Version
+            && Item.Layer == Layer.Name && doc.FindLayer(Item.Layer) == Layer && BatchStyle.Writable(Layer)
+            && Color == Item.Color && Weight == Item.LineWeight && Pattern == Item.LineType;
+    }
+}
+
+public class BatchStyle {
+    Document owner;
+    int scene;
+    int selection;
+    List<StyleSource> sources = new List<StyleSource>();
+    CadLayer target;
+    bool setColor;
+    bool setPattern;
+    bool setWeight;
+    int color;
+    string pattern = "";
+    int weight;
+    public bool MixedLayer;
+    public bool MixedColor;
+    public bool MixedPattern;
+    public bool MixedWeight;
+    public Entity First() { return sources[0].Item; }
+    public int Layers;
+    public int Colors;
+    public int Patterns;
+    public int Weights;
+    Dictionary<int,Entity> changedIds = new Dictionary<int,Entity>();
+    public bool Affects(Entity e) { return changedIds.ContainsKey(e.Id) && changedIds[e.Id] == e; }
+    void SetFields(Entity e) {
+        if (target != null) { e.Layer = target.Name; }
+        if (setColor) { e.Color = color; }
+        if (setPattern) { e.LineType = pattern; }
+        if (setWeight) { e.LineWeight = weight; }
+    }
+    // Substitute only affected entities when rebuilding the view. Keep document IDs and geometry intact.
+    public Entity Display(Entity e) {
+        if (!Affects(e)) { return e; }
+        Entity copy = e.Clone(); copy.Id = e.Id; copy.Selected = false; SetFields(copy); return copy;
+    }
+    public List<Entity> Changed = new List<Entity>();
+    public static bool Writable(CadLayer l) { return l != null && l.Visible && !l.Locked && !l.Frozen; }
+    public static BatchStyle Begin(Document doc) {
+        List<Entity> items = doc.Selection();
+        if (items.Count == 0) { return null; }
+        BatchStyle b = new BatchStyle();
+        b.owner = doc; b.scene = doc.SceneVersion; b.selection = doc.SelectionVersion;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            CadLayer l = doc.FindLayer(items[i].Layer);
+            if (!BatchStyle.Writable(l)) { return null; }
+            if (items[i].Layer != items[0].Layer) { b.MixedLayer = true; }
+            if (items[i].Color != items[0].Color) { b.MixedColor = true; }
+            if (items[i].LineType != items[0].LineType) { b.MixedPattern = true; }
+            if (items[i].LineWeight != items[0].LineWeight) { b.MixedWeight = true; }
+            b.sources.Add(new StyleSource(items[i],l));
+        }
+        return b;
+    }
+    public bool Current(Document doc) {
+        return owner == doc && scene == doc.SceneVersion && selection == doc.SelectionVersion
+            && sources.Count == doc.SelectionCount();
+    }
+    bool Valid(Document doc) {
+        if (!Current(doc) || (target != null && (!BatchStyle.Writable(target) || doc.FindLayer(target.Name) != target))) { return false; }
+        for (int i = 0; i < sources.Count; i = i + 1) { if (!sources[i].Current(doc)) { return false; } }
+        return true;
+    }
+    // Scan each link once, even if a whole grid is selected.
+    bool SplitPlate(Document doc) {
+        if (target == null) { return false; }
+        for (int i = 0; i < doc.PlateLinks.Count; i = i + 1) {
+            List<int> ids = doc.PlateLinks[i].Ids;
+            bool moved = false; bool partial = false;
+            for (int j = 0; j < ids.Count; j = j + 1) {
+                Entity e = doc.FindById(ids[j]);
+                if (e == null || !e.Selected) { partial = true; }
+                else if (e.Layer != target.Name) { moved = true; }
+            }
+            if (moved && partial) { return true; }
+        }
+        return false;
+    }
+    // Zero preserves a property, one restores ByLayer. The remaining indices follow the CAD palettes.
+    public string Preview(Document doc, CadLayer destination, int c, int p, int w) {
+        changedIds.Clear(); Changed.Clear(); Layers = 0; Colors = 0; Patterns = 0; Weights = 0;
+        target = destination;
+        List<string> names = LineTypes.Names(); List<int> widths = LineTypes.Weights();
+        if (!Valid(doc) || c < 0 || p < 0 || w < 0 || c > Palette.Count()+1 || p > names.Count+1 || w > widths.Count+1) {
+            return "Drawing changed. Run the preview again.";
+        }
+        if (SplitPlate(doc)) { return "Select the entire linked plate to change its layer."; }
+        setColor = c > 0; setPattern = p > 0; setWeight = w > 0;
+        color = c < 2 ? 0 : Palette.ColorAt(c-2); pattern = p < 2 ? "" : names[p-2]; weight = w < 2 ? -1 : widths[w-2];
+        for (int i = 0; i < sources.Count; i = i + 1) {
+            StyleSource s = sources[i]; bool changed = false;
+            if (target != null && s.Layer != target) { Layers = Layers+1; changed = true; }
+            if (setColor && color != s.Color) { Colors = Colors+1; changed = true; }
+            if (setPattern && pattern != s.Pattern) { Patterns = Patterns+1; changed = true; }
+            if (setWeight && weight != s.Weight) { Weights = Weights+1; changed = true; }
+            if (changed) { Changed.Add(s.Item); changedIds.Add(s.Item.Id,s.Item); }
+        }
+        return "";
+    }
+    public bool Apply(Document doc) {
+        if (Changed.Count == 0 || !Valid(doc) || SplitPlate(doc)) { return false; }
+        doc.Checkpoint();
+        for (int i = 0; i < Changed.Count; i = i + 1) {
+            Entity e = Changed[i]; doc.NoteModify(e);
+            SetFields(e);
+        }
+        doc.Commit(); return true;
+    }
+}

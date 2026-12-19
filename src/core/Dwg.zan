@@ -1,0 +1,121 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+
+/* 打开 DWG：调用用户自行安装的免费 ODA File Converter 把 DWG 转成 DXF，再用现有的 DXF 导入。
+ * ODA File Converter 的许可不允许随 ZanCAD 分发，所以这里只负责找到它并运行它。
+ *
+ * 命令行（ODA 官方用法）：
+ *   ODAFileConverter <输入目录> <输出目录> <输出版本> <输出类型> <递归 0|1> <审计 0|1> [<输入文件过滤>]
+ * 它按目录批量转换，因此把要打开的文件单独复制进一个临时输入目录。
+ */
+public class DwgBridge {
+    public const string OutputVersion = "ACAD2018";   // DXF 导入支持到 R2018
+    public static string LastDetail = "";
+
+    // 各平台的默认安装位置。Windows 的目录名带版本号，需要扫描 ODA 目录。
+    public static List<string> Candidates() {
+        List<string> c = new List<string>();
+        #if WINDOWS
+        List<string> roots = new List<string>();
+        string pf = Environment.GetEnvironmentVariable("ProgramFiles");
+        string pf86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+        roots.Add(pf != null && pf != "" ? pf : "C:\\Program Files");
+        if (pf86 != null && pf86 != "") { roots.Add(pf86); }
+        for (int r = 0; r < roots.Count; r = r + 1) {
+            string oda = roots[r] + "\\ODA";
+            if (!Directory.Exists(oda)) { continue; }
+            List<string> dirs = Directory.GetDirectoryPaths(oda);
+            // 新版本排在后面，倒序优先
+            for (int i = dirs.Count - 1; i >= 0; i = i - 1) {
+                if (InstallLayout.NameOf(dirs[i]).StartsWith("ODAFileConverter")) { c.Add(dirs[i] + "\\ODAFileConverter.exe"); }
+            }
+        }
+        #elif LINUX
+        c.Add("/usr/bin/ODAFileConverter");
+        c.Add("/usr/local/bin/ODAFileConverter");
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") { c.Add(home + "/.local/bin/ODAFileConverter"); }
+        #else
+        c.Add("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter");
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") { c.Add(home + "/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"); }
+        #endif
+        return c;
+    }
+
+    // 找转换器：用户指定的路径优先（也接受 macOS 的 .app 目录），其次是默认位置。找不到返回 ""。
+    public static string Find(string configured) {
+        if (configured != "") {
+            string p = configured;
+            if (p.EndsWith(".app") || p.EndsWith(".app/") || p.EndsWith(".app\\")) {
+                while (p.EndsWith("/") || p.EndsWith("\\")) { p = p.Substring(0, p.Length - 1); }
+                p = p + "/Contents/MacOS/ODAFileConverter";
+            }
+            return File.Exists(p) ? p : "";
+        }
+        List<string> c = DwgBridge.Candidates();
+        for (int i = 0; i < c.Count; i = i + 1) {
+            if (File.Exists(c[i])) { return c[i]; }
+        }
+        return "";
+    }
+
+    public static List<string> Args(string inDir, string outDir) {
+        List<string> a = new List<string>();
+        a.Add(inDir);
+        a.Add(outDir);
+        a.Add(DwgBridge.OutputVersion);
+        a.Add("DXF");
+        a.Add("0");
+        a.Add("1");
+        a.Add("*.DWG");
+        return a;
+    }
+
+    // 准备工作目录：<work>/in/drawing.dwg（统一用 ASCII 文件名，避开转换器对非 ASCII 路径的问题）。
+    // 返回 ""=成功。
+    public static string Prepare(string dwgPath, string work) {
+        try {
+            if (Directory.Exists(work)) { Directory.DeleteRecursive(work); }
+            Directory.CreateDirectoryRecursive(work + "/in");
+            Directory.CreateDirectoryRecursive(work + "/out");
+            File.Copy(dwgPath, work + "/in/drawing.dwg");
+        } catch (Exception) {
+            return "Cannot read file";
+        }
+        return "";
+    }
+
+    // 转换完成后找结果。转换器按原文件名输出（大小写可能变化），找不到返回 ""。
+    public static string Result(string work) {
+        string outDir = work + "/out";
+        if (!Directory.Exists(outDir)) { return ""; }
+        List<string> files = Directory.GetPaths(outDir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (files[i].ToLower().EndsWith(".dxf")) { return files[i]; }
+        }
+        return "";
+    }
+
+    // 同步转换（测试和命令行工具用；界面里用异步版本以免卡住窗口）。返回 DXF 路径或 ""。
+    public static string ConvertSync(string converter, string dwgPath, string work, int timeoutMs) {
+        LastDetail = "";
+        string err = DwgBridge.Prepare(dwgPath, work);
+        if (err != "") { LastDetail = err; return ""; }
+        int code = Process.RunSafe(converter, DwgBridge.Args(work + "/in", work + "/out"), timeoutMs);
+        string dxf = DwgBridge.Result(work);
+        if (dxf == "") { LastDetail = "converter exit code " + Convert.ToString(code); }
+        return dxf;
+    }
+
+    public static async string ConvertAsync(string converter, string dwgPath, string work) {
+        LastDetail = "";
+        string err = DwgBridge.Prepare(dwgPath, work);
+        if (err != "") { LastDetail = err; return ""; }
+        ProcessResult r = await Process.CaptureSafeAsync(converter, DwgBridge.Args(work + "/in", work + "/out"));
+        string dxf = DwgBridge.Result(work);
+        if (dxf == "") { LastDetail = "converter exit code " + Convert.ToString(r != null ? r.exitCode : -1); }
+        return dxf;
+    }
+}

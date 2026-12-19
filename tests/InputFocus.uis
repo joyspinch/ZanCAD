@@ -1,0 +1,57 @@
+redraw full
+wait 4000
+redraw full
+clickid CmdInput
+type L
+char 13
+wait 320
+move 1080 680
+wait 320
+type 0,0
+keydown 13 0
+keyup 13 0
+wait 300
+type 10/0
+keydown 9 0
+keyup 9 0
+type 90
+keydown 13 0
+keyup 13 0
+wait 450
+redraw full
+dump tree error.json
+dump pixels error.raw
+keydown 65 1
+keyup 65 1
+char 65298
+char 65296
+char 215
+char 65298
+wait 350
+redraw full
+dump tree fixed.json
+dump pixels fixed.raw
+keydown 13 0
+keyup 13 0
+wait 300
+char 65312
+char 65297
+char 65298
+char 65292
+char 8722
+char 65300
+wait 350
+redraw full
+dump tree relative.json
+dump pixels relative.raw
+keydown 13 0
+keyup 13 0
+wait 350
+keydown 27 0
+keyup 27 0
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 950
+quit

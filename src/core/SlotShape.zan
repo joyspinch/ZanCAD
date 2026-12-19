@@ -1,0 +1,62 @@
+using System;
+
+// A slot is a closed polyline with two exact semicircles. Axis 1 includes oblique slots, 2 is Y.
+public class SlotShape {
+    public int Axis;
+    public double Angle;
+    public double Length;
+    public double Width;
+    public P2 Center;
+
+    public static double Normalize(double degrees) {
+        double a = Geo.NormDeg(degrees);
+        return a >= 180.0 ? a-180.0 : a;
+    }
+    public static P2 Direction(double angle) {
+        if (angle == 0.0) { return new P2(1,0); }
+        if (angle == 90.0) { return new P2(0,1); }
+        return new P2(Math.Cos(Geo.Rad(angle)),Math.Sin(Geo.Rad(angle)));
+    }
+    // Closest pair on parallel equal segments, expressed as the separation
+    // vector. Symmetric projection gives stable witnesses on parallel sides.
+    public static P2 Separation(P2 dir, double span, double x, double y) {
+        double t = Math.Max(-span,Math.Min(span,x*dir.X+y*dir.Y));
+        return new P2(x-t*dir.X,y-t*dir.Y);
+    }
+    public static string Name(int axis, double angle = 0.0) {
+        if (axis == 1 && angle != 0.0) { return I18n.T("Angled slot") + " " + Geo.Num(angle) + "°"; }
+        return I18n.T(axis == 1 ? "Horizontal slot" : "Vertical slot");
+    }
+    public static PolyEnt Make(P2 center, double length, double width, int axis, double angle = 0.0) {
+        P2 dir = SlotShape.Direction(axis == 2 ? 90.0 : angle);
+        double a = (length-width)*0.5; double r = width*0.5;
+        List<P2> points = new List<P2>();
+        for (int i = 0; i < 4; i = i + 1) {
+            double u = i == 0 || i == 3 ? -a : a;
+            double v = i < 2 ? -r : r;
+            points.Add(new P2(center.X + (dir.X*u-dir.Y*v), center.Y + (dir.Y*u+dir.X*v)));
+        }
+        PolyEnt p = new PolyEnt(points,true); p.Bulges[1] = 1.0; p.Bulges[3] = 1.0;
+        return p;
+    }
+    // Keep the vertex order stable for associative references. Only accept the
+    // canonical winding when inferring slots from ordinary unlinked polylines.
+    public static SlotShape Read(PolyEnt p) {
+        if (!p.Closed || p.Pts.Count != 4 || p.GlobalWidth != 0.0 || p.HasVariableWidth()
+            || p.BulgeAt(0) != 0.0 || p.BulgeAt(1) != 1.0 || p.BulgeAt(2) != 0.0 || p.BulgeAt(3) != 1.0) { return null; }
+        SlotShape slot = new SlotShape();
+        P2 a = p.Pts[0]; P2 b = p.Pts[1]; P2 c = p.Pts[2];
+        if (a.DistTo(b) < 1e-8 || b.DistTo(c) < 1e-8) { return null; }
+        // Infer direction from the longer of the two perpendicular sides.
+        slot.Angle = a.DistTo(b) >= b.DistTo(c) ? Geo.Deg(Math.Atan2(b.Y-a.Y,b.X-a.X)) : Geo.Deg(Math.Atan2(b.X-c.X,c.Y-b.Y));
+        slot.Angle = SlotShape.Normalize(slot.Angle);
+        slot.Axis = slot.Angle == 90.0 ? 2 : 1;
+        slot.Width = b.DistTo(c); slot.Length = a.DistTo(b) + slot.Width;
+        slot.Center = new P2((a.X+c.X)*0.5,(a.Y+c.Y)*0.5);
+        PolyEnt expected = SlotShape.Make(slot.Center,slot.Length,slot.Width,slot.Axis,slot.Angle);
+        for (int i = 0; i < 4; i = i + 1) {
+            if (!(p.Pts[i].DistTo(expected.Pts[i]) <= 1e-7)) { return null; }
+        }
+        return slot;
+    }
+}

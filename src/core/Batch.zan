@@ -1,0 +1,537 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+public class BatchResult {
+    public int ExitCode = 0;
+    public string Output = "";
+    public string Error = "";
+}
+
+// 无头批处理运行器：支持打开 .zcad/.dxf，执行几何清理/修复/标注重关联/任意编辑器命令，
+// 导出 .zcad/.dxf/.dxf2010/.svg/.pdf，以及输出制造统计 JSON/文本并支持阈值校验退出码。
+public class BatchRunner {
+    public static string Usage() {
+        return "Usage: zancad-cli [options] <input.zcad|input.dxf>\n"
+            + "Options:\n"
+            + "  --batch                   Batch mode flag\n"
+            + "  -i, --in <path>           Input drawing (.zcad or .dxf)\n"
+            + "  -o, --out <path>          Output path (.zcad, .dxf, .svg, .pdf)\n"
+            + "  -f, --format <fmt>        Force output format: zcad|dxf|dxf2010|svg|pdf\n"
+            + "      --overkill [tol]      Deduplicate & merge geometry (default tol=1e-4)\n"
+            + "      --heal [gapTol]       Close micro-gaps (default gapTol=0.5)\n"
+            + "      --dimreassoc          Re-associate dimensions to nearby geometry\n"
+            + "      --audit               Run 10-check drawing integrity audit\n"
+            + "      --audit-fix           Audit and automatically repair drawing defects\n"
+            + "      --fail-on-audit       Exit code 2 if unfixed audit errors exist\n"
+            + "      --recover             Fault-tolerant recovery open for damaged .zcad/.dxf\n"
+            + "      --update-fields       Evaluate and refresh all dynamic %<...>% fields\n"
+            + "      --purge               Purge unused blocks/layers/styles\n"
+            + "  -e, --exec <cmd>          Execute ZanCAD command (repeatable)\n"
+            + "      --script <file.scr>   Execute AutoCAD .scr script file (repeatable)\n"
+            + "      --macro <file.mac>    Execute CadScript macro file (repeatable; works with or without input)\n"
+            + "      --bom <out.csv>       Extract block/attribute BOM to CSV\n"
+            + "      --publish <out>       Batch publish all sheets to PDF/dir\n"
+            + "      --publish-format <f>  Publish format: pdf|pdf-each|svg|dxf|dxf2010|all\n"
+            + "      --standards <tpl>     Check CAD standards against template .zcad/.dxf\n"
+            + "      --standards-fix       Auto-fix fixable CAD standard violations\n"
+            + "      --fail-on-standards   Exit code 2 if remaining standard violations exist\n"
+            + "      --ctb <name>          CTB plot style for PDF (e.g. monochrome.ctb)\n"
+            + "      --paper <size>        PDF paper size (A4, A3, A2, A1, A0)\n"
+            + "      --compare <base>      Compare against reference .zcad/.dxf/.dwg\n"
+            + "      --compare-tol <tol>   Comparison geometry tolerance (default 1e-3)\n"
+            + "      --fab [gapTol]        Compute fabrication metrics (default gapTol=0.5)\n"
+            + "      --fail-on-gaps        Exit code 2 if open contours or micro-gaps exist\n"
+            + "      --json                Output structured JSON summary\n"
+            + "  -h, --help                Show this help\n";
+    }
+
+    static bool TryParsePosDouble(string s, out double v) {
+        v = 0.0;
+        if (s == null || s == "" || s.StartsWith("-")) { return false; }
+        return double.TryParse(s, out v) && v > 0.0;
+    }
+
+    public static BatchResult Execute(string[] args) {
+        BatchResult res = new BatchResult();
+        string inPath = "";
+        string outPath = "";
+        string format = "";
+        bool doOverkill = false;
+        double overkillTol = 1e-4;
+        bool doHeal = false;
+        double healTol = 0.5;
+        bool doDimReassoc = false;
+        bool doAudit = false;
+        bool doAuditFix = false;
+        bool failOnAudit = false;
+        bool doRecover = false;
+        bool doUpdateFields = false;
+        bool doPurge = false;
+        bool doFab = false;
+        double fabTol = 0.5;
+        bool failOnGaps = false;
+        bool jsonOut = false;
+        string ctbName = "";
+        string paperName = "";
+        string comparePath = "";
+        double compareTol = 1e-3;
+        string bomCsvPath = "";
+        string publishTarget = "";
+        string publishFormat = "pdf";
+        string standardsPath = "";
+        bool standardsFix = false;
+        bool failOnStandards = false;
+        List<string> execCmds = new List<string>();
+        List<string> scriptFiles = new List<string>();
+        List<string> macroFiles = new List<string>();
+
+        int i = 0;
+        while (i < args.Length) {
+            string a = args[i];
+            if (a == "-h" || a == "--help") {
+                res.Output = BatchRunner.Usage();
+                return res;
+            }
+            if (a == "--batch") { i = i + 1; continue; }
+            if (a == "--json") { jsonOut = true; i = i + 1; continue; }
+            if (a == "--purge") { doPurge = true; i = i + 1; continue; }
+            if (a == "--dimreassoc") { doDimReassoc = true; i = i + 1; continue; }
+            if (a == "--audit") { doAudit = true; i = i + 1; continue; }
+            if (a == "--audit-fix") { doAudit = true; doAuditFix = true; i = i + 1; continue; }
+            if (a == "--fail-on-audit") { doAudit = true; failOnAudit = true; i = i + 1; continue; }
+            if (a == "--recover") { doRecover = true; i = i + 1; continue; }
+            if (a == "--update-fields" || a == "--fields") { doUpdateFields = true; i = i + 1; continue; }
+            if (a == "--fail-on-gaps") { failOnGaps = true; doFab = true; i = i + 1; continue; }
+            if (a == "-i" || a == "--in") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                inPath = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "-o" || a == "--out") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                outPath = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--macro") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for --macro"; return res; }
+                macroFiles.Add(args[i + 1]);
+                i = i + 2;
+                continue;
+            }
+            if (a == "-f" || a == "--format") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                format = args[i + 1].Trim().ToLower();
+                i = i + 2;
+                continue;
+            }
+            if (a == "-e" || a == "--exec") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                execCmds.Add(args[i + 1]);
+                i = i + 2;
+                continue;
+            }
+            if (a == "--script" || a == "--scr") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                scriptFiles.Add(args[i + 1]);
+                i = i + 2;
+                continue;
+            }
+            if (a == "--bom") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                bomCsvPath = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--publish") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                publishTarget = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--publish-format") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                publishFormat = args[i + 1].Trim().ToLower();
+                i = i + 2;
+                continue;
+            }
+            if (a == "--standards" || a == "--check-standards") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                standardsPath = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--standards-fix") { standardsFix = true; i = i + 1; continue; }
+            if (a == "--fail-on-standards") { failOnStandards = true; i = i + 1; continue; }
+            if (a == "--ctb") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                ctbName = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--paper") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                paperName = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--compare") {
+                if (i + 1 >= args.Length) { res.ExitCode = 1; res.Error = "Missing value for " + a; return res; }
+                comparePath = args[i + 1];
+                i = i + 2;
+                continue;
+            }
+            if (a == "--compare-tol") {
+                if (i + 1 >= args.Length || !BatchRunner.TryParsePosDouble(args[i + 1], out compareTol)) {
+                    res.ExitCode = 1; res.Error = "Invalid value for " + a; return res;
+                }
+                i = i + 2;
+                continue;
+            }
+            if (a == "--overkill") {
+                doOverkill = true;
+                double v = 0.0;
+                if (i + 1 < args.Length && BatchRunner.TryParsePosDouble(args[i + 1], out v)) {
+                    overkillTol = v;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (a == "--heal") {
+                doHeal = true;
+                double v = 0.0;
+                if (i + 1 < args.Length && BatchRunner.TryParsePosDouble(args[i + 1], out v)) {
+                    healTol = v;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (a == "--fab" || a == "--stats") {
+                doFab = true;
+                double v = 0.0;
+                if (i + 1 < args.Length && BatchRunner.TryParsePosDouble(args[i + 1], out v)) {
+                    fabTol = v;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (a.StartsWith("-")) {
+                res.ExitCode = 1;
+                res.Error = "Unknown option: " + a;
+                return res;
+            }
+            if (inPath == "") {
+                inPath = a;
+            } else if (outPath == "") {
+                outPath = a;
+            } else {
+                res.ExitCode = 1;
+                res.Error = "Unexpected positional argument: " + a;
+                return res;
+            }
+            i = i + 1;
+        }
+
+        if (inPath == "" && macroFiles.Count == 0 && scriptFiles.Count == 0 && execCmds.Count == 0) {
+            res.ExitCode = 1;
+            res.Error = "Missing input drawing path\n" + BatchRunner.Usage();
+            return res;
+        }
+
+        Document doc = new Document();
+        RecoverReport recRep = null;
+        if (inPath != "") {
+            if (doRecover) {
+                recRep = DrawingRecovery.Recover(inPath, doc);
+                if (!recRep.Success) {
+                    res.ExitCode = 1;
+                    res.Error = "Recover failed (" + inPath + "): " + recRep.FatalError;
+                    return res;
+                }
+            } else {
+                string openErr = doc.Open(inPath);
+                if (openErr != "") {
+                    res.ExitCode = 1;
+                    res.Error = "Open failed (" + inPath + "): " + openErr;
+                    return res;
+                }
+            }
+        }
+
+        Editor ed = new Editor(doc);
+        int overkillRemoved = 0;
+        int healedGaps = 0;
+        int purgedCount = 0;
+        AuditReport auditRep = null;
+
+        if (doAudit) {
+            auditRep = doc.Audit(doAuditFix);
+            if (failOnAudit && auditRep.Errors > auditRep.Fixed) {
+                res.ExitCode = 2;
+            }
+        }
+
+        if (doOverkill) {
+            List<Entity> scope = BatchRunner.AllEditable(doc);
+            if (scope.Count > 0) {
+                doc.Checkpoint();
+                overkillRemoved = Manufacturing.Overkill(doc, scope, overkillTol);
+                doc.Commit();
+            }
+        }
+        if (doHeal) {
+            List<Entity> scope = BatchRunner.AllEditable(doc);
+            if (scope.Count > 0) {
+                doc.Checkpoint();
+                healedGaps = Manufacturing.DetectOrHealGaps(doc, scope, healTol, true);
+                doc.Commit();
+            }
+        }
+        if (doDimReassoc) {
+            ed.Execute("dimreassoc");
+        }
+        for (int ci = 0; ci < execCmds.Count; ci = ci + 1) {
+            ed.Execute(execCmds[ci]);
+        }
+        ScriptReport scriptRep = null;
+        for (int si = 0; si < scriptFiles.Count; si = si + 1) {
+            ScriptReport sr = ScriptRunner.RunFile(ed, scriptFiles[si]);
+            if (scriptRep == null) { scriptRep = sr; }
+            else {
+                scriptRep.LinesExecuted = scriptRep.LinesExecuted + sr.LinesExecuted;
+                scriptRep.CommandsRun = scriptRep.CommandsRun + sr.CommandsRun;
+                scriptRep.Errors = scriptRep.Errors + sr.Errors;
+                if (scriptRep.FirstError == "" && sr.FirstError != "") { scriptRep.FirstError = sr.FirstError; }
+            }
+        }
+        string macroOut = "";
+        for (int mi = 0; mi < macroFiles.Count; mi = mi + 1) {
+            MacroResult mr = CadScript.RunFile(ed, macroFiles[mi]);
+            if (!mr.Ok) {
+                res.ExitCode = 1;
+                res.Error = "Macro failed (" + macroFiles[mi] + "): " + mr.Error;
+                return res;
+            }
+            if (mr.Output != "") {
+                if (macroOut != "") { macroOut = macroOut + "\n"; }
+                macroOut = macroOut + mr.Output;
+            }
+        }
+        BomReport bomRep = null;
+        if (bomCsvPath != "") {
+            bomRep = DataExtractor.Extract(doc, null, false, "");
+            if (bomCsvPath != "-") {
+                try {
+                    Document.EnsureParentDir(bomCsvPath);
+                    File.WriteAllText(bomCsvPath, bomRep.ToCsv());
+                } catch (Exception) {
+                    res.ExitCode = 1;
+                    res.Error = "Cannot write BOM CSV: " + bomCsvPath;
+                    return res;
+                }
+            }
+        }
+        if (doPurge) {
+            purgedCount = doc.Purge();
+        }
+        FieldUpdateReport fieldRep = null;
+        if (doUpdateFields) {
+            fieldRep = FieldEvaluator.UpdateAll(doc);
+        }
+        StandardsReport stdRep = null;
+        if (standardsPath != "") {
+            stdRep = StandardsChecker.CheckFile(doc, standardsPath, standardsFix);
+            if (stdRep.Error != "") {
+                res.ExitCode = 1;
+                res.Error = stdRep.Error;
+                return res;
+            }
+            if (failOnStandards && stdRep.RemainingCount() > 0) {
+                res.ExitCode = 2;
+            }
+        }
+        PublishReport pubRep = null;
+        if (publishTarget != "") {
+            pubRep = SheetPublisher.Publish(doc, publishTarget, publishFormat, ctbName, null);
+            if (pubRep.Errors > 0) {
+                res.ExitCode = 1;
+                res.Error = "Publish failed with " + Convert.ToString(pubRep.Errors) + " error(s)";
+                return res;
+            }
+        }
+
+        CompareReport cmpRep = null;
+        if (comparePath != "") {
+            cmpRep = DrawingCompare.RunFiles(doc, comparePath, compareTol, "");
+            if (cmpRep.Error != "") {
+                res.ExitCode = 1;
+                res.Error = "Compare failed: " + cmpRep.Error;
+                return res;
+            }
+        }
+
+        if (outPath != "") {
+            Document exportDoc = cmpRep != null ? DrawingCompare.BuildDiffDocument(cmpRep) : doc;
+            string fmt = format;
+            if (fmt == "") {
+                string low = outPath.ToLower();
+                if (low.EndsWith(".zcad")) { fmt = "zcad"; }
+                else if (low.EndsWith(".svg")) { fmt = "svg"; }
+                else if (low.EndsWith(".pdf")) { fmt = "pdf"; }
+                else if (low.EndsWith(".dxf")) { fmt = "dxf"; }
+                else { fmt = "dxf"; }
+            }
+            string saveErr = "";
+            if (fmt == "zcad") {
+                saveErr = exportDoc.Save(outPath);
+            } else if (fmt == "svg") {
+                saveErr = SvgIO.ExportTo(exportDoc, outPath);
+            } else if (fmt == "dxf") {
+                saveErr = DxfIO.ExportTo(exportDoc, outPath);
+            } else if (fmt == "dxf2010" || fmt == "r2010") {
+                saveErr = DxfIO.ExportToR2010(exportDoc, outPath);
+            } else if (fmt == "pdf") {
+                Document.EnsureParentDir(outPath);
+                List<PlotSettings> sheets = new List<PlotSettings>();
+                if (exportDoc.Sheets.Count > 0) {
+                    for (int si = 0; si < exportDoc.Sheets.Count; si = si + 1) {
+                        PlotSettings ps = exportDoc.Sheets[si].Copy();
+                        if (ctbName != "") { ps.CtbName = ctbName; }
+                        if (paperName != "") { ps.Paper = paperName; }
+                        sheets.Add(ps);
+                    }
+                } else {
+                    PlotSettings ps = new PlotSettings();
+                    if (ctbName != "") { ps.CtbName = ctbName; }
+                    if (paperName != "") { ps.Paper = paperName; }
+                    sheets.Add(ps);
+                }
+                saveErr = Plotter.ExportPdf(exportDoc, sheets, outPath, "", Path.GetFileName(inPath));
+            } else {
+                res.ExitCode = 1;
+                res.Error = "Unsupported output format: " + fmt;
+                return res;
+            }
+            if (saveErr != "") {
+                res.ExitCode = 1;
+                res.Error = "Export failed (" + outPath + "): " + saveErr;
+                return res;
+            }
+        }
+
+        FabStats fab = null;
+        if (doFab) {
+            List<Entity> vis = new List<Entity>();
+            for (int ei = 0; ei < doc.Entities.Count; ei = ei + 1) {
+                if (doc.IsVisible(doc.Entities[ei])) { vis.Add(doc.Entities[ei]); }
+            }
+            fab = Manufacturing.ComputeFabStats(doc, vis, fabTol);
+            if (failOnGaps && (fab.GapCount > 0 || fab.OpenContours > 0)) {
+                res.ExitCode = 2;
+            }
+        }
+
+        if (jsonOut) {
+            JsonValue root = JsonValue.NewObject();
+            root.PutBool("ok", res.ExitCode == 0);
+            root.PutInt("exitCode", res.ExitCode);
+            root.PutStr("input", inPath);
+            if (outPath != "") { root.PutStr("output", outPath); }
+            root.PutInt("entities", doc.Entities.Count);
+            root.PutInt("layers", doc.Layers.Count);
+            if (doOverkill) { root.PutInt("overkillRemoved", overkillRemoved); }
+            if (doHeal) { root.PutInt("healedGaps", healedGaps); }
+            if (doPurge) { root.PutInt("purged", purgedCount); }
+            if (auditRep != null) {
+                JsonValue aj = JsonValue.NewObject();
+                auditRep.Write(aj);
+                root.Put("audit", aj);
+            }
+            if (recRep != null) {
+                JsonValue rj = JsonValue.NewObject();
+                recRep.WriteJson(rj);
+                root.Put("recover", rj);
+            }
+            if (fieldRep != null) {
+                JsonValue flj = JsonValue.NewObject();
+                fieldRep.WriteJson(flj);
+                root.Put("fields", flj);
+            }
+            if (scriptRep != null) {
+                JsonValue sj = JsonValue.NewObject();
+                scriptRep.WriteJson(sj);
+                root.Put("script", sj);
+            }
+            if (bomRep != null) {
+                JsonValue bj = JsonValue.NewObject();
+                bomRep.WriteJson(bj);
+                root.Put("bom", bj);
+            }
+            if (stdRep != null) {
+                JsonValue stj = JsonValue.NewObject();
+                stdRep.WriteJson(stj);
+                root.Put("standards", stj);
+            }
+            if (pubRep != null) {
+                JsonValue pj = JsonValue.NewObject();
+                pubRep.WriteJson(pj);
+                root.Put("publish", pj);
+            }
+            if (cmpRep != null) { root.Put("compare", cmpRep.ToJson()); }
+            if (fab != null) {
+                JsonValue fj = JsonValue.NewObject();
+                fj.PutInt("closedContours", fab.ClosedContours);
+                fj.PutInt("openContours", fab.OpenContours);
+                fj.PutInt("circles", fab.Circles);
+                fj.PutDouble("cutLength", fab.CutLength);
+                fj.PutDouble("netArea", fab.NetArea);
+                fj.PutDouble("width", fab.Width);
+                fj.PutDouble("height", fab.Height);
+                fj.PutInt("gapCount", fab.GapCount);
+                root.Put("fab", fj);
+            }
+            if (macroOut != "") { root.PutStr("macroOutput", macroOut); }
+            res.Output = root.ToJson();
+        } else {
+            string srcLabel = inPath != "" ? inPath : "(new)";
+            string msg = "OK: " + srcLabel + " (" + Convert.ToString(doc.Entities.Count) + " entities, "
+                + Convert.ToString(doc.Layers.Count) + " layers)";
+            if (doOverkill) { msg = msg + " | overkill=" + Convert.ToString(overkillRemoved); }
+            if (doHeal) { msg = msg + " | heal=" + Convert.ToString(healedGaps); }
+            if (doPurge) { msg = msg + " | purge=" + Convert.ToString(purgedCount); }
+            if (outPath != "") { msg = msg + " -> " + outPath; }
+            if (macroOut != "") { msg = msg + "\n" + macroOut; }
+            if (auditRep != null) { msg = msg + "\nAudit: " + auditRep.Summary(); }
+            if (recRep != null) { msg = msg + "\n" + recRep.Summary(); }
+            if (fieldRep != null) { msg = msg + "\nFields: " + fieldRep.Summary(); }
+            if (scriptRep != null) { msg = msg + "\nScript: " + scriptRep.Summary(); }
+            if (bomRep != null) { msg = msg + "\nBOM: " + bomRep.Summary(); }
+            if (cmpRep != null) { msg = msg + "\n" + cmpRep.Summary(); }
+            if (fab != null) {
+                msg = msg + "\nFab: " + Convert.ToString(fab.ClosedContours) + " closed ("
+                    + Convert.ToString(fab.Circles) + " circles), "
+                    + Convert.ToString(fab.OpenContours) + " open, Cut=" + Geo.Fmt(fab.CutLength)
+                    + ", Area=" + Geo.Fmt(fab.NetArea) + ", Size=" + Geo.Fmt(fab.Width) + "x" + Geo.Fmt(fab.Height)
+                    + ", Gaps=" + Convert.ToString(fab.GapCount);
+            }
+            res.Output = msg;
+        }
+        return res;
+    }
+
+    static List<Entity> AllEditable(Document doc) {
+        List<Entity> outp = new List<Entity>();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.IsEditable(doc.Entities[i])) { outp.Add(doc.Entities[i]); }
+        }
+        return outp;
+    }
+}

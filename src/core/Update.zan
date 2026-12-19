@@ -1,0 +1,302 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+/* 自动更新的数据模型（与网络、界面无关，便于单元测试）。
+ *
+ * 发布目录（上传到对象存储 / CDN）：
+ *   <base>/stable.json、<base>/beta.json      频道索引（更新密钥签名）
+ *   <base>/<版本>/ZanCAD-<版本>-<平台>.zip      安装包（Zan.AppUpdate 格式）
+ *   <base>/<版本>/ZanCAD-<版本>-<平台>.manifest.json   文件清单（同一把密钥签名）
+ *
+ * 频道索引：{"format":"zancad-channel-1","payload":"<JSON 字符串>","sig":"<hex>"}
+ * payload：{"product":"zancad","channel":"stable","version":"1.0.1","release_date":<Unix 秒>,
+ *           "page":"<发布说明网页，可空>","notes":{"en":"…","zh":"…"},
+ *           "platforms":{"macos-arm64":{"package":"相对或绝对 URL","manifest":"…","size":N,"sha256":"…"}, …}}
+ */
+public class ReleaseInfo {
+    public string Channel = "";
+    public string Version = "";
+    public long ReleaseDate;
+    public string Page = "";
+    public JsonValue Notes;
+    public string Platform = "";
+    public string PackageUrl = "";
+    public string ManifestUrl = "";
+    public long Size;
+    public string Sha256 = "";
+
+    public const string Format = "zancad-channel-1";
+
+    public string NotesFor(string lang) {
+        if (Notes == null || !Notes.IsObject()) { return ""; }
+        string n = Notes.Str(lang, "");
+        if (n == "" && lang.Contains("-")) { n = Notes.Str(lang.Substring(0, lang.IndexOf("-")), ""); }
+        if (n == "") { n = Notes.Str("en", ""); }
+        return n;
+    }
+
+    // 解析并验签频道索引，取出本平台的条目。任何一项不对都返回 null（不更新）。
+    public static ReleaseInfo FromIndex(string text, string anchors, string channel, string platform) {
+        string payload = SignedJson.VerifiedPayload(text, ReleaseInfo.Format, anchors);
+        if (payload == "") { return null; }
+        JsonValue p = null;
+        try { p = JsonValue.Parse(payload); } catch (Exception) { p = null; }
+        if (p == null || !p.IsObject()) { return null; }
+        if (p.Str("product", "") != "zancad" || p.Str("channel", "") != channel) { return null; }
+        ReleaseInfo r = new ReleaseInfo();
+        r.Channel = channel;
+        r.Version = p.Str("version", "");
+        r.ReleaseDate = p.Long("release_date", 0);
+        r.Page = p.Str("page", "");
+        r.Notes = p.Get("notes");
+        if (r.Version == "" || !SemVer.Valid(r.Version)) { return null; }
+        JsonValue plats = p.Get("platforms");
+        if (plats == null || !plats.IsObject()) { return null; }
+        JsonValue e = plats.Get(platform);
+        if (e == null || !e.IsObject()) { return r; }   // 这个平台没有新包：只能提示去网页下载
+        r.Platform = platform;
+        r.PackageUrl = e.Str("package", "");
+        r.ManifestUrl = e.Str("manifest", "");
+        r.Size = e.Long("size", 0);
+        r.Sha256 = e.Str("sha256", "").ToLower();
+        if (r.PackageUrl == "" || r.ManifestUrl == "" || r.Size <= 0 || r.Sha256.Length != 64) {
+            r.Platform = "";
+            r.PackageUrl = "";
+            r.ManifestUrl = "";
+        }
+        return r;
+    }
+
+    public bool HasPackage() { return Platform != "" && PackageUrl != ""; }
+
+    // 相对 URL 以频道索引所在目录为基准。
+    public static string Resolve(string baseUrl, string url) {
+        if (url.Contains("://")) { return url; }
+        string b = baseUrl;
+        if (!b.EndsWith("/")) { b = b + "/"; }
+        if (url.StartsWith("/")) { url = url.Substring(1); }
+        return b + url;
+    }
+}
+
+// 带签名的 JSON 外壳：payload 原样签名。
+public class SignedJson {
+    public static string Wrap(string format, string payload, string sigHex) {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("format", format);
+        o.PutStr("payload", payload);
+        o.PutStr("sig", sigHex);
+        return o.ToJson();
+    }
+
+    public static string SignPayload(string payload, string privatePem) {
+        RsaKey k = RsaKey.FromPrivatePem(privatePem);
+        if (k == null || !k.HasPrivateKey()) { return ""; }
+        byte[] sig;
+        if (k.hasCrt) {
+            sig = Rsa.SignPkcs1Sha256Crt(payload, payload.Length, k.modulus, k.modulusLength,
+                k.privateExponent, k.privateExponentLength, k.prime1, k.prime1Length, k.prime2, k.prime2Length,
+                k.exponent1, k.exponent1Length, k.exponent2, k.exponent2Length, k.coefficient, k.coefficientLength);
+        } else {
+            sig = Rsa.SignPkcs1Sha256(payload, payload.Length, k.modulus, k.modulusLength,
+                k.privateExponent, k.privateExponentLength);
+        }
+        if (sig == null) { return ""; }
+        return Hex.Encode(sig, k.modulusLength);
+    }
+
+    public static string AnchorOf(string pem) {
+        RsaKey k = RsaKey.FromPrivatePem(pem);
+        if (k == null) { k = RsaKey.FromPublicPem(pem); }
+        if (k == null) { return ""; }
+        return TrustedRsaKeys.Single(Hex.Encode(k.modulus, k.modulusLength),
+            Hex.Encode(k.publicExponent, k.publicExponentLength));
+    }
+
+    // "YYYY-MM-DD" → 当天 00:00 UTC 的 Unix 秒；格式不对返回 -1。
+    public static long ParseDate(string s) {
+        string t = s.Trim();
+        if (t.Length != 10 || t[4] != '-' || t[7] != '-') { return -1; }
+        int y = 0;
+        int m = 0;
+        int dd = 0;
+        if (!int.TryParse(t.Substring(0, 4), out y) || !int.TryParse(t.Substring(5, 2), out m)
+            || !int.TryParse(t.Substring(8, 2), out dd)) { return -1; }
+        if (m < 1 || m > 12 || dd < 1 || dd > 31) { return -1; }
+        int yy = m <= 2 ? y - 1 : y;
+        int era = (yy >= 0 ? yy : yy - 399) / 400;
+        int yoe = yy - era * 400;
+        int mp = (m + 9) % 12;
+        int doy = (153 * mp + 2) / 5 + dd - 1;
+        int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long days = (long)era * 146097 + (long)doe - 719468;
+        return days * 86400;
+    }
+
+    // Unix 秒 → "YYYY-MM-DD"（UTC）。
+    public static string FormatDate(long t) {
+        long z = t / 86400 + 719468;
+        long era = (z >= 0 ? z : z - 146096) / 146097;
+        long doe = z - era * 146097;
+        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        long y = yoe + era * 400;
+        long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        long mp = (5 * doy + 2) / 153;
+        long d = doy - (153 * mp + 2) / 5 + 1;
+        long m = mp < 10 ? mp + 3 : mp - 9;
+        if (m <= 2) { y = y + 1; }
+        return Convert.ToString(y) + "-" + (m < 10 ? "0" : "") + Convert.ToString(m) + "-" + (d < 10 ? "0" : "") + Convert.ToString(d);
+    }
+
+    public static string Sign(string format, string payload, string privatePem) {
+        string sig = SignedJson.SignPayload(payload, privatePem);
+        if (sig == "") { return ""; }
+        return SignedJson.Wrap(format, payload, sig);
+    }
+
+    // 返回验签通过的 payload；格式不符或签名无效返回 ""。
+    public static string VerifiedPayload(string text, string format, string anchors) {
+        if (text == null || text.Length == 0 || text.Length > 1048576 || anchors == "") { return ""; }
+        JsonValue o = null;
+        try { o = JsonValue.Parse(text); } catch (Exception) { o = null; }
+        if (o == null || !o.IsObject() || o.Str("format", "") != format) { return ""; }
+        string payload = o.Str("payload", "");
+        string sig = o.Str("sig", "").ToLower();
+        if (payload == "" || sig == "") { return ""; }
+        if (!TrustedRsaKeys.VerifyHex(anchors, payload, sig)) { return ""; }
+        return payload;
+    }
+}
+
+// 版本号：主.次.修订[-预发布]，预发布段按点分隔、数字段按数值比较（与语义化版本一致）。
+// 1.0.0-beta.1 < 1.0.0-beta.2 < 1.0.0-rc.1 < 1.0.0 < 1.0.1
+public class SemVer {
+    public static bool Valid(string v) {
+        string core = v;
+        int dash = v.IndexOf("-");
+        if (dash >= 0) { core = v.Substring(0, dash); if (dash == v.Length - 1) { return false; } }
+        List<string> parts = core.Split('.');
+        if (parts.Count != 3) { return false; }
+        for (int i = 0; i < 3; i = i + 1) {
+            if (!SemVer.IsNum(parts[i])) { return false; }
+        }
+        return true;
+    }
+
+    static bool IsNum(string s) {
+        if (s.Length == 0 || s.Length > 9) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if (s[i] < '0' || s[i] > '9') { return false; }
+        }
+        return true;
+    }
+
+    static int Num(string s) {
+        int n = 0;
+        int.TryParse(s, out n);
+        return n;
+    }
+
+    static int Lexical(string a, string b) {
+        for (int i = 0; i < a.Length && i < b.Length; i = i + 1) {
+            if (a[i] != b[i]) { return a[i] < b[i] ? -1 : 1; }
+        }
+        if (a.Length == b.Length) { return 0; }
+        return a.Length < b.Length ? -1 : 1;
+    }
+
+    // a < b → 负数；相等 → 0；a > b → 正数。
+    public static int Compare(string a, string b) {
+        string ac = a;
+        string ap = "";
+        string bc = b;
+        string bp = "";
+        int da = a.IndexOf("-");
+        if (da >= 0) { ac = a.Substring(0, da); ap = a.Substring(da + 1); }
+        int db = b.IndexOf("-");
+        if (db >= 0) { bc = b.Substring(0, db); bp = b.Substring(db + 1); }
+        List<string> x = ac.Split('.');
+        List<string> y = bc.Split('.');
+        for (int i = 0; i < 3; i = i + 1) {
+            int xi = i < x.Count ? SemVer.Num(x[i]) : 0;
+            int yi = i < y.Count ? SemVer.Num(y[i]) : 0;
+            if (xi != yi) { return xi < yi ? -1 : 1; }
+        }
+        if (ap == "" && bp == "") { return 0; }
+        if (ap == "") { return 1; }   // 正式版高于同号预发布
+        if (bp == "") { return -1; }
+        List<string> xs = ap.Split('.');
+        List<string> ys = bp.Split('.');
+        for (int i = 0; i < xs.Count || i < ys.Count; i = i + 1) {
+            if (i >= xs.Count) { return -1; }
+            if (i >= ys.Count) { return 1; }
+            bool xn = SemVer.IsNum(xs[i]);
+            bool yn = SemVer.IsNum(ys[i]);
+            if (xn && yn) {
+                int xi = SemVer.Num(xs[i]);
+                int yi = SemVer.Num(ys[i]);
+                if (xi != yi) { return xi < yi ? -1 : 1; }
+            } else if (xn != yn) {
+                return xn ? -1 : 1;   // 数字段低于字母段
+            } else {
+                int c = SemVer.Lexical(xs[i], ys[i]);
+                if (c != 0) { return c; }
+            }
+        }
+        return 0;
+    }
+}
+
+// 安装布局：要整体替换的根目录与平台代号。
+public class InstallLayout {
+    public static string PlatformId() {
+        #if WINDOWS
+            #if ARCH_ARM64
+            return "win-arm64";
+            #else
+            return "win-x64";
+            #endif
+        #elif LINUX
+            #if ARCH_ARM64
+            return "linux-arm64";
+            #else
+            return "linux-x64";
+            #endif
+        #else
+            #if ARCH_ARM64
+            return "macos-arm64";
+            #else
+            return "macos-x64";
+            #endif
+        #endif
+    }
+
+    // macOS 的根是 ZanCAD.app（可执行文件在 Contents/MacOS 下）；其他平台是可执行文件所在目录。
+    public static string RootFor(string exeDir) {
+        string d = exeDir;
+        while (d.EndsWith("/") || d.EndsWith("\\")) { d = d.Substring(0, d.Length - 1); }
+        if (d.EndsWith(".app/Contents/MacOS")) { return d.Substring(0, d.Length - "/Contents/MacOS".Length); }
+        return d;
+    }
+
+    public static string ParentOf(string path) {
+        int a = path.LastIndexOf("/");
+        int b = path.LastIndexOf("\\");
+        int i = a > b ? a : b;
+        return i > 0 ? path.Substring(0, i) : "";
+    }
+
+    public static string NameOf(string path) {
+        int a = path.LastIndexOf("/");
+        int b = path.LastIndexOf("\\");
+        int i = a > b ? a : b;
+        return i >= 0 ? path.Substring(i + 1) : path;
+    }
+
+    // 每天最多自动检查一次。
+    public static bool CheckDue(bool enabled, long lastCheck, long now) {
+        return enabled && now - lastCheck >= 86400;
+    }
+}

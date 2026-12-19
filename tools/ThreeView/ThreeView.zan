@@ -1,0 +1,24 @@
+using System;
+using System.IO;
+
+public class ThreeViewCli {
+    int Run(string[] args) {
+        int h=240; double size=160.0;
+        if (args.Length<4 || args.Length>6 || (args.Length>4 && !double.TryParse(args[4],out size)) || (args.Length>5 && !int.TryParse(args[5],out h)) || !(size>=1.0 && size<=10000.0) || h<48 || h>512) {
+            Console.ErrorWriteLine("ThreeView front.png side.png back.png new.obj [height_mm 1..10000] [rows 48..512]"); return 1;
+        }
+        if (File.Exists(args[3]) || !args[3].ToLower().EndsWith(".obj")) { Console.ErrorWriteLine("Choose a new .obj file."); return 2; }
+        ThreeView job=new ThreeView();
+        int status=job.Build(args[0],args[1],args[2],size,h,false);
+        if (status!=0) { Console.ErrorWriteLine(job.Error); return status; }
+        List<TriMesh3D> meshes=new List<TriMesh3D>();
+        meshes.Add(job.Mesh);
+        File.WriteAllText(args[3],Exchange3D.ExportObj(meshes));
+        Console.WriteLine("Vertices "+Convert.ToString(job.Mesh.Verts.Count)+", triangles "+Convert.ToString(job.Mesh.TriCount()));
+        return 0;
+    }
+    static int Main(string[] args) {
+        try { ThreeViewCli tool=new ThreeViewCli(); return tool.Run(args); }
+        catch (Exception ex) { Console.ErrorWriteLine(ex.Message); return 6; }
+    }
+}

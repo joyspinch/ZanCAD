@@ -1,0 +1,6 @@
+name = ZanCAD
+type = gui
+entry = src/ZanCAD.zan
+target = exe
+gen.embed = src/ZanCAD.html
+skins = 1

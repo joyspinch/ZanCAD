@@ -1,0 +1,458 @@
+using System;
+using System.IO;
+using System.Text;
+
+// SVG 导出：世界坐标 Y 向上，SVG Y 向下，导出时翻转。
+public class SvgIO {
+    public static string Export(Document doc) {
+        TextSink sb = TextSink.ToMemory();
+        SvgIO.Write(doc, sb);
+        return sb.Text();
+    }
+
+    // 分块写到文件（临时文件写完再替换目标）。返回 "" 或错误键。
+    public static string ExportTo(Document doc, string path) {
+        return Exporter.ToFile(path, doc, true);
+    }
+
+    public static void Write(Document doc, TextSink sb) {
+        BBox ext = doc.Extents();
+        if (ext.Empty) { ext = BBox.FromCorners(0.0, 0.0, 100.0, 100.0); }
+        double margin = Math.Max(ext.Width(), ext.Height()) * 0.05 + 1.0;
+        SvgCtx ctx = new SvgCtx();
+        ctx.MinX = ext.MinX - margin;
+        ctx.MaxY = ext.MaxY + margin;
+        double w = ext.Width() + margin * 2.0;
+        double h = ext.Height() + margin * 2.0;
+        ctx.ViewBox = BBox.FromCorners(ctx.MinX, ctx.MaxY - h, ctx.MinX + w, ctx.MaxY);
+        ctx.Stroke = Math.Max(w, h) / 800.0;
+        ctx.Tol = Math.Max(w, h) / 2000.0;
+
+        sb.Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.Write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + Geo.Num(w) + " " + Geo.Num(h)
+                  + "\" width=\"" + Geo.Num(w) + "mm\" height=\"" + Geo.Num(h) + "mm\">\n");
+        sb.Write("<rect x=\"0\" y=\"0\" width=\"" + Geo.Num(w) + "\" height=\"" + Geo.Num(h) + "\" fill=\"#1f2329\"/>\n");
+        // 按 doc.Entities 真实绘制顺序输出连续图层 <g> 分段（保留 WIPEOUT / SORTENTSTABLE 遮挡层级），
+        // 且每个可见图层首次出现仍带 id="layer-Name" 兼容既有按图层 ID 索引的工具。
+        Dictionary<string, bool> emittedLayerId = new Dictionary<string, bool>();
+        string openLayer = null;
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (!doc.IsVisible(e)) { continue; }
+            if (openLayer != e.Layer) {
+                if (openLayer != null) { sb.Write("</g>\n"); }
+                string attr = "";
+                if (!emittedLayerId.ContainsKey(e.Layer)) {
+                    emittedLayerId.Add(e.Layer, true);
+                    attr = "id=\"layer-" + SvgIO.Esc(e.Layer) + "\"";
+                } else {
+                    attr = "data-layer=\"" + SvgIO.Esc(e.Layer) + "\"";
+                }
+                sb.Write("<g " + attr + " fill=\"none\" stroke-width=\"" + Geo.Num(ctx.Stroke)
+                          + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
+                openLayer = e.Layer;
+            }
+            SvgIO.WriteEntity(doc, e, null, sb, ctx);
+        }
+        if (openLayer != null) { sb.Write("</g>\n"); }
+        sb.Write("</svg>\n");
+        sb.Flush();
+    }
+
+    // parent：外层 INSERT 已解析的三通道样式（支持嵌套块 ByBlock 与图层 0 继承）。
+    static void WriteEntity(Document doc, Entity e, ResolvedStyle parent, TextSink sb, SvgCtx ctx) {
+        ResolvedStyle st = doc.ResolveStyle(e, parent);
+        string color = Palette.Hex(st.Color);
+        string style = SvgIO.StrokeStyle(doc, st, ctx.Stroke);
+        if (e is InsertEnt) {
+            List<Entity> w = ((InsertEnt)e).World();
+            for (int i = 0; i < w.Count; i = i + 1) {
+                if (!doc.IsVisible(w[i]) && w[i].Layer != "0") { continue; }
+                SvgIO.WriteEntity(doc, w[i], st, sb, ctx);
+            }
+            return;
+        }
+        if (e is XlineEnt) {
+            double[] seg = ((XlineEnt)e).ClipInBox(ctx.ViewBox);
+            if (seg != null) {
+                sb.Write("<line x1=\"" + Geo.Num(seg[0] - ctx.MinX) + "\" y1=\"" + Geo.Num(ctx.MaxY - seg[1])
+                         + "\" x2=\"" + Geo.Num(seg[2] - ctx.MinX) + "\" y2=\"" + Geo.Num(ctx.MaxY - seg[3])
+                         + "\" stroke=\"" + color + "\"" + style + "/>\n");
+            }
+            return;
+        }
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            sb.Write("<circle cx=\"" + Geo.Num(c.C.X - ctx.MinX) + "\" cy=\"" + Geo.Num(ctx.MaxY - c.C.Y)
+                      + "\" r=\"" + Geo.Num(c.R) + "\" stroke=\"" + color + "\"" + style + "/>\n");
+            return;
+        }
+        if (e is PointEnt) {
+            PointEnt pt = (PointEnt)e;
+            double half = doc.PdSize > 0.0 ? doc.PdSize * 0.5 : Math.Max(ctx.Tol * 6.0, 1.5);
+            List<double> segs = new List<double>();
+            bool drawDot = false; bool drawCircle = false; bool drawSquare = false;
+            PointEnt.BuildSymbol(pt.P, doc.PdMode, half, segs, out drawDot, out drawCircle, out drawSquare);
+            if (drawDot) {
+                sb.Write("<circle cx=\"" + Geo.Num(pt.P.X - ctx.MinX) + "\" cy=\"" + Geo.Num(ctx.MaxY - pt.P.Y)
+                          + "\" r=\"" + Geo.Num(Math.Max(ctx.Tol * 1.5, 0.3)) + "\" fill=\"" + color + "\" stroke=\"none\"/>\n");
+            }
+            if (drawCircle) {
+                sb.Write("<circle cx=\"" + Geo.Num(pt.P.X - ctx.MinX) + "\" cy=\"" + Geo.Num(ctx.MaxY - pt.P.Y)
+                          + "\" r=\"" + Geo.Num(half) + "\" stroke=\"" + color + "\"" + style + "/>\n");
+            }
+            if (segs.Count >= 4) {
+                sb.Write("<path stroke=\"" + color + "\"" + style + " d=\"");
+                for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                    sb.Write("M" + Geo.Num(segs[k] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 1])
+                             + " L" + Geo.Num(segs[k + 2] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 3]) + " ");
+                }
+                sb.Write("\"/>\n");
+            }
+            return;
+        }
+        if (e is TextEnt) {
+            TextEnt t = (TextEnt)e;
+            TextStyle ts = doc.FindTextStyle(t.StyleName);
+            bool isVert = ts != null && ts.Vertical;
+            double effWf = (ts != null && ts.WidthFactor > 0.0 ? ts.WidthFactor : 1.0) * (t.WidthFactor > 1e-4 ? t.WidthFactor : 1.0);
+            double effOb = (ts != null ? ts.Oblique : 0.0) + t.Oblique;
+            List<string> lines = t.Lines();
+            if (isVert) {
+                ShxFont sf = ts != null && ts.IsShx() ? ts.ResolveShx() : ShxFont.BuiltInSimplex();
+                if (sf == null) { sf = ShxFont.BuiltInSimplex(); }
+                List<double> segs = new List<double>();
+                for (int k = 0; k < lines.Count; k = k + 1) {
+                    P2 o = t.LineOrigin(k);
+                    sf.StrokeTextVerticalFlatEx(lines[k], o.X, o.Y, t.H, effWf, effOb, t.Rot, t.GenFlags, segs);
+                }
+                if (segs.Count >= 4) {
+                    double sw = Math.Max(ctx.Stroke * 0.5, t.H * 0.08);
+                    sb.Write("<path stroke=\"" + color + "\" stroke-width=\"" + Geo.Num(sw) + "\" d=\"");
+                    for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                        sb.Write("M" + Geo.Num(segs[k] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 1])
+                                 + " L" + Geo.Num(segs[k + 2] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 3]) + " ");
+                    }
+                    sb.Write("\"/>\n");
+                }
+                return;
+            }
+            for (int k = 0; k < lines.Count; k = k + 1) {
+                P2 o = t.LineOrigin(k);
+                SvgIO.TextRich(sb, ctx, o.X, o.Y, t.H, t.Rot, t.GenFlags, effWf, effOb, false, false, lines[k], color, "start");
+            }
+            return;
+        }
+        if (e is MTextEnt) {
+            MTextEnt mt = (MTextEnt)e;
+            if (mt.HasBgMask()) {
+                List<P2> mcs = mt.BgMaskCorners();
+                string fillCol = (mt.BgMask & 2) != 0 || mt.BgColor == 0 ? "#1f2329" : Palette.Hex(mt.BgColor);
+                sb.Write("<polygon fill=\"" + fillCol + "\" stroke=\"none\" points=\"");
+                for (int k = 0; k < mcs.Count; k = k + 1) {
+                    if (k > 0) { sb.Write(" "); }
+                    sb.Write(Geo.Num(mcs[k].X - ctx.MinX) + "," + Geo.Num(ctx.MaxY - mcs[k].Y));
+                }
+                sb.Write("\"/>\n");
+            }
+            TextStyle ts = doc.FindTextStyle(mt.StyleName);
+            int gfl = mt.FlipY ? 4 : 0;
+            if (DxfText.HasRichFormatting(mt.Text)) {
+                List<MTextLayoutItem> items = DxfText.LayoutRichMText(mt, ts);
+                double baseWf = ts != null && ts.WidthFactor > 0.0 ? ts.WidthFactor : 1.0;
+                double baseOb = ts != null ? ts.Oblique : 0.0;
+                for (int i = 0; i < items.Count; i = i + 1) {
+                    MTextLayoutItem it = items[i];
+                    string rc = it.Color != 0 ? Palette.Hex(it.Color) : color;
+                    if (it.IsLine) {
+                        P2 pa = mt.LocalToWorld(it.X, it.Y);
+                        P2 pb = mt.LocalToWorld(it.X2, it.Y2);
+                        double lw = Math.Max(ctx.Stroke * 0.5, it.H * 0.06);
+                        sb.Write("<line x1=\"" + Geo.Num(pa.X - ctx.MinX) + "\" y1=\"" + Geo.Num(ctx.MaxY - pa.Y)
+                                 + "\" x2=\"" + Geo.Num(pb.X - ctx.MinX) + "\" y2=\"" + Geo.Num(ctx.MaxY - pb.Y)
+                                 + "\" stroke=\"" + rc + "\" stroke-width=\"" + Geo.Num(lw) + "\"/>\n");
+                    } else {
+                        P2 orig = mt.FlipY ? mt.LocalToWorld(it.X, it.Y + it.H) : mt.LocalToWorld(it.X, it.Y);
+                        double effWf = baseWf * (it.WidthFactor > 1e-4 ? it.WidthFactor : 1.0);
+                        double effOb = baseOb + (it.Italic ? (it.Oblique - 15.0) : it.Oblique);
+                        SvgIO.TextRich(sb, ctx, orig.X, orig.Y, it.H, mt.Rot, gfl, effWf, effOb, it.Bold, it.Italic, it.Text, rc, "start");
+                    }
+                }
+                return;
+            }
+            List<string> lines = mt.WrappedLines();
+            double bw = mt.BlockWidth();
+            double bh = mt.BlockHeight();
+            double baseWf = ts != null && ts.WidthFactor > 0.0 ? ts.WidthFactor : 1.0;
+            double baseOb = ts != null ? ts.Oblique : 0.0;
+            double radPlain = Geo.Rad(mt.Rot);
+            double fdx = mt.FlipY ? mt.H * Math.Sin(radPlain) : 0.0;
+            double fdy = mt.FlipY ? -mt.H * Math.Cos(radPlain) : 0.0;
+            for (int k = 0; k < lines.Count; k = k + 1) {
+                P2 o = mt.LineOrigin(k, lines, bw, bh);
+                SvgIO.TextRich(sb, ctx, o.X + fdx, o.Y + fdy, mt.H, mt.Rot, gfl, baseWf, baseOb, false, false, lines[k], color, "start");
+            }
+            return;
+        }
+        if (e is AttDefEnt) {
+            AttDefEnt ad = (AttDefEnt)e;
+            if (!ad.IsInvisible()) {
+                SvgIO.WriteEntity(doc, ad.AsTextEnt(null), parent, sb, ctx);
+            }
+            return;
+        }
+        if (e is PolyEnt && (((PolyEnt)e).HasVariableWidth() || ((PolyEnt)e).GlobalWidth > 1e-6)) {
+            PolyEnt pl = (PolyEnt)e;
+            List<List<P2>> ribbons = pl.WidthRibbonLoops(0.05);
+            for (int i = 0; i < ribbons.Count; i = i + 1) {
+                List<P2> l = ribbons[i];
+                if (l.Count < 3) { continue; }
+                sb.Write("<path fill=\"" + color + "\" fill-rule=\"evenodd\" stroke=\"none\" d=\"");
+                for (int k = 0; k < l.Count; k = k + 1) {
+                    sb.Write(k == 0 ? "M" : " L");
+                    sb.Write(Geo.Num(l[k].X - ctx.MinX) + " " + Geo.Num(ctx.MaxY - l[k].Y));
+                }
+                sb.Write(" Z\"/>\n");
+            }
+            int pn = pl.Pts.Count;
+            int segN = pl.Closed ? pn : pn - 1;
+            for (int i = 0; i < segN; i = i + 1) {
+                if (pl.StartWidthAt(i) > 1e-9 || pl.EndWidthAt(i) > 1e-9) { continue; }
+                P2 pa = pl.Pts[i];
+                P2 pb = pl.Pts[(i + 1) % pn];
+                double bg = pl.BulgeAt(i);
+                if (Math.Abs(bg) <= 1e-12) {
+                    sb.Write("<line x1=\"" + Geo.Num(pa.X - ctx.MinX) + "\" y1=\"" + Geo.Num(ctx.MaxY - pa.Y)
+                             + "\" x2=\"" + Geo.Num(pb.X - ctx.MinX) + "\" y2=\"" + Geo.Num(ctx.MaxY - pb.Y)
+                             + "\" stroke=\"" + color + "\"" + style + "/>\n");
+                } else {
+                    List<P2> arcPts = new List<P2>();
+                    Kernel.Tessellate(Kernel.BulgePrim(pa, pb, bg), Math.Max(ctx.Tol, 1e-4), arcPts, true);
+                    if (arcPts.Count >= 2) {
+                        sb.Write("<path fill=\"none\" stroke=\"" + color + "\"" + style + " d=\"");
+                        for (int k = 0; k < arcPts.Count; k = k + 1) {
+                            sb.Write(k == 0 ? "M" : " L");
+                            sb.Write(Geo.Num(arcPts[k].X - ctx.MinX) + " " + Geo.Num(ctx.MaxY - arcPts[k].Y));
+                        }
+                        sb.Write("\"/>\n");
+                    }
+                }
+            }
+            return;
+        }
+        if (e is HatchEnt) {
+            HatchEnt hh = (HatchEnt)e;
+            if (hh.IsSolid()) {
+                List<List<P2>> eff = hh.EffectiveLoops();
+                sb.Write("<path fill=\"" + color + "\" fill-rule=\"evenodd\" stroke=\"none\" d=\"");
+                for (int i = 0; i < eff.Count; i = i + 1) {
+                    List<P2> l = eff[i];
+                    for (int k = 0; k < l.Count; k = k + 1) {
+                        sb.Write(k == 0 ? "M" : " L");
+                        sb.Write(Geo.Num(l[k].X - ctx.MinX) + " " + Geo.Num(ctx.MaxY - l[k].Y));
+                    }
+                    sb.Write(" Z ");
+                }
+                sb.Write("\"/>\n");
+            } else {
+                List<double> segs = hh.PatternSegments();
+                sb.Write("<path stroke=\"" + color + "\" d=\"");
+                for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                    sb.Write("M" + Geo.Num(segs[k] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 1])
+                             + " L" + Geo.Num(segs[k + 2] - ctx.MinX) + " " + Geo.Num(ctx.MaxY - segs[k + 3]) + " ");
+                }
+                sb.Write("\"/>\n");
+            }
+            return;
+        }
+        if (e is WipeoutEnt) {
+            WipeoutEnt wo = (WipeoutEnt)e;
+            if (wo.Pts.Count >= 3) {
+                sb.Write("<polygon fill=\"#1f2329\" stroke=\"" + (wo.ShowFrame ? color : "none") + "\"" + style + " points=\"");
+                for (int k = 0; k < wo.Pts.Count; k = k + 1) {
+                    if (k > 0) { sb.Write(" "); }
+                    sb.Write(Geo.Num(wo.Pts[k].X - ctx.MinX) + "," + Geo.Num(ctx.MaxY - wo.Pts[k].Y));
+                }
+                sb.Write("\"/>\n");
+            }
+            return;
+        }
+        if (e is ImageEnt) {
+            ImageEnt im = (ImageEnt)e;
+            double sx = im.P.X - ctx.MinX;
+            double sy = ctx.MaxY - (im.P.Y + im.H);
+            string op = im.Fade > 0 ? " opacity=\"" + Geo.FmtPrec(1.0 - (double)im.Fade / 100.0, 2) + "\"" : "";
+            string rotAttr = Math.Abs(im.Rot) > 1e-4
+                ? " transform=\"rotate(" + Geo.Num(-im.Rot) + " " + Geo.Num(im.P.X - ctx.MinX) + " " + Geo.Num(ctx.MaxY - im.P.Y) + ")\""
+                : "";
+            List<P2> bnd = im.BoundaryWorld();
+            if (im.HasClip() && bnd.Count >= 3) {
+                ctx.ClipSeq = ctx.ClipSeq + 1;
+                string cid = "imgclip_" + Convert.ToString(ctx.ClipSeq);
+                sb.Write("<clipPath id=\"" + cid + "\"><polygon points=\"");
+                for (int k = 0; k < bnd.Count; k = k + 1) {
+                    if (k > 0) { sb.Write(" "); }
+                    sb.Write(Geo.Num(bnd[k].X - ctx.MinX) + "," + Geo.Num(ctx.MaxY - bnd[k].Y));
+                }
+                sb.Write("\"/></clipPath>\n");
+                sb.Write("<g clip-path=\"url(#" + cid + ")\">");
+                sb.Write("<image href=\"" + SvgIO.Esc(im.FilePath) + "\" x=\"" + Geo.Num(sx) + "\" y=\"" + Geo.Num(sy)
+                         + "\" width=\"" + Geo.Num(im.W) + "\" height=\"" + Geo.Num(im.H) + "\" preserveAspectRatio=\"none\"" + op + rotAttr + "/>");
+                sb.Write("</g>\n");
+            } else {
+                sb.Write("<image href=\"" + SvgIO.Esc(im.FilePath) + "\" x=\"" + Geo.Num(sx) + "\" y=\"" + Geo.Num(sy)
+                         + "\" width=\"" + Geo.Num(im.W) + "\" height=\"" + Geo.Num(im.H) + "\" preserveAspectRatio=\"none\"" + op + rotAttr + "/>\n");
+            }
+            if (im.ShowFrame && bnd.Count >= 3) {
+                sb.Write("<polygon fill=\"none\" stroke=\"" + color + "\"" + style + " points=\"");
+                for (int k = 0; k < bnd.Count; k = k + 1) {
+                    if (k > 0) { sb.Write(" "); }
+                    sb.Write(Geo.Num(bnd[k].X - ctx.MinX) + "," + Geo.Num(ctx.MaxY - bnd[k].Y));
+                }
+                sb.Write("\"/>\n");
+            }
+            return;
+        }
+        List<List<P2>> polys = new List<List<P2>>();
+        e.Outline(polys, ctx.Tol);
+        for (int p = 0; p < polys.Count; p = p + 1) {
+            List<P2> pl = polys[p];
+            if (pl.Count < 2) { continue; }
+            sb.Write("<path stroke=\"" + color + "\"" + style + " d=\"");
+            for (int k = 0; k < pl.Count; k = k + 1) {
+                sb.Write(k == 0 ? "M" : " L");
+                sb.Write(Geo.Num(pl[k].X - ctx.MinX) + " " + Geo.Num(ctx.MaxY - pl[k].Y));
+            }
+            sb.Write("\"/>\n");
+        }
+        if (e is DimBase) {
+            DimBase d = (DimBase)e;
+            P2 tc = d.TextCenter();
+            SvgIO.Text(sb, ctx, tc.X, tc.Y, d.H, d.TextRot(), d.Label(), color, "middle");
+        } else if (e is LeaderEnt) {
+            List<TextEnt> lts = ((LeaderEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                SvgIO.Text(sb, ctx, lts[i].P.X, lts[i].P.Y, lts[i].H, lts[i].Rot, lts[i].Text, color, "start");
+            }
+        } else if (e is ToleranceEnt) {
+            List<TextEnt> lts = ((ToleranceEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                SvgIO.Text(sb, ctx, lts[i].P.X, lts[i].P.Y, lts[i].H, lts[i].Rot, lts[i].Text, color, "start");
+            }
+        } else if (e is TableEnt) {
+            List<TextEnt> lts = ((TableEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                SvgIO.Text(sb, ctx, lts[i].P.X, lts[i].P.Y, lts[i].H, lts[i].Rot, lts[i].Text, color, "start");
+            }
+        }
+    }
+
+    // anchor="start"：(x,y) 为基线左端；"middle"：(x,y) 为文字中心。
+    static void Text(TextSink sb, SvgCtx ctx, double x, double y, double h, double rot, string text, string color, string anchor) {
+        SvgIO.TextEx(sb, ctx, x, y, h, rot, 0, text, color, anchor);
+    }
+
+    static void TextEx(TextSink sb, SvgCtx ctx, double x, double y, double h, double rot, int genFlags, string text, string color, string anchor) {
+        SvgIO.TextRich(sb, ctx, x, y, h, rot, genFlags, 1.0, 0.0, false, false, text, color, anchor);
+    }
+
+    static void TextRich(TextSink sb, SvgCtx ctx, double x, double y, double h, double rot, int genFlags,
+                         double widthFactor, double oblique, bool bold, bool italic, string text, string color, string anchor) {
+        if (text == "") { return; }
+        double sx = x - ctx.MinX;
+        double sy = ctx.MaxY - y;
+        bool flipX = (genFlags & 2) != 0;
+        bool flipY = (genFlags & 4) != 0;
+        double wf = widthFactor > 1e-4 ? widthFactor : 1.0;
+        bool hasScale = flipX || flipY || Math.Abs(wf - 1.0) > 0.03;
+        bool hasSkew = Math.Abs(oblique) > 0.5;
+        string tr = "";
+        if (hasScale || hasSkew) {
+            double fx = (flipX ? -1.0 : 1.0) * wf;
+            string fy = flipY ? "-1" : "1";
+            string ops = "translate(" + Geo.Num(sx) + " " + Geo.Num(sy) + ")";
+            if (rot != 0.0) { ops = ops + " rotate(" + Geo.Num(-rot) + ")"; }
+            if (flipY) { ops = ops + " translate(0 " + Geo.Num(-h) + ")"; }
+            if (hasScale) { ops = ops + " scale(" + Geo.Num(fx) + " " + fy + ")"; }
+            if (hasSkew) { ops = ops + " skewX(" + Geo.Num(-oblique) + ")"; }
+            ops = ops + " translate(" + Geo.Num(-sx) + " " + Geo.Num(-sy) + ")";
+            tr = " transform=\"" + ops + "\"";
+        } else if (rot != 0.0) {
+            tr = " transform=\"rotate(" + Geo.Num(-rot) + " " + Geo.Num(sx) + " " + Geo.Num(sy) + ")\"";
+        }
+        string effAnchor = (flipX && anchor == "start") ? "end" : anchor;
+        string mid = effAnchor == "middle" ? " text-anchor=\"middle\" dominant-baseline=\"middle\""
+                   : (effAnchor == "end" ? " text-anchor=\"end\"" : "");
+        string fw = bold ? " font-weight=\"bold\"" : "";
+        string fs = italic ? " font-style=\"italic\"" : "";
+        sb.Write("<text x=\"" + Geo.Num(sx) + "\" y=\"" + Geo.Num(sy) + "\" font-size=\"" + Geo.Num(h * 1.3)
+                 + "\" fill=\"" + color + "\" stroke=\"none\" font-family=\"sans-serif\"" + fw + fs + mid + tr + ">"
+                 + SvgIO.Esc(text) + "</text>\n");
+    }
+
+    // 线宽（mm，世界单位按 mm 导出）与虚线图案。显式指定实体线宽（370 >= 0）时保真输出；ByLayer/Default 仅在大于 baseStroke 时加粗。
+    static string StrokeStyle(Document doc, ResolvedStyle st, double baseStroke) {
+        string s = "";
+        double w = (double)st.LineWeight / 100.0;
+        if ((st.ExplicitLw && st.LineWeight > 0) || w > baseStroke) { s = s + " stroke-width=\"" + Geo.Num(w) + "\""; }
+        else if (st.ExplicitLw && st.LineWeight == 0) { s = s + " stroke-width=\"0.05\""; }
+        List<double> pat = doc.LineTypePattern(st.LineType);
+        if (pat.Count > 0) {
+            string d = "";
+            for (int i = 0; i < pat.Count; i = i + 1) {
+                double v = Math.Abs(pat[i]) * doc.LtScale;
+                if (pat[i] == 0.0) { v = 0.001; }
+                if (i > 0) { d = d + " "; }
+                d = d + Geo.Num(v);
+            }
+            s = s + " stroke-dasharray=\"" + d + "\"";
+        }
+        return s;
+    }
+
+    public static string Esc(string s) {
+        return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+    }
+}
+
+public class SvgCtx {
+    public double MinX;
+    public double MaxY;
+    public double Stroke;
+    public double Tol;
+    public BBox ViewBox;
+    public int ClipSeq = 0;
+}
+
+// 导出到文件：写临时文件、检查结尾完整，再替换目标。
+public class Exporter {
+    public static string ToFile(string path, Document doc, bool svg) {
+        return Exporter.ToFileMode(path, doc, svg, false);
+    }
+
+    public static string ToDxf2010(string path, Document doc) {
+        return Exporter.ToFileMode(path, doc, false, true);
+    }
+
+    static string ToFileMode(string path, Document doc, bool svg, bool r2010) {
+        string tmp = SafeFile.TempPath(path);
+        try {
+            Document.EnsureParentDir(path);
+            TextSink sink = TextSink.ToFile(tmp);
+            if (svg) { SvgIO.Write(doc, sink); }
+            else if (r2010) { DxfIO.WriteR2010(doc, sink); }
+            else { DxfIO.Write(doc, sink); }
+            string text = File.ReadAllText(tmp);
+            bool complete = svg ? text.EndsWith("</svg>\n") : text.EndsWith("EOF\n");
+            if (!complete) {
+                SafeFile.DeleteQuiet(tmp);
+                return "Save verification failed";
+            }
+            SafeFile.Replace(tmp, path);
+        } catch (Exception) {
+            SafeFile.DeleteQuiet(tmp);
+            return "Cannot write file";
+        }
+        return "";
+    }
+}

@@ -1,0 +1,206 @@
+using System;
+using System.IO;
+using Zan.Drawing.Imaging.Codecs;
+
+// Orthographic photographs or drawings with transparent backgrounds.
+// The subject faces the left edge in the side image. CAD is Z up.
+public class ImageSilhouette {
+    public DecodedImage Image;
+    public int Left;
+    public int Right;
+    public int Top;
+    public int Bottom;
+    public double[] Dist;
+    public double Ratio;
+    public double Scale;
+    public double Center;
+    public bool Flip;
+
+    public bool Read(string path, bool flip) {
+        if (!path.ToLower().EndsWith(".png") || !File.Exists(path)) { return false; }
+        byte[] data = File.ReadAllBytes(path);
+        Image = ImageDecoder.DecodeBasic(data);
+        if (Image == null || !Image.IsValid()) { return false; }
+        Flip = flip;
+        Left = Image.Width; Right = -1; Top = Image.Height; Bottom = -1;
+        for (int y = 0; y < Image.Height; y = y + 1) {
+            for (int x = 0; x < Image.Width; x = x + 1) {
+                if (Image.Pixels[4*(y*Image.Width+x)+3] < 128) { continue; }
+                Left = Math.Min(Left,x); Right = Math.Max(Right,x);
+                Top = Math.Min(Top,y); Bottom = Math.Max(Bottom,y);
+            }
+        }
+        if (Bottom-Top < 8 || Right-Left < 2) { return false; }
+        if (Left == 0 && Top == 0 && Right == Image.Width-1 && Bottom == Image.Height-1) { return false; }
+        Ratio = (double)(Right-Left+1)/(double)(Bottom-Top+1);
+        Center = (Left+Right)*0.5;
+        return Ratio <= 2.0;
+    }
+
+    public int Pixel(double x, double z) {
+        int i = Offset(x,z);
+        if (i < 0 || Image.Pixels[i+3] < 128) { return 0; }
+        return unchecked((int)0xFF000000) | (Image.Pixels[i]<<16) | (Image.Pixels[i+1]<<8) | Image.Pixels[i+2];
+    }
+
+    int Offset(double x, double z) {
+        int col = (int)Math.Round(Center + (Flip ? -x : x)*Scale);
+        int row = (int)Math.Round(Bottom+0.5-z*Scale);
+        if (col<Left || col>Right || row<Top || row>Bottom) { return -1; }
+        return (row*Image.Width+col)*4;
+    }
+
+    // Two chamfer passes on a padded silhouette give sub-voxel crossings.
+    public void Prepare(int width, int height) {
+        Scale = (double)(Bottom-Top+1)/(double)height;
+        int rows = height+5;
+        int count = rows*width;
+        Dist = new double[count];
+        bool[] inside = new bool[count];
+        for (int j=0; j<count; j=j+1) {
+            int off = Offset((j%width)-(width-1)*0.5, (int)(j/width)-1.5);
+            inside[j] = off>=0 && Image.Pixels[off+3]>=128;
+            Dist[j] = 30.0;
+        }
+        for (int pass=0; pass<2; pass=pass+1) {
+            int step = pass == 0 ? 1 : -1;
+            for (int k=width+1; k<count-width-1; k=k+1) {
+                int i = pass==0 ? k : count-1-k;
+                if (i%width == 0 || i%width == width-1) { continue; }
+                if (inside[i]!=inside[i-step] || inside[i]!=inside[i-width*step]) { Dist[i]=0.5; }
+                Dist[i]=Math.Min(Dist[i],1.0+Math.Min(Dist[i-step],Dist[i-width*step]));
+                Dist[i]=Math.Min(Dist[i],1.4142+Math.Min(Dist[i-width*step-1],Dist[i-width*step+1]));
+            }
+        }
+        for (int j=0; j<count; j=j+1) { if (inside[j]) { Dist[j]=-Dist[j]; } }
+    }
+}
+
+public class ThreeView {
+    ImageSilhouette Front = new ImageSilhouette();
+    ImageSilhouette Side = new ImageSilhouette();
+    ImageSilhouette Back = new ImageSilhouette();
+    int nx;
+    int ny;
+    int nz;
+    int stride;
+    int[] cell;
+    double[] sdf;
+    double mm;
+    public TriMesh3D Mesh = new TriMesh3D();
+    public string Error = "";
+
+    static double Intersect(double a,double b) {
+        double t=Math.Max(0.0,1.45-Math.Abs(a-b));
+        return Math.Max(a,b)+t*t/(4.0*1.45);
+    }
+    bool SampleCell(int i,int x,int y,int z,int[] offsets) {
+        double sx=0.0; double sy=0.0; double sz=0.0; int crossings=0;
+        for (int j=0;j<8;j=j+1) {
+            double a=sdf[i+offsets[j]];
+            for (int axis=1;axis<=4;axis=axis*2) {
+                if ((j & axis)!=0) { continue; }
+                double b=sdf[i+offsets[j+axis]];
+                if ((a<0.0)==(b<0.0)) { continue; }
+                double u=a/(a-b);
+                sx=sx+(j & 1)+(axis==1 ? u : 0.0);
+                sy=sy+((j>>1) & 1)+(axis==2 ? u : 0.0);
+                sz=sz+((j>>2) & 1)+(axis==4 ? u : 0.0);
+                crossings=crossings+1;
+            }
+        }
+        if (crossings==0) { return false; }
+        double px=(x+sx/crossings-(nx-1)*0.5)*mm;
+        double py=(y+sy/crossings-(ny-1)*0.5)*mm;
+        double pz=(z+sz/crossings-1.5)*mm;
+        cell[i]=1+Mesh.AddVertex(new P3(px,py,pz),new P3(0,0,0));
+        return true;
+    }
+    void Quad(int i,int axis,int a,int b) {
+        if ((sdf[i]<0)==(sdf[i+axis]<0)) { return; }
+        int o=cell[i]; int first=cell[i-a]; int mid=cell[i-a-b]; int last=cell[i-b];
+        if (first==0 || mid==0 || last==0) { return; }
+        if (sdf[i]>=0.0) { int tmp=first; first=last; last=tmp; }
+        Mesh.AddTri(o-1,first-1,mid-1,Mesh.TriCount());
+        Mesh.AddTri(o-1,mid-1,last-1,Mesh.TriCount());
+    }
+
+    int Project(P3 p, P3 normal) {
+        double z=p.Z/mm;
+        int axial=normal.Y<=0 ? Front.Pixel(p.X/mm,z) : Back.Pixel(p.X/mm,z);
+        int lateral=Side.Pixel(p.Y/mm,z);
+        if (axial==0 && lateral==0) { return unchecked((int)0xFFBFC8D4); }
+        if (axial==0) { return lateral; }
+        if (lateral==0) { return axial; }
+        double sideWeight=normal.X*normal.X;
+        int rgb=unchecked((int)0xFF000000);
+        for (int shift=0;shift<24;shift=shift+8) {
+            int a=(axial>>shift)&255; int b=(lateral>>shift)&255;
+            rgb=rgb | ((int)Math.Round(a+(b-a)*sideWeight)<<shift);
+        }
+        return rgb;
+    }
+
+    // Build in isolation. Callers commit one undoable entity only on success.
+    public int Build(string front,string side,string back,double size,int h,bool paint) {
+        Mesh=new TriMesh3D(); Error="";
+        if (!(size>=1.0 && size<=10000.0) || h<48 || h>512) {
+            Error=I18n.T("Height must be 1–10000 mm and rows 48–512."); return 1;
+        }
+        string bad="";
+        if (!Front.Read(front,false)) { bad=I18n.T("Front"); }
+        else if (!Side.Read(side,false)) { bad=I18n.T("Left-facing side"); }
+        else if (!Back.Read(back,true)) { bad=I18n.T("Back"); }
+        if (bad!="") { Error=I18n.F("{0} needs a PNG with a visible subject and transparent margins.",bad); return 3; }
+        mm=size/h;
+        nx=(int)Math.Ceiling(Math.Max(Front.Ratio,Back.Ratio)*h)+7; ny=(int)Math.Ceiling(Side.Ratio*h)+7; nz=h+5;
+        stride=nx*ny;
+        if (stride*nz>16000000) { Error=I18n.T("Grid too large. Reduce the number of rows."); return 4; }
+        Front.Prepare(nx,h); Back.Prepare(nx,h); Side.Prepare(ny,h);
+        sdf=new double[stride*nz]; cell=new int[stride*nz];
+        for (int z=0;z<nz;z=z+1) {
+            for (int y=0;y<ny;y=y+1) {
+                double side=Side.Dist[z*ny+y];
+                for (int x=0;x<nx;x=x+1) {
+                    int p=z*nx+x;
+                    sdf[z*stride+y*nx+x]=Intersect(Math.Max(Front.Dist[p],Back.Dist[p]),side);
+                }
+            }
+        }
+        // Blur one voxel across the six neighbours to suppress pixel stair steps.
+        double[] tmp=new double[stride*nz];
+        for (int pass=0;pass<3;pass=pass+1) {
+            for (int i=0;i<stride*nz;i=i+1) {
+                if (i<stride || i>=stride*(nz-1) || Math.Abs(sdf[i])>4.0) { tmp[i]=sdf[i]; continue; }
+                tmp[i]=(sdf[i]*2.0+sdf[i-1]+sdf[i+1]+sdf[i-nx]+sdf[i+nx]+sdf[i-stride]+sdf[i+stride])/8.0;
+            }
+            double[] swap=sdf; sdf=tmp; tmp=swap;
+        }
+        // Surface nets. The eight corners use X, Y and Z as bits 0, 1 and 2.
+        int[] offsets=new int[] {0,1,nx,nx+1,stride,stride+1,stride+nx,stride+nx+1};
+        for (int z=1;z<nz-1;z=z+1) {
+            for (int y=1;y<ny-1;y=y+1) {
+                for (int x=1;x<nx-1;x=x+1) {
+                    int i=z*stride+y*nx+x;
+                    if (Math.Abs(sdf[i])>3.0) { continue; }
+                    if (!SampleCell(i,x,y,z,offsets)) { continue; }
+                    if (Mesh.Verts.Count>350000) { Error=I18n.T("Mesh too large. Reduce rows or clean the masks."); return 4; }
+                    Quad(i,1,nx,stride); Quad(i,nx,stride,1); Quad(i,stride,1,nx);
+                }
+            }
+        }
+        if (Mesh.TriCount()==0) { Error=I18n.T("No common silhouette. Check alignment and pose."); return 5; }
+        Features3D.EnsurePositiveVolume(Mesh);
+        Mesh.SmoothVertexNormals();
+        BBox3 bb=Mesh.Bounds3();
+        double extent=bb.MaxZ-bb.MinZ;
+        if (extent<1e-9) { Error=I18n.T("No common silhouette. Check alignment and pose."); return 5; }
+        double scale=size/extent;
+        for (int i=0;i<Mesh.Verts.Count;i=i+1) {
+            P3 p=Mesh.Verts[i];
+            if (paint) { Mesh.VertexColors.Add(Project(p,Mesh.Normals[i])); }
+            Mesh.Verts[i]=new P3(p.X*scale,p.Y*scale,(p.Z-bb.MinZ)*scale);
+        }
+        return 0;
+    }
+}

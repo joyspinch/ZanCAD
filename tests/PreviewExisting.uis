@@ -1,0 +1,15 @@
+redraw full
+clickid AssistButton
+wait 230
+clickid AssistPrompt
+type circle 5 20 25
+clickid LocalPlan
+wait 240
+dump tree duplicate.json
+clickid RiskLocate
+wait 240
+keydown 27 0
+keyup 27 0
+wait 210
+dump tree canceled.json
+quit

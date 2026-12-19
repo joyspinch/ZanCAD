@@ -1,0 +1,742 @@
+using System;
+using Zan.Json;
+using System.Text;
+
+// Phase 4 商业级三维装配操作与工业生态核：
+//   1) WorkPlaneSketch3D: 任意 3D 面工作平面草图拉伸 / 凸台合并 (BOSS3D) / 打孔与开槽切除 (HOLE3D / CUT3D)；
+//   2) Gltf3D: Khronos glTF 2.0 Binary (.glb) 与自包含 .gltf 导出（含 PBR Metallic-Roughness 材质与线性色空间转换）；
+//   3) ExplodeState3D: 非破坏性可零误差复位装配爆炸视图 (EXPLODE3D)；
+//   4) Measure3D: 双实体 3D 质心距与精确最小间隙/最近点测量 (MEASURE3D)。
+
+public class WorkPlaneSketch3D {
+    public static List<P2> MakeCircleProfile(double cx, double cy, double radius, int segs) {
+        if (segs < 8) { segs = 24; }
+        List<P2> pts = new List<P2>();
+        for (int i = 0; i < segs; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / (double)segs;
+            pts.Add(new P2(cx + radius * Math.Cos(a), cy + radius * Math.Sin(a)));
+        }
+        return pts;
+    }
+
+    public static List<P2> MakeRectProfile(double cx, double cy, double w, double h) {
+        double hw = w * 0.5; double hh = h * 0.5;
+        List<P2> pts = new List<P2>();
+        pts.Add(new P2(cx - hw, cy - hh));
+        pts.Add(new P2(cx + hw, cy - hh));
+        pts.Add(new P2(cx + hw, cy + hh));
+        pts.Add(new P2(cx - hw, cy + hh));
+        return pts;
+    }
+
+    // 在任意 3D WorkPlane3D 上将封闭 2D 轮廓从局部 zStart 拉伸至 zEnd，生成严格闭合、正体积流形网格。
+    public static TriMesh3D BuildProfileOnPlane(WorkPlane3D wp, List<P2> profile, double zStart, double zEnd) {
+        TriMesh3D m = new TriMesh3D();
+        if (wp == null || profile == null || profile.Count < 3) { return m; }
+        if (Math.Abs(zEnd - zStart) < 1e-6) { return m; }
+        double z0 = Math.Min(zStart, zEnd);
+        double z1 = Math.Max(zStart, zEnd);
+
+        // 保证局部 2D 轮廓为逆时针 CCW（底面朝 -ZAxis，顶面朝 +ZAxis）
+        List<P2> loop = new List<P2>();
+        for (int i = 0; i < profile.Count; i = i + 1) { loop.Add(profile[i]); }
+        if (Features3D.SignedArea2D(loop) < 0.0) {
+            List<P2> rev = new List<P2>();
+            for (int i = loop.Count - 1; i >= 0; i = i - 1) { rev.Add(loop[i]); }
+            loop = rev;
+        }
+        int n = loop.Count;
+        // 1) 侧面（每个侧面分配独立 FaceId = 2..n+1）
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            P3 a0 = wp.LocalToWorld(loop[i].X, loop[i].Y, z0);
+            P3 b0 = wp.LocalToWorld(loop[j].X, loop[j].Y, z0);
+            P3 b1 = wp.LocalToWorld(loop[j].X, loop[j].Y, z1);
+            P3 a1 = wp.LocalToWorld(loop[i].X, loop[i].Y, z1);
+            int fid = 2 + i;
+            m.AddFlatTri(a0, b0, b1, fid);
+            m.AddFlatTri(a0, b1, a1, fid);
+        }
+        // 2) 上下封盖（使用 Geo.TriangulateLoops，FaceId 0=底面, 1=顶面）
+        List<List<P2>> loops = new List<List<P2>>();
+        loops.Add(loop);
+        List<double> tris2d = Geo.TriangulateLoops(loops);
+        int nt = tris2d.Count / 6;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 6;
+            double ax = tris2d[k];     double ay = tris2d[k + 1];
+            double bx = tris2d[k + 2]; double by = tris2d[k + 3];
+            double cx = tris2d[k + 4]; double cy = tris2d[k + 5];
+            // 顶面 CCW (+ZAxis)
+            m.AddFlatTri(
+                wp.LocalToWorld(ax, ay, z1),
+                wp.LocalToWorld(bx, by, z1),
+                wp.LocalToWorld(cx, cy, z1), 1);
+            // 底面 CW (-ZAxis)
+            m.AddFlatTri(
+                wp.LocalToWorld(ax, ay, z0),
+                wp.LocalToWorld(cx, cy, z0),
+                wp.LocalToWorld(bx, by, z0), 0);
+        }
+        Features3D.EnsurePositiveVolume(m);
+        m.ExtractCreaseEdges(25.0);
+        return m;
+    }
+
+    // 在工作平面上向下切除（打孔/开槽）：刀具自 +0.5 向下穿入 -depth，杜绝端面共面退化。
+    public static TriMesh3D CutOnWorkPlane(TriMesh3D target, WorkPlane3D wp, List<P2> profile, double depth) {
+        if (target == null || wp == null || profile == null || profile.Count < 3 || depth <= 0.05) {
+            return new TriMesh3D();
+        }
+        TriMesh3D cutter = BuildProfileOnPlane(wp, profile, -depth, 0.5);
+        if (cutter.TriCount() == 0) { return new TriMesh3D(); }
+        return Csg3D.Boolean(target, cutter, Csg3D.Subtract);
+    }
+
+    // 在工作平面上正向生长凸台（可选布尔合并至基体）。
+    public static TriMesh3D BossOnWorkPlane(TriMesh3D target, WorkPlane3D wp, List<P2> profile, double height, bool unionWithTarget) {
+        if (wp == null || profile == null || profile.Count < 3 || height <= 0.05) {
+            return new TriMesh3D();
+        }
+        double zStart = unionWithTarget ? -0.35 : 0.0;
+        TriMesh3D boss = BuildProfileOnPlane(wp, profile, zStart, height);
+        if (boss.TriCount() == 0) { return new TriMesh3D(); }
+        if (unionWithTarget && target != null && target.TriCount() > 0) {
+            return Csg3D.Boolean(target, boss, Csg3D.Union);
+        }
+        return boss;
+    }
+}
+
+// Khronos glTF 2.0 Binary (.glb) & Self-Contained .gltf 工业标准 3D 导出器（含 PBR Metallic-Roughness 材质）。
+public class Gltf3D {
+    public static byte[] ExportGlbBytes(List<Solid3DEnt> solids, Document doc) {
+        List<int> bin = new List<int>();
+        string jsonText = BuildGltfJson(solids, doc, bin, false);
+        byte[] jsonRaw = Encoding.UTF8.GetBytes(jsonText);
+
+        // 4 字节对齐 JSON chunk（按 glTF 2.0 规范用空格 0x20 补齐）
+        int jsonPad = (4 - (jsonRaw.Length % 4)) % 4;
+        int jsonChunkLen = jsonRaw.Length + jsonPad;
+        // 4 字节对齐 BIN chunk（用 0x00 补齐）
+        int binPad = (4 - (bin.Count % 4)) % 4;
+        int binChunkLen = bin.Count + binPad;
+
+        int totalLen = 12 + 8 + jsonChunkLen + (binChunkLen > 0 ? (8 + binChunkLen) : 0);
+        byte[] outBytes = new byte[totalLen];
+        int p = 0;
+
+        // 12-byte GLB Header: magic="glTF", version=2, length=totalLen
+        WriteU32Buf(outBytes, ref p, 0x46546C67);
+        WriteU32Buf(outBytes, ref p, 2);
+        WriteU32Buf(outBytes, ref p, totalLen);
+
+        // JSON Chunk Header + Payload
+        WriteU32Buf(outBytes, ref p, jsonChunkLen);
+        WriteU32Buf(outBytes, ref p, 0x4E4F534A); // "JSON"
+        for (int i = 0; i < jsonRaw.Length; i = i + 1) { outBytes[p] = jsonRaw[i]; p = p + 1; }
+        for (int i = 0; i < jsonPad; i = i + 1) { outBytes[p] = (byte)0x20; p = p + 1; }
+
+        // BIN Chunk Header + Payload
+        if (binChunkLen > 0) {
+            WriteU32Buf(outBytes, ref p, binChunkLen);
+            WriteU32Buf(outBytes, ref p, 0x004E4942); // "BIN\0"
+            for (int i = 0; i < bin.Count; i = i + 1) { outBytes[p] = (byte)(bin[i] & 255); p = p + 1; }
+            for (int i = 0; i < binPad; i = i + 1) { outBytes[p] = (byte)0; p = p + 1; }
+        }
+        return outBytes;
+    }
+
+    public static string ExportGltfText(List<Solid3DEnt> solids, Document doc) {
+        List<int> bin = new List<int>();
+        return BuildGltfJson(solids, doc, bin, true);
+    }
+
+    static string BuildGltfJson(List<Solid3DEnt> solids, Document doc, List<int> bin, bool embedBase64) {
+        JsonValue root = JsonValue.NewObject();
+        JsonValue asset = JsonValue.NewObject();
+        asset.PutStr("version", "2.0");
+        asset.PutStr("generator", "ZanCAD 3D Parametric Engine");
+        root.Put("asset", asset);
+        root.PutInt("scene", 0);
+
+        JsonValue scenes = JsonValue.NewArray();
+        JsonValue scene0 = JsonValue.NewObject();
+        scene0.PutStr("name", "ZanCAD_Scene");
+        JsonValue sceneNodes = JsonValue.NewArray();
+        JsonValue nodes = JsonValue.NewArray();
+        JsonValue meshes = JsonValue.NewArray();
+        JsonValue materials = JsonValue.NewArray();
+        JsonValue bufferViews = JsonValue.NewArray();
+        JsonValue accessors = JsonValue.NewArray();
+
+        if (solids != null) {
+            for (int si = 0; si < solids.Count; si = si + 1) {
+                Solid3DEnt s = solids[si];
+                if (s == null || s.Mesh == null || s.Mesh.TriCount() == 0) { continue; }
+                TriMesh3D m = s.Mesh;
+                int nv = m.Verts.Count;
+                int ni = m.Tris.Count;
+                if (nv == 0 || ni == 0) { continue; }
+
+                // 1) PBR 材质（依据 Material3D 映射真实金属度/粗糙度与线性色空间基色）
+                int matIdx = materials.Count();
+                int argb = ResolveExportColor(s, doc);
+                double rLin = SrgbToLinear((double)((argb >> 16) & 255) / 255.0);
+                double gLin = SrgbToLinear((double)((argb >> 8) & 255) / 255.0);
+                double bLin = SrgbToLinear((double)(argb & 255) / 255.0);
+                double metallic = 0.72;
+                double roughness = 0.34;
+                string mn = s.MaterialName != null ? s.MaterialName : "Default";
+                if (mn == "Steel" || mn == "Aluminum" || mn == "Copper" || mn == "Brass" || mn == "Titanium") {
+                    metallic = 0.85; roughness = 0.28;
+                } else if (mn == "ABS") {
+                    metallic = 0.05; roughness = 0.55;
+                } else if (mn == "Acrylic") {
+                    metallic = 0.05; roughness = 0.14;
+                }
+                bool paint=m.HasVertexColors();
+                if (paint) { rLin=1.0; gLin=1.0; bLin=1.0; metallic=0.0; roughness=0.78; }
+                JsonValue matObj = JsonValue.NewObject();
+                matObj.PutStr("name", mn + "_" + Convert.ToString(matIdx));
+                JsonValue pbr = JsonValue.NewObject();
+                JsonValue bc = JsonValue.NewArray();
+                bc.AppendDouble(rLin); bc.AppendDouble(gLin); bc.AppendDouble(bLin); bc.AppendDouble(1.0);
+                pbr.Put("baseColorFactor", bc);
+                pbr.PutDouble("metallicFactor", metallic);
+                pbr.PutDouble("roughnessFactor", roughness);
+                matObj.Put("pbrMetallicRoughness", pbr);
+                matObj.PutBool("doubleSided", false);
+                materials.Append(matObj);
+
+                // 2) POSITION bufferView & accessor（CAD Z-up (x,y,z) -> glTF Y-up (x,z,-y)）
+                PadBin4(bin);
+                int posOffset = bin.Count;
+                double minX = 1e300; double minY = 1e300; double minZ = 1e300;
+                double maxX = -1e300; double maxY = -1e300; double maxZ = -1e300;
+                for (int i = 0; i < nv; i = i + 1) {
+                    P3 pt = m.Verts[i];
+                    double gx = pt.X; double gy = pt.Z; double gz = -pt.Y;
+                    if (gx < minX) { minX = gx; } if (gx > maxX) { maxX = gx; }
+                    if (gy < minY) { minY = gy; } if (gy > maxY) { maxY = gy; }
+                    if (gz < minZ) { minZ = gz; } if (gz > maxZ) { maxZ = gz; }
+                    AppendF32LE(bin, gx);
+                    AppendF32LE(bin, gy);
+                    AppendF32LE(bin, gz);
+                }
+                int posByteLen = nv * 12;
+                int posBvIdx = bufferViews.Count();
+                JsonValue posBv = JsonValue.NewObject();
+                posBv.PutInt("buffer", 0);
+                posBv.PutInt("byteOffset", posOffset);
+                posBv.PutInt("byteLength", posByteLen);
+                posBv.PutInt("target", 34962); // ARRAY_BUFFER
+                bufferViews.Append(posBv);
+
+                int posAccIdx = accessors.Count();
+                JsonValue posAcc = JsonValue.NewObject();
+                posAcc.PutInt("bufferView", posBvIdx);
+                posAcc.PutInt("componentType", 5126); // FLOAT
+                posAcc.PutInt("count", nv);
+                posAcc.PutStr("type", "VEC3");
+                JsonValue minA = JsonValue.NewArray(); minA.AppendDouble(minX); minA.AppendDouble(minY); minA.AppendDouble(minZ);
+                JsonValue maxA = JsonValue.NewArray(); maxA.AppendDouble(maxX); maxA.AppendDouble(maxY); maxA.AppendDouble(maxZ);
+                posAcc.Put("min", minA);
+                posAcc.Put("max", maxA);
+                accessors.Append(posAcc);
+
+                // 3) NORMAL bufferView & accessor
+                PadBin4(bin);
+                int normOffset = bin.Count;
+                for (int i = 0; i < nv; i = i + 1) {
+                    P3 nm = (i < m.Normals.Count ? m.Normals[i] : new P3(0.0, 0.0, 1.0)).Norm();
+                    AppendF32LE(bin, nm.X);
+                    AppendF32LE(bin, nm.Z);
+                    AppendF32LE(bin, -nm.Y);
+                }
+                int normBvIdx = bufferViews.Count();
+                JsonValue normBv = JsonValue.NewObject();
+                normBv.PutInt("buffer", 0);
+                normBv.PutInt("byteOffset", normOffset);
+                normBv.PutInt("byteLength", nv * 12);
+                normBv.PutInt("target", 34962);
+                bufferViews.Append(normBv);
+
+                int normAccIdx = accessors.Count();
+                JsonValue normAcc = JsonValue.NewObject();
+                normAcc.PutInt("bufferView", normBvIdx);
+                normAcc.PutInt("componentType", 5126);
+                normAcc.PutInt("count", nv);
+                normAcc.PutStr("type", "VEC3");
+                accessors.Append(normAcc);
+
+                // 4) INDICES bufferView & accessor (UNSIGNED_INT = 5125)
+                PadBin4(bin);
+                int idxOffset = bin.Count;
+                for (int i = 0; i < ni; i = i + 1) {
+                    AppendU32LE(bin, m.Tris[i]);
+                }
+                int idxBvIdx = bufferViews.Count();
+                JsonValue idxBv = JsonValue.NewObject();
+                idxBv.PutInt("buffer", 0);
+                idxBv.PutInt("byteOffset", idxOffset);
+                idxBv.PutInt("byteLength", ni * 4);
+                idxBv.PutInt("target", 34963); // ELEMENT_ARRAY_BUFFER
+                bufferViews.Append(idxBv);
+
+                int idxAccIdx = accessors.Count();
+                JsonValue idxAcc = JsonValue.NewObject();
+                idxAcc.PutInt("bufferView", idxBvIdx);
+                idxAcc.PutInt("componentType", 5125); // UNSIGNED_INT
+                idxAcc.PutInt("count", ni);
+                idxAcc.PutStr("type", "SCALAR");
+                accessors.Append(idxAcc);
+
+                // 5) Mesh & Node
+                int meshIdx = meshes.Count();
+                JsonValue meshObj = JsonValue.NewObject();
+                string partName = s.Label != "" ? s.Label : (s.SolidKind + "_" + Convert.ToString(meshIdx + 1));
+                meshObj.PutStr("name", partName);
+                JsonValue prims = JsonValue.NewArray();
+                JsonValue prim = JsonValue.NewObject();
+                JsonValue attrs = JsonValue.NewObject();
+                attrs.PutInt("POSITION", posAccIdx);
+                attrs.PutInt("NORMAL", normAccIdx);
+                if (paint) {
+                    PadBin4(bin);
+                    JsonValue colors=JsonValue.NewObject();
+                    colors.PutInt("buffer",0); colors.PutInt("byteOffset",bin.Count);
+                    colors.PutInt("byteLength",nv*12); colors.PutInt("target",34962);
+                    for (int v=0;v<nv;v=v+1) {
+                        int rgb=m.VertexColors[v];
+                        AppendF32LE(bin,SrgbToLinear(((rgb>>16)&255)/255.0));
+                        AppendF32LE(bin,SrgbToLinear(((rgb>>8)&255)/255.0));
+                        AppendF32LE(bin,SrgbToLinear((rgb&255)/255.0));
+                    }
+                    JsonValue accessor=JsonValue.NewObject();
+                    accessor.PutInt("bufferView",bufferViews.Count()); accessor.PutInt("componentType",5126);
+                    accessor.PutInt("count",nv); accessor.PutStr("type","VEC3");
+                    attrs.PutInt("COLOR_0",accessors.Count());
+                    bufferViews.Append(colors); accessors.Append(accessor);
+                }
+                prim.Put("attributes", attrs);
+                prim.PutInt("indices", idxAccIdx);
+                prim.PutInt("material", matIdx);
+                prim.PutInt("mode", 4); // TRIANGLES
+                prims.Append(prim);
+                meshObj.Put("primitives", prims);
+                meshes.Append(meshObj);
+
+                int nodeIdx = nodes.Count();
+                JsonValue nodeObj = JsonValue.NewObject();
+                nodeObj.PutStr("name", partName);
+                nodeObj.PutInt("mesh", meshIdx);
+                nodes.Append(nodeObj);
+                sceneNodes.AppendInt(nodeIdx);
+            }
+        }
+
+        scene0.Put("nodes", sceneNodes);
+        scenes.Append(scene0);
+        root.Put("scenes", scenes);
+        root.Put("nodes", nodes);
+        root.Put("materials", materials);
+        root.Put("meshes", meshes);
+        root.Put("accessors", accessors);
+        root.Put("bufferViews", bufferViews);
+
+        JsonValue buffers = JsonValue.NewArray();
+        JsonValue buf0 = JsonValue.NewObject();
+        buf0.PutInt("byteLength", bin.Count);
+        if (embedBase64) {
+            buf0.PutStr("uri", "data:application/octet-stream;base64," + EncodeBase64(bin));
+        }
+        buffers.Append(buf0);
+        root.Put("buffers", buffers);
+        return root.ToJson();
+    }
+
+    static int ResolveExportColor(Solid3DEnt s, Document doc) {
+        int col = doc != null ? doc.ColorOf(s) : s.Color;
+        if (col == 0 || (col & 0x00FFFFFF) == 0x00FFFFFF) {
+            return Material3D.Resolve(s.MaterialName).ColorArgb;
+        }
+        return col;
+    }
+
+    static double SrgbToLinear(double c) {
+        if (c <= 0.04045) { return c / 12.92; }
+        return Math.Pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    static void PadBin4(List<int> bin) {
+        while ((bin.Count % 4) != 0) { bin.Add(0); }
+    }
+
+    static void AppendU32LE(List<int> bin, int v) {
+        bin.Add(v & 255);
+        bin.Add((v >> 8) & 255);
+        bin.Add((v >> 16) & 255);
+        bin.Add((v >> 24) & 255);
+    }
+
+    static void WriteU32Buf(byte[] buf, ref int p, int v) {
+        buf[p] = (byte)(v & 255); p = p + 1;
+        buf[p] = (byte)((v >> 8) & 255); p = p + 1;
+        buf[p] = (byte)((v >> 16) & 255); p = p + 1;
+        buf[p] = (byte)((v >> 24) & 255); p = p + 1;
+    }
+
+    // 跨平台纯 IEEE-754 单精度 float32 比特编码（无字节序依赖，Win/Mac/Linux/WASM 完全一致）。
+    static void AppendF32LE(List<int> bin, double val) {
+        AppendU32LE(bin, DoubleToFloat32Bits(val));
+    }
+
+    public static int DoubleToFloat32Bits(double val) {
+        if (val == 0.0) { return 0; }
+        int sign = 0;
+        if (val < 0.0) { sign = 1; val = -val; }
+        if (val > 3.4028234e38) { return (sign << 31) | 0x7F800000; }
+        int exp = 0;
+        double m = val;
+        while (m >= 2.0) { m = m * 0.5; exp = exp + 1; }
+        while (m < 1.0 && exp > -126) { m = m * 2.0; exp = exp - 1; }
+        int biased = exp + 127;
+        if (biased <= 0) { return 0; }
+        if (biased >= 255) { return (sign << 31) | 0x7F800000; }
+        int frac = (int)Math.Round((m - 1.0) * 8388608.0);
+        if (frac >= 8388608) { frac = 0; biased = biased + 1; }
+        return (sign << 31) | ((biased & 255) << 23) | (frac & 0x7FFFFF);
+    }
+
+    static string EncodeBase64(List<int> data) {
+        string tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        StringBuilder sb = new StringBuilder();
+        int n = data.Count;
+        for (int i = 0; i < n; i = i + 3) {
+            int b0 = data[i] & 255;
+            int b1 = (i + 1 < n) ? (data[i + 1] & 255) : 0;
+            int b2 = (i + 2 < n) ? (data[i + 2] & 255) : 0;
+            int trip = (b0 << 16) | (b1 << 8) | b2;
+            sb.Append(tbl.Substring((trip >> 18) & 63, 1));
+            sb.Append(tbl.Substring((trip >> 12) & 63, 1));
+            sb.Append((i + 1 < n) ? tbl.Substring((trip >> 6) & 63, 1) : "=");
+            sb.Append((i + 2 < n) ? tbl.Substring(trip & 63, 1) : "=");
+        }
+        return sb.ToString();
+    }
+}
+
+// 非破坏性可零误差复位装配爆炸视图控制器（EXPLODE3D / UNEXPLODE3D）
+public class ExplodeState3D {
+    public bool Active;
+    public double Factor;
+    public List<int> SolidIds;
+    public List<P3> AppliedOffsets;
+
+    public ExplodeState3D() {
+        Active = false;
+        Factor = 0.0;
+        SolidIds = new List<int>();
+        AppliedOffsets = new List<P3>();
+    }
+
+    public void Restore(Document doc) {
+        if (!Active || doc == null) {
+            Active = false; Factor = 0.0; SolidIds.Clear(); AppliedOffsets.Clear();
+            return;
+        }
+        for (int i = 0; i < SolidIds.Count; i = i + 1) {
+            Entity e = doc.FindById(SolidIds[i]);
+            if (e is Solid3DEnt) {
+                P3 off = AppliedOffsets[i];
+                doc.NoteModify(e);
+                ((Solid3DEnt)e).Transform3D(Mat4D.Translate(-off.X, -off.Y, -off.Z));
+            }
+        }
+        Active = false;
+        Factor = 0.0;
+        SolidIds.Clear();
+        AppliedOffsets.Clear();
+    }
+
+    public int Apply(Document doc, double factor) {
+        if (doc == null) { return 0; }
+        Restore(doc);
+        if (factor <= 1e-4) { return 0; }
+        List<Solid3DEnt> solids = Editor3D.AllSolids(doc);
+        if (solids.Count < 2) { return 0; }
+
+        BBox3 total = new BBox3();
+        P3 avgCen = new P3(0.0, 0.0, 0.0);
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            BBox3 b = solids[i].Bounds3();
+            total.AddBox(b);
+            avgCen = avgCen.Add(b.Center());
+        }
+        avgCen = avgCen.Scale(1.0 / (double)solids.Count);
+        double baseScale = Math.Max(20.0, total.Diagonal() * 0.28) * factor;
+
+        // 找到最底层基准件（最低 MinZ 且面积最大），令基准件保持原地不动，其余零件向上及径向展开
+        int anchorIdx = 0;
+        double minZ = 1e300;
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            BBox3 b = solids[i].Bounds3();
+            if (b.MinZ < minZ - 1e-3) { minZ = b.MinZ; anchorIdx = i; }
+        }
+
+        int moved = 0;
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            if (i == anchorIdx) { continue; }
+            Solid3DEnt s = solids[i];
+            P3 sc = s.Bounds3().Center();
+            P3 dir = sc.Sub(avgCen);
+            if (dir.Len() < 1e-3) { dir = new P3(0.0, 0.0, 1.0); }
+            else { dir = dir.Norm(); }
+            // 叠加适度 +Z 轴向抬升，形成工程机械装配爆炸层次感
+            P3 off = new P3(dir.X * baseScale, dir.Y * baseScale, (dir.Z * 0.8 + 0.55) * baseScale);
+            doc.NoteModify(s);
+            s.Transform3D(Mat4D.Translate(off.X, off.Y, off.Z));
+            SolidIds.Add(s.Id);
+            AppliedOffsets.Add(off);
+            moved = moved + 1;
+        }
+        if (moved > 0) {
+            Active = true;
+            Factor = factor;
+        }
+        return moved;
+    }
+}
+
+public class MeasureResult3D {
+    public bool Active;
+    public string NameA;
+    public string NameB;
+    public P3 PtA;
+    public P3 PtB;
+    public double MinGap;
+    public double CenterDist;
+    public double Dx;
+    public double Dy;
+    public double Dz;
+    public bool IsFaceMeasure;
+    public bool IsParallel;
+    public double AngleDeg;
+    public double NormalDist;
+    public int SolidIdA;
+    public int FaceIdA;
+    public int SolidIdB;
+    public int FaceIdB;
+
+    public MeasureResult3D() {
+        Active = false;
+        NameA = ""; NameB = "";
+        PtA = new P3(0.0, 0.0, 0.0);
+        PtB = new P3(0.0, 0.0, 0.0);
+        IsFaceMeasure = false;
+        IsParallel = false;
+        AngleDeg = 0.0;
+        NormalDist = 0.0;
+        SolidIdA = -1; FaceIdA = -1;
+        SolidIdB = -1; FaceIdB = -1;
+    }
+}
+
+public class Measure3D {
+    // 计算共面三角面片（与种子面同法向且共面）的面积加权质心与单位外法向
+    public static bool ComputeFacePatchFrame(TriMesh3D m, int seedTri, out P3 center, out P3 normal) {
+        center = new P3(0.0, 0.0, 0.0);
+        normal = new P3(0.0, 0.0, 1.0);
+        if (m == null) { return false; }
+        int nt = m.Tris.Count / 3;
+        if (seedTri < 0 || seedTri >= nt) { return false; }
+        int sk = seedTri * 3;
+        P3 sv0 = m.Verts[m.Tris[sk]];
+        P3 sv1 = m.Verts[m.Tris[sk + 1]];
+        P3 sv2 = m.Verts[m.Tris[sk + 2]];
+        P3 sn = sv1.Sub(sv0).Cross(sv2.Sub(sv0));
+        double sl = sn.Len();
+        if (sl < 1e-12) { return false; }
+        sn = sn.Scale(1.0 / sl);
+        double sd = sn.Dot(sv0);
+        double tol = Math.Max(1e-3, m.Bounds3().Diagonal() * 1e-4);
+
+        double sumArea = 0.0;
+        double cx = 0.0; double cy = 0.0; double cz = 0.0;
+        for (int i = 0; i < nt; i = i + 1) {
+            int k = i * 3;
+            P3 a = m.Verts[m.Tris[k]];
+            P3 b = m.Verts[m.Tris[k + 1]];
+            P3 c = m.Verts[m.Tris[k + 2]];
+            P3 cr = b.Sub(a).Cross(c.Sub(a));
+            double area2 = cr.Len();
+            if (area2 < 1e-12) { continue; }
+            P3 n = cr.Scale(1.0 / area2);
+            if (n.Dot(sn) < 0.996) { continue; }
+            if (Math.Abs(sn.Dot(a) - sd) > tol) { continue; }
+            double w = area2 * 0.5;
+            sumArea = sumArea + w;
+            cx = cx + (a.X + b.X + c.X) * (w / 3.0);
+            cy = cy + (a.Y + b.Y + c.Y) * (w / 3.0);
+            cz = cz + (a.Z + b.Z + c.Z) * (w / 3.0);
+        }
+        if (sumArea < 1e-12) {
+            center = new P3((sv0.X + sv1.X + sv2.X) / 3.0, (sv0.Y + sv1.Y + sv2.Y) / 3.0, (sv0.Z + sv1.Z + sv2.Z) / 3.0);
+            normal = sn;
+            return true;
+        }
+        center = new P3(cx / sumArea, cy / sumArea, cz / sumArea);
+        normal = sn;
+        return true;
+    }
+
+    // 精确面-面测量：计算两面法向二面角 (0°..180°)、平行面垂直净距、面心直线距离及 ΔX/ΔY/ΔZ
+    public static MeasureResult3D MeasureFaces(Solid3DEnt a, int faceA, Solid3DEnt b, int faceB) {
+        MeasureResult3D r = new MeasureResult3D();
+        if (a == null || b == null || a.Mesh == null || b.Mesh == null) { return r; }
+        P3 ca; P3 na; P3 cb; P3 nb;
+        if (!ComputeFacePatchFrame(a.Mesh, faceA, out ca, out na)) { return r; }
+        if (!ComputeFacePatchFrame(b.Mesh, faceB, out cb, out nb)) { return r; }
+        r.Active = true;
+        r.IsFaceMeasure = true;
+        r.SolidIdA = a.Id; r.FaceIdA = faceA;
+        r.SolidIdB = b.Id; r.FaceIdB = faceB;
+        r.NameA = (a.Label != "" ? a.Label : (a.SolidKind + "#" + Convert.ToString(a.Id))) + ":F" + Convert.ToString(faceA);
+        r.NameB = (b.Label != "" ? b.Label : (b.SolidKind + "#" + Convert.ToString(b.Id))) + ":F" + Convert.ToString(faceB);
+        double dot = na.Dot(nb);
+        if (dot > 1.0) { dot = 1.0; }
+        if (dot < -1.0) { dot = -1.0; }
+        r.AngleDeg = Geo.Deg(Math.Acos(dot));
+        r.IsParallel = Math.Abs(Math.Abs(dot) - 1.0) < 1e-3;
+        r.CenterDist = ca.DistTo(cb);
+        r.Dx = Math.Abs(cb.X - ca.X);
+        r.Dy = Math.Abs(cb.Y - ca.Y);
+        r.Dz = Math.Abs(cb.Z - ca.Z);
+        if (r.IsParallel) {
+            double signedN = cb.Sub(ca).Dot(na);
+            r.NormalDist = Math.Abs(signedN);
+            r.MinGap = r.NormalDist;
+            r.PtA = ca;
+            r.PtB = ca.Add(na.Scale(signedN));
+        } else {
+            r.NormalDist = r.CenterDist;
+            r.MinGap = r.CenterDist;
+            r.PtA = ca;
+            r.PtB = cb;
+        }
+        return r;
+    }
+    public static MeasureResult3D MeasureSolids(Solid3DEnt a, Solid3DEnt b) {
+        MeasureResult3D r = new MeasureResult3D();
+        if (a == null || b == null || a.Mesh == null || b.Mesh == null) { return r; }
+        r.Active = true;
+        r.NameA = a.Label != "" ? a.Label : (a.SolidKind + "#" + Convert.ToString(a.Id));
+        r.NameB = b.Label != "" ? b.Label : (b.SolidKind + "#" + Convert.ToString(b.Id));
+        P3 ca = a.Bounds3().Center();
+        P3 cb = b.Bounds3().Center();
+        r.Dx = Math.Abs(cb.X - ca.X);
+        r.Dy = Math.Abs(cb.Y - ca.Y);
+        r.Dz = Math.Abs(cb.Z - ca.Z);
+        r.CenterDist = ca.DistTo(cb);
+
+        // 先判断是否发生干涉；若干涉则最小间隙为 0，锚点取干涉质心
+        List<Solid3DEnt> pair = new List<Solid3DEnt>();
+        pair.Add(a); pair.Add(b);
+        InterferenceReport clash = Assembly3D.CheckInterference(pair);
+        if (clash.HasClash()) {
+            r.MinGap = 0.0;
+            r.PtA = clash.Pairs[0].Center;
+            r.PtB = clash.Pairs[0].Center;
+            return r;
+        }
+
+        // 计算顶点-三角形精确最小表面距离（抽样上限保护确保高面数实体瞬间返回）
+        double bestDistSq = 1e300;
+        P3 bestA = ca; P3 bestB = cb;
+        List<P3> va = DeduplicateSampleVerts(a.Mesh, 128);
+        List<P3> vb = DeduplicateSampleVerts(b.Mesh, 128);
+
+        // A 顶点到 B 三角面
+        int ntb = b.Mesh.Tris.Count / 3;
+        int stepB = ntb > 240 ? (ntb / 240) : 1;
+        for (int i = 0; i < va.Count; i = i + 1) {
+            P3 p = va[i];
+            for (int ti = 0; ti < ntb; ti = ti + stepB) {
+                int k = ti * 3;
+                P3 q = ClosestPointOnTri(p, b.Mesh.Verts[b.Mesh.Tris[k]], b.Mesh.Verts[b.Mesh.Tris[k + 1]], b.Mesh.Verts[b.Mesh.Tris[k + 2]]);
+                double d2 = p.Sub(q).LenSq();
+                if (d2 < bestDistSq) { bestDistSq = d2; bestA = p; bestB = q; }
+            }
+        }
+        // B 顶点到 A 三角面
+        int nta = a.Mesh.Tris.Count / 3;
+        int stepA = nta > 240 ? (nta / 240) : 1;
+        for (int i = 0; i < vb.Count; i = i + 1) {
+            P3 p = vb[i];
+            for (int ti = 0; ti < nta; ti = ti + stepA) {
+                int k = ti * 3;
+                P3 q = ClosestPointOnTri(p, a.Mesh.Verts[a.Mesh.Tris[k]], a.Mesh.Verts[a.Mesh.Tris[k + 1]], a.Mesh.Verts[a.Mesh.Tris[k + 2]]);
+                double d2 = p.Sub(q).LenSq();
+                if (d2 < bestDistSq) { bestDistSq = d2; bestA = q; bestB = p; }
+            }
+        }
+        r.MinGap = Math.Sqrt(bestDistSq);
+        r.PtA = bestA;
+        r.PtB = bestB;
+        return r;
+    }
+
+    static List<P3> DeduplicateSampleVerts(TriMesh3D m, int maxPts) {
+        List<P3> outp = new List<P3>();
+        int n = m.Verts.Count;
+        int step = n > maxPts * 3 ? (n / (maxPts * 3)) : 1;
+        for (int i = 0; i < n && outp.Count < maxPts; i = i + step) {
+            P3 p = m.Verts[i];
+            bool dup = false;
+            for (int j = 0; j < outp.Count; j = j + 1) {
+                if (p.Sub(outp[j]).LenSq() < 1e-6) { dup = true; break; }
+            }
+            if (!dup) { outp.Add(p); }
+        }
+        return outp;
+    }
+
+    // Ericson Real-Time Collision Detection 精确点到 3D 三角形最近点算法
+    public static P3 ClosestPointOnTri(P3 p, P3 a, P3 b, P3 c) {
+        P3 ab = b.Sub(a); P3 ac = c.Sub(a); P3 ap = p.Sub(a);
+        double d1 = ab.Dot(ap); double d2 = ac.Dot(ap);
+        if (d1 <= 0.0 && d2 <= 0.0) { return a; }
+
+        P3 bp = p.Sub(b);
+        double d3 = ab.Dot(bp); double d4 = ac.Dot(bp);
+        if (d3 >= 0.0 && d4 <= d3) { return b; }
+
+        double vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+            double v = d1 / (d1 - d3);
+            return a.Add(ab.Scale(v));
+        }
+
+        P3 cp = p.Sub(c);
+        double d5 = ab.Dot(cp); double d6 = ac.Dot(cp);
+        if (d6 >= 0.0 && d5 <= d6) { return c; }
+
+        double vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+            double w = d2 / (d2 - d6);
+            return a.Add(ac.Scale(w));
+        }
+
+        double va = d3 * d6 - d5 * d4;
+        if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+            double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return b.Add(c.Sub(b).Scale(w));
+        }
+
+        double denom = 1.0 / (va + vb + vc);
+        double v2 = vb * denom;
+        double w2 = vc * denom;
+        return a.Add(ab.Scale(v2)).Add(ac.Scale(w2));
+    }
+}

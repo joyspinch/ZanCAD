@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using Zan.Net.Http;
+using Zan.Net.Sockets;
+using Zan.AppUpdate;
+
+/* zancad-publish —— 生成一个版本的更新发布目录（上传到对象存储 / CDN）。
+ *
+ *   zancad-publish --key ~/.zancad-vendor/update-2026.pem --version 1.0.1 --channel stable
+ *       --out dist/update --root macos-arm64=dist/app/macos-arm64/ZanCAD.app
+ *       --root win-x64=dist/app/win-x64 --root linux-x64=dist/app/linux-x64
+ *       [--notes-en "…"] [--notes-zh "…"] [--notes-file notes.json] [--page https://…]
+ *       [--release-date 2026-12-01]
+ *
+ * 输出：
+ *   <out>/<版本>/ZanCAD-<版本>-<平台>.zip 与 .manifest.json（Zan.AppUpdate 格式，已签名）
+ *   <out>/<channel>.json                  频道索引（已签名）
+ * 上传时先传版本目录，最后再传 <channel>.json，客户端就不会看到指向不存在文件的索引。
+ *
+ *   zancad-publish serve --dir dist/update [--port 8765]
+ * 在本机（127.0.0.1）只读地提供发布目录，上传前用 UPDATE URL http://127.0.0.1:8765/ 预览整个更新流程。
+ */
+class Publish {
+    static string[] argv;
+
+    static string Opt(string name, string dflt) {
+        for (int i = 0; i + 1 < argv.Length; i = i + 1) {
+            if (argv[i] == name) { return argv[i + 1]; }
+        }
+        return dflt;
+    }
+
+    static int Fail(string msg) {
+        Console.ErrorWriteLine("zancad-publish: " + msg);
+        return 2;
+    }
+
+    static string serveDir = "";
+
+    static async HttpResponse ServeFile(HttpRequest req) {
+        string p = req.path;
+        int q = p.IndexOf("?");
+        if (q >= 0) { p = p.Substring(0, q); }
+        if (req.method != "GET" || p.Contains("..") || p.Contains("\\") || p.Contains("//")) { return HttpResponse.NotFound(); }
+        string f = serveDir + p;
+        if (!File.Exists(f)) { return HttpResponse.NotFound(); }
+        byte[] data = File.ReadAllBytes(f);
+        long len = FileInfo.GetLength(f);
+        return HttpResponse.Bytes(data, (int)len, p.EndsWith(".json") ? "application/json" : "application/octet-stream");
+    }
+
+    static int Serve() {
+        serveDir = Publish.Opt("--dir", "");
+        if (serveDir == "" || !Directory.Exists(serveDir)) { return Publish.Fail("--dir <published directory> is required"); }
+        int port = 8765;
+        int.TryParse(Publish.Opt("--port", "8765"), out port);
+        Socket.Initialize();
+        HttpServer server = new HttpServer("127.0.0.1", port);
+        server.SetMaxRequestBytes(16 * 1024);
+        server.OnRequest(Publish.ServeFile);
+        Console.WriteLine("serving " + serveDir + " on http://127.0.0.1:" + Convert.ToString(port) + "/");
+        Task.Spawn(server.Start());
+        while (true) { await Task.Delay(1000); }
+        return 0;
+    }
+
+    static int Main(string[] args) {
+        argv = args;
+        if (args.Length > 0 && args[0] == "serve") { return Publish.Serve(); }
+        string keyPath = Publish.Opt("--key", "");
+        string version = Publish.Opt("--version", "");
+        string channel = Publish.Opt("--channel", "stable");
+        string outDir = Publish.Opt("--out", "");
+        if (keyPath == "" || !File.Exists(keyPath)) { return Publish.Fail("--key <update private key .pem> is required"); }
+        if (!SemVer.Valid(version)) { return Publish.Fail("--version must look like 1.2.3 or 1.2.3-beta.1"); }
+        if (channel != "stable" && channel != "beta") { return Publish.Fail("--channel must be stable or beta"); }
+        if (channel == "stable" && version.Contains("-")) { return Publish.Fail("pre-release versions belong on the beta channel"); }
+        if (outDir == "") { return Publish.Fail("--out <dir> is required"); }
+        string pem = File.ReadAllText(keyPath);
+        RsaKey k = RsaKey.FromPrivatePem(pem);
+        if (k == null || !k.HasPrivateKey()) { return Publish.Fail("cannot read private key " + keyPath); }
+        string nHex = Hex.Encode(k.modulus, k.modulusLength);
+        string dHex = Hex.Encode(k.privateExponent, k.privateExponentLength);
+        if (TrustedRsaKeys.Single(nHex, Hex.Encode(k.publicExponent, k.publicExponentLength)) != TrustedRsaKeys.FromHex(UpdateKeys.Trusted)
+            && !UpdateKeys.Trusted.Contains(nHex.ToLower())) {
+            return Publish.Fail("this key is not one of the update keys built into ZanCAD (UpdateKeys.Trusted); clients would reject the release");
+        }
+
+        long releaseDate = DateTime.UtcNow().ToUnixSeconds() / 86400 * 86400;
+        string rd = Publish.Opt("--release-date", "");
+        if (rd != "") { releaseDate = SignedJson.ParseDate(rd); if (releaseDate < 0) { return Publish.Fail("--release-date must be YYYY-MM-DD"); } }
+
+        JsonValue notes = JsonValue.NewObject();
+        string nf = Publish.Opt("--notes-file", "");
+        if (nf != "") {
+            JsonValue parsed = null;
+            try { parsed = JsonValue.Parse(File.ReadAllText(nf)); } catch (Exception) { parsed = null; }
+            if (parsed == null || !parsed.IsObject()) { return Publish.Fail("--notes-file must be a JSON object like {\"en\":\"…\",\"zh\":\"…\"}"); }
+            notes = parsed;
+        }
+        if (Publish.Opt("--notes-en", "") != "") { notes.PutStr("en", Publish.Opt("--notes-en", "")); }
+        if (Publish.Opt("--notes-zh", "") != "") { notes.PutStr("zh", Publish.Opt("--notes-zh", "")); }
+
+        string verDir = outDir + "/" + version;
+        Directory.CreateDirectoryRecursive(verDir);
+        JsonValue plats = JsonValue.NewObject();
+        int count = 0;
+        for (int i = 0; i + 1 < argv.Length; i = i + 1) {
+            if (argv[i] != "--root") { continue; }
+            string spec = argv[i + 1];
+            int eq = spec.IndexOf("=");
+            if (eq <= 0) { return Publish.Fail("--root must be <platform>=<directory>"); }
+            string plat = spec.Substring(0, eq);
+            string root = spec.Substring(eq + 1);
+            if (plat != "macos-arm64" && plat != "win-x64" && plat != "linux-x64") { return Publish.Fail("unknown platform " + plat); }
+            if (!Directory.Exists(root)) { return Publish.Fail("no such directory: " + root); }
+            string baseName = "ZanCAD-" + version + "-" + plat;
+            string zipRel = version + "/" + baseName + ".zip";
+            string manRel = version + "/" + baseName + ".manifest.json";
+            Console.WriteLine("packing " + plat + " from " + root);
+            UpdateManifest m = ReleasePackager.Pack(root, outDir + "/" + zipRel, outDir + "/" + manRel,
+                "ZanCAD", version, notes.Str("en", ""), zipRel, null);
+            if (m == null) { return Publish.Fail("packing failed for " + plat); }
+            m.releaseDate = SignedJson.FormatDate(releaseDate);
+            if (ReleasePackager.SignManifest(m, nHex, dHex).Length == 0) { return Publish.Fail("signing the manifest failed for " + plat); }
+            m.SaveToFile(outDir + "/" + manRel);
+            JsonValue e = JsonValue.NewObject();
+            e.PutStr("package", zipRel);
+            e.PutStr("manifest", manRel);
+            e.PutInt("size", m.packageSize);
+            e.PutStr("sha256", m.packageSha256);
+            plats.Put(plat, e);
+            count = count + 1;
+        }
+        if (count == 0) { return Publish.Fail("give at least one --root <platform>=<directory>"); }
+
+        JsonValue p = JsonValue.NewObject();
+        p.PutStr("product", "zancad");
+        p.PutStr("channel", channel);
+        p.PutStr("version", version);
+        p.PutInt("release_date", releaseDate);
+        p.PutStr("page", Publish.Opt("--page", ""));
+        p.Put("notes", notes);
+        p.Put("platforms", plats);
+        string index = SignedJson.Sign(ReleaseInfo.Format, p.ToJson(), pem);
+        if (index == "") { return Publish.Fail("signing the channel index failed"); }
+        File.WriteAllText(outDir + "/" + channel + ".json", index);
+        Console.WriteLine("wrote " + outDir + "/" + channel + ".json (" + version + ", " + Convert.ToString(count) + " platform(s))");
+        Console.WriteLine("upload " + verDir + " first, then " + channel + ".json");
+        return 0;
+    }
+}

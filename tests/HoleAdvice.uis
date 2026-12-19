@@ -1,0 +1,88 @@
+redraw full
+wait 3500
+redraw full
+clickid AssistButton
+wait 345
+clickid HealthCheck
+wait 345
+dump tree health.json
+redraw full
+dump pixels health.raw
+keydown 13 0
+keyup 13 0
+wait 360
+dump tree start.json
+clickid MoveSuggest
+wait 345
+dump tree few.json
+redraw full
+dump pixels few.raw
+clickid MoveCompare
+wait 345
+dump tree original.json
+redraw full
+dump pixels original.raw
+clickid MoveCompare
+wait 345
+dump tree restored.json
+redraw full
+dump pixels restored.raw
+clickid MoveWhy
+wait 345
+dump tree why.json
+redraw full
+dump pixels why.raw
+keydown 13 0
+keyup 13 0
+wait 360
+clickid MoveStrategy
+wait 345
+dump tree short.json
+redraw full
+dump pixels short.raw
+clickid MoveStrategy
+wait 345
+dump tree single.json
+redraw full
+dump pixels single.raw
+clickid MoveStrategy
+wait 345
+dump tree again.json
+clickid MoveAdopt
+wait 345
+dump tree adopt.json
+clickid MoveRemove
+wait 345
+dump tree reduced.json
+clickid MoveClear
+wait 345
+dump tree clear.json
+clickid MoveSuggest
+wait 345
+clickid MoveStrategy
+wait 345
+dump tree chosen.json
+clickid MoveConfirm
+wait 400
+dump tree confirmed.json
+clickid RoundBack
+wait 310
+clickid UndoButton
+wait 350
+clickid RoundCheck
+wait 350
+dump tree undo.json
+clickid RoundBack
+wait 300
+clickid RedoButton
+wait 350
+clickid RoundCheck
+wait 350
+dump tree redo.json
+clickid RoundBack
+wait 300
+clickid CmdInput
+type autosavenow
+char 13
+wait 1200
+quit

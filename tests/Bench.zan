@@ -1,0 +1,177 @@
+using System;
+
+// ZanCAD 核心性能基准：大图纸下的建图、命中、框选、捕捉、视口查询、撤销。
+//   zanc src/core tests/Bench.zan --auto-stdlib -Os -o build/bench && BENCH_N=100000 build/bench
+class Bench {
+    static long t0;
+
+    static void Start() { Bench.t0 = Stopwatch.GetMicroseconds(); }
+
+    static void Stop(string name, int ops) {
+        long us = Stopwatch.GetMicroseconds() - Bench.t0;
+        string per = ops > 1 ? "  (" + Geo.FmtPrec((double)us / (double)ops, 2) + " us/op)" : "";
+        Console.WriteLine(name + ": " + Geo.FmtPrec((double)us / 1000.0, 2) + " ms" + per);
+    }
+
+    // 生成 N 个图元：网格排布的直线、圆、圆弧、矩形、文字。
+    static void Fill(Document doc, int n) {
+        int side = (int)Math.Ceiling(Math.Sqrt((double)n));
+        for (int i = 0; i < n; i = i + 1) {
+            double x = (double)(i % side) * 20.0;
+            double y = (double)(i / side) * 20.0;
+            int k = i % 5;
+            Entity e = null;
+            if (k == 0) { e = new LineEnt(new P2(x, y), new P2(x + 15.0, y + 10.0)); }
+            else if (k == 1) { e = new CircleEnt(new P2(x + 8.0, y + 8.0), 6.0); }
+            else if (k == 2) { e = new ArcEnt(new P2(x + 8.0, y + 8.0), 7.0, 10.0, 200.0); }
+            else if (k == 3) { e = PolyEnt.Rect(new P2(x, y), new P2(x + 14.0, y + 9.0)); }
+            else { e = new TextEnt(new P2(x, y), 3.0, "T" + Convert.ToString(i)); }
+            doc.Add(e);
+        }
+    }
+
+    // Hold one tool through pointer motion. This workload isolates endpoint
+    // ranking from intersections and checks that later, closer points win.
+    static void Interactive() {
+        Document dense = new Document();
+        for (int i=0; i<256; i=i+1) {
+            double x = (double)((i*73)%256)*0.01;
+            dense.Add(new LineEnt(new P2(x,0),new P2(x,20)));
+        }
+        dense.Commit(); Editor ed = new Editor(dense); ed.StartTool("line");
+        ed.ObjSnap = true; ed.SnapEnd = true; ed.SnapInt = false; ed.SnapMid = false; ed.SnapNea = false;
+        Bench.Start();
+        double sum = 0.0;
+        for (int i=0; i<2000; i=i+1) {
+            P2 raw = new P2((i%64)*0.04,0.01);
+            SnapPoint s = ed.ResolvePointer(raw,3.0);
+            if (s.Kind != SnapKind.End || ed.LastSnapCandidateCount != 16 || Math.Abs(s.P.X-raw.X) > 0.16) { throw new Exception("Dense snap mismatch"); }
+            sum = sum+s.P.X;
+        }
+        Bench.Stop("dense endpoints x2000",2000);
+        Document holes = new Document();
+        for (int i=0; i<1000; i=i+1) { holes.Add(new CircleEnt(new P2((i%40)*10,(i/40)*10),3)); }
+        holes.Commit(); string reason = "";
+        Bench.Start();
+        for (int i=0; i<20; i=i+1) {
+            DesignReview report = RoundWeb.Inspect(holes,2.0,out reason);
+            if (report == null || report.HoleWeb != 4.0 || report.Issues.Count != 0) { throw new Exception("Web mismatch"); }
+        }
+        Bench.Stop("1000 holes x20",20);
+        Console.WriteLine("snap checksum " + Geo.Fmt(sum));
+    }
+
+    static void Main() {
+        Bench.Interactive();
+        int n = 100000;
+        string env = Environment.GetEnvironmentVariable("BENCH_N");
+        if (env != null && env != "") { int v = 0; if (int.TryParse(env, out v) && v > 0) { n = v; } }
+        Console.WriteLine("entities: " + Convert.ToString(n));
+        Document doc = new Document();
+        Editor ed = new Editor(doc);
+
+        Bench.Start();
+        Bench.Fill(doc, n);
+        Bench.Stop("build", 1);
+
+        int side = (int)Math.Ceiling(Math.Sqrt((double)n));
+        double span = (double)side * 20.0;
+        Random rng = new Random(7);
+
+        Bench.Start();
+        BBox ext = doc.Extents();
+        Bench.Stop("extents", 1);
+
+        int q = 200;
+        Bench.Start();
+        int hits = 0;
+        for (int i = 0; i < q; i = i + 1) {
+            P2 p = new P2(rng.NextDouble() * span, rng.NextDouble() * span);
+            if (doc.HitTest(p, 1.0) != null) { hits = hits + 1; }
+        }
+        Bench.Stop("hit test x" + Convert.ToString(q), q);
+
+        Bench.Start();
+        for (int i = 0; i < q; i = i + 1) {
+            ed.StartTool("line");
+            ed.Resolve(new P2(rng.NextDouble() * span, rng.NextDouble() * span), 2.0);
+        }
+        ed.Cancel();
+        Bench.Stop("snap resolve x" + Convert.ToString(q), q);
+
+        // 视口查询：一个 1000x600 世界单位的窗口里有哪些图元
+        Bench.Start();
+        int vis = 0;
+        for (int i = 0; i < 50; i = i + 1) {
+            double cx = rng.NextDouble() * span;
+            double cy = rng.NextDouble() * span;
+            vis = vis + doc.Query(BBox.FromCorners(cx - 500.0, cy - 300.0, cx + 500.0, cy + 300.0)).Count;
+        }
+        Bench.Stop("viewport query x50 (avg " + Convert.ToString(vis / 50) + " visible)", 50);
+
+        Bench.Start();
+        doc.ClearSelection();
+        int sel = doc.SelectBox(BBox.FromCorners(0.0, 0.0, span / 4.0, span / 4.0), true, 0.1);
+        Bench.Stop("window select (" + Convert.ToString(sel) + " picked)", 1);
+
+        // 单图元编辑 + 撤销 + 重做（真实交互的主路径）
+        doc.ClearSelection();
+        doc.Entities[0].Selected = true;
+        int edits = 50;
+        Bench.Start();
+        for (int i = 0; i < edits; i = i + 1) {
+            ed.ApplyToSelection(Xform.Translate(1.0, 0.0), false);
+        }
+        Bench.Stop("move 1 entity x" + Convert.ToString(edits), edits);
+        Bench.Start();
+        for (int i = 0; i < edits; i = i + 1) { doc.Undo(); }
+        Bench.Stop("undo x" + Convert.ToString(edits), edits);
+        Bench.Start();
+        for (int i = 0; i < edits; i = i + 1) { doc.Redo(); }
+        Bench.Stop("redo x" + Convert.ToString(edits), edits);
+
+        // Delete alternating entities and verify every restored draw position.
+        doc.ClearSelection();
+        for (int i = 0; i < n; i = i + 2) { doc.Entities[i].Selected = true; }
+        doc.Checkpoint();
+        Bench.Start();
+        int erased = doc.DeleteSelected();
+        doc.Commit();
+        Bench.Stop("erase " + Convert.ToString(erased), 1);
+        Bench.Start();
+        bool restored = doc.Undo();
+        Bench.Stop("undo erase", 1);
+        if (!restored || erased != (n + 1) / 2 || doc.Entities.Count != n || doc.IndexCount() != n) {
+            throw new Exception("Bulk erase/undo count mismatch");
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            if (doc.Entities[i].Id != i + 1 || doc.OrderOf(i + 1) != i) { throw new Exception("Draw order mismatch"); }
+        }
+
+        Bench.Start();
+        string json = doc.ToJson();
+        Bench.Stop("serialize (" + Convert.ToString(json.Length / 1024) + " KB)", 1);
+        Document back = new Document();
+        Bench.Start();
+        bool loaded = back.LoadState(json);
+        Bench.Stop("load", 1);
+        if (!loaded || back.Entities.Count != n) { throw new Exception("JSON round-trip mismatch"); }
+        string dxfPath = SafeFile.TempPath("build/bench") + ".dxf";
+        try {
+            string exportError = DxfIO.ExportTo(doc, dxfPath);
+            if (exportError != "") { throw new Exception(exportError); }
+            Document dx = new Document();
+            Bench.Start();
+            string importError = dx.Open(dxfPath);
+            Bench.Stop("dxf open", 1);
+            if (importError != "" || dx.Entities.Count != n) { throw new Exception("DXF round-trip mismatch: " + importError); }
+        } finally { SafeFile.DeleteQuiet(dxfPath); }
+        string savePath = Environment.GetEnvironmentVariable("BENCH_SAVE");
+        if (savePath != null && savePath != "") {
+            string saveError = doc.Save(savePath);
+            if (saveError != "") { throw new Exception(saveError); }
+            Console.WriteLine("saved " + savePath);
+        }
+        Console.WriteLine("check hits=" + Convert.ToString(hits) + " ext=" + Geo.Fmt(ext.Width()) + " loaded=" + Convert.ToString(back.Entities.Count));
+    }
+}

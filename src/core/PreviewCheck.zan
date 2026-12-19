@@ -1,0 +1,132 @@
+using System;
+
+// A circle or slot is a center segment swept by a disk. A rounded box is its
+// inset rectangle expanded by the corner radius. No display tessellation is used.
+public class ReviewShape {
+    public Entity Item;
+    public int Step;
+    public P2 A;
+    public P2 B;
+    public double R;
+    public bool Box;
+    public static ReviewShape Read(Entity e, int step) {
+        ReviewShape s = new ReviewShape(); s.Item = e; s.Step = step;
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            if (!(c.R > 0.0)) { return null; }
+            s.A = c.C; s.B = c.C; s.R = c.R; return s;
+        }
+        if (!(e is PolyEnt)) { return null; }
+        PolyEnt p = (PolyEnt)e; int n = p.Pts.Count;
+        if (!p.Closed || (n != 4 && n != 8) || p.GlobalWidth != 0.0 || p.HasVariableWidth()) { return null; }
+        SlotShape slot = SlotShape.Read(p);
+        if (slot != null) {
+            double span = (slot.Length-slot.Width)*0.5; P2 dir = SlotShape.Direction(slot.Angle);
+            s.R = slot.Width*0.5; s.A = slot.Center.Add(-span*dir.X,-span*dir.Y);
+            s.B = slot.Center.Add(span*dir.X,span*dir.Y); return s;
+        }
+        BBox bounds = new BBox();
+        for (int i = 0; i < n; i = i+1) { bounds.AddPoint(p.Pts[i]); }
+        P2 lo = new P2(bounds.MinX,bounds.MinY); P2 hi = new P2(bounds.MaxX,bounds.MaxY);
+        double r = n == 8 ? p.Pts[0].X-lo.X : 0.0;
+        if ((n == 8 && r <= 0.0) || Math.Min(bounds.Width(),bounds.Height()) <= 2*r) { return null; }
+        PolyEnt expected = n == 8 ? PolyEnt.RoundedRect(lo,hi,r) : PolyEnt.Rect(lo,hi);
+        for (int i = 0; i < n; i = i+1) {
+            if (p.Pts[i].DistTo(expected.Pts[i]) > 1e-7 || Math.Abs(p.BulgeAt(i)-expected.BulgeAt(i)) > 1e-7) { return null; }
+        }
+        s.Box = true; s.A = lo.Add(r,r); s.B = hi.Add(-r,-r); s.R = r; return s;
+    }
+    public string Label() {
+        if (Step == 0) { return "#" + Convert.ToString(Item.Id); }
+        return I18n.T("Step") + " " + Convert.ToString(Step);
+    }
+    public bool Same(ReviewShape other) {
+        if (Box != other.Box || Math.Abs(R-other.R) > 1e-9) { return false; }
+        return (A.Same(other.A) && B.Same(other.B)) || (A.Same(other.B) && B.Same(other.A));
+    }
+    static double PointDistance(P2 p, P2 a, P2 b) {
+        return Geo.DistToSegment(p.X,p.Y,a.X,a.Y,b.X,b.Y);
+    }
+    double SegmentGap(P2 c, P2 d) {
+        if (Geo.SegmentsIntersect(A.X,A.Y,B.X,B.Y,c.X,c.Y,d.X,d.Y)) { return 0.0; }
+        return Math.Min(Math.Min(ReviewShape.PointDistance(A,c,d),ReviewShape.PointDistance(B,c,d)),
+            Math.Min(ReviewShape.PointDistance(c,A,B),ReviewShape.PointDistance(d,A,B)));
+    }
+    double SignedDistance(P2 p) {
+        double x = Math.Max(A.X-p.X,p.X-B.X); double y = Math.Max(A.Y-p.Y,p.Y-B.Y);
+        if (x > 0.0 && y > 0.0) { return Math.Sqrt(x*x+y*y)-R; }
+        return Math.Max(x,y)-R;
+    }
+    // Positive for separated features and also for a hole entirely inside an outline.
+    public double Clearance(ReviewShape other) {
+        if (!Box && !other.Box) { return SegmentGap(other.A,other.B)-R-other.R; }
+        if (!Box) { return other.Clearance(this); }
+        if (other.Box) {
+            double x = Math.Max(0.0,Math.Max(A.X-other.B.X,other.A.X-B.X));
+            double y = Math.Max(0.0,Math.Max(A.Y-other.B.Y,other.A.Y-B.Y));
+            return Math.Sqrt(x*x+y*y)-R-other.R;
+        }
+        double a = SignedDistance(other.A); double b = SignedDistance(other.B);
+        if (Math.Min(a,b) <= 0.0) { return -Math.Max(a,b)-other.R; }
+        P2 c = new P2(A.X,B.Y); P2 d = new P2(B.X,A.Y);
+        double dist = Math.Min(Math.Min(other.SegmentGap(A,c),other.SegmentGap(c,B)),
+            Math.Min(other.SegmentGap(B,d),other.SegmentGap(d,A)));
+        return dist-R-other.R;
+    }
+}
+
+public class PreviewRisk {
+    public string Kind;
+    public ReviewShape First;
+    public ReviewShape Second;
+    public double Gap;
+    public string Message(double limit) {
+        string text = I18n.T(Kind) + "  ·  " + First.Label() + " / " + Second.Label();
+        if (Kind == "Low clearance") { text = text + "  ·  " + Geo.Num(Gap) + " < " + Geo.Num(limit); }
+        return text;
+    }
+    public BBox Area() {
+        BBox b = First.Item.Bounds().Copy(); b.AddBox(Second.Item.Bounds()); return b;
+    }
+}
+
+public class PreviewCheck {
+    public List<PreviewRisk> Risks = new List<PreviewRisk>();
+    public double Limit;
+    public bool Truncated;
+    void Compare(ReviewShape a, ReviewShape b) {
+        double gap = a.Clearance(b);
+        if (gap > 1e-9 && gap+1e-9 >= Limit) { return; }
+        PreviewRisk issue = new PreviewRisk(); issue.First = a; issue.Second = b; issue.Gap = gap;
+        if (a.Same(b)) { issue.Kind = "Duplicate shape"; }
+        else if (gap > 1e-9) { issue.Kind = "Low clearance"; }
+        else if (a.Box != b.Box) { issue.Kind = "Outline contact or crossing"; }
+        else { issue.Kind = "Touch or overlap"; }
+        Risks.Add(issue);
+    }
+    public static PreviewCheck Scan(Document doc, DesignPlan plan, double limit) {
+        if (plan == null || !plan.Current(doc) || plan.Edit != null || !(limit >= 0.0 && limit <= 1000.0)) { return null; }
+        PreviewCheck check = new PreviewCheck(); check.Limit = limit;
+        List<ReviewShape> shapes = new List<ReviewShape>();
+        for (int i = 0; i < plan.Preview.Count; i = i+1) {
+            Entity e = plan.Preview[i];
+            int step = plan.SourceSteps.Count == plan.Preview.Count ? plan.SourceSteps[i] : 1;
+            ReviewShape shape = ReviewShape.Read(e,step);
+            if (shape == null) { continue; }
+            for (int j = 0; j < shapes.Count; j = j+1) {
+                if (shapes[j].Step != step) { check.Compare(shape,shapes[j]); }
+                if (check.Risks.Count >= 100) { check.Truncated = true; return check; }
+            }
+            shapes.Add(shape);
+            List<Entity> nearby = doc.Query(e.Bounds().Inflate(Math.Max(1e-8,limit)));
+            for (int j = 0; j < nearby.Count; j = j+1) {
+                Entity old = nearby[j];
+                if (old.Layer != e.Layer) { continue; }
+                ReviewShape other = ReviewShape.Read(old,0);
+                if (other != null) { check.Compare(shape,other); }
+                if (check.Risks.Count >= 100) { check.Truncated = true; return check; }
+            }
+        }
+        return check;
+    }
+}

@@ -1,0 +1,49 @@
+redraw full
+wait 4000
+redraw full
+dump tree opened.json
+clickid AssistButton
+wait 180
+clickid AssistPrompt
+type rect 10 20
+clickid EditSelection
+wait 200
+dump tree measured.json
+clickid AssistPrompt
+type diameter 50
+clickid LocalPlan
+wait 180
+dump tree rejected.json
+clickid AssistPrompt
+keydown 65 1
+keyup 65 1
+type diameter 18
+char 13
+wait 200
+dump tree preview.json
+clickid PlanCancel
+wait 150
+dump tree cancelled.json
+clickid EditSelection
+wait 180
+clickid AssistPrompt
+type w 340 diameter 16 margin 30 corner 15
+clickid LocalPlan
+wait 180
+dump tree revised.json
+clickid PlanApply
+wait 200
+dump tree applied.json
+clickid UndoButton
+wait 200
+dump tree undone.json
+clickid RedoButton
+wait 200
+dump tree redone.json
+clickid AssistClose
+wait 200
+clickid CmdInput
+type autosavenow
+char 13
+wait 1300
+quit

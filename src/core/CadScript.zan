@@ -1,0 +1,547 @@
+using System;
+using System.IO;
+using System.Text;
+
+// 嵌入式可编程 CAD 宏脚本引擎（支持变量、算术/逻辑表达式、if/else、while/for 循环、数学函数与 2D/3D 文档 API）。
+public class ScriptVal {
+    public bool IsStr;
+    public double Num;
+    public string Str;
+
+    public static ScriptVal FromNum(double v) {
+        ScriptVal s = new ScriptVal();
+        s.IsStr = false; s.Num = v; s.Str = "";
+        return s;
+    }
+
+    public static ScriptVal FromStr(string v) {
+        ScriptVal s = new ScriptVal();
+        s.IsStr = true; s.Num = 0.0; s.Str = v != null ? v : "";
+        return s;
+    }
+
+    public bool Truthy() {
+        return IsStr ? (Str != "" && Str != "0" && Str != "false") : (Math.Abs(Num) > 1e-12);
+    }
+
+    public string AsText() {
+        return IsStr ? Str : Geo.Num(Num);
+    }
+
+    public double AsNumber() {
+        if (!IsStr) { return Num; }
+        double d = 0.0;
+        return double.TryParse(Str, out d) ? d : 0.0;
+    }
+}
+
+public class MacroResult {
+    public bool Ok = true;
+    public string Error = "";
+    public string Output = "";
+    public ScriptVal Value = null;
+    public int Steps = 0;
+}
+
+class ScriptTok {
+    public string Kind; // "num" | "str" | "id" | "op" | "eof"
+    public string Text;
+    public ScriptTok(string k, string t) { Kind = k; Text = t; }
+}
+
+public class CadScript {
+    Editor ed;
+    Document doc;
+    List<ScriptTok> toks;
+    int pos;
+    Dictionary<string, ScriptVal> vars;
+    StringBuilder outBuf;
+    int steps;
+    const int MaxSteps = 50000;
+    string err;
+    bool breaking;
+    bool continuing;
+
+    public static MacroResult Run(Editor ed, string source) {
+        CadScript vm = new CadScript();
+        return vm.Execute(ed, source);
+    }
+
+    public static MacroResult RunFile(Editor ed, string path) {
+        MacroResult r = new MacroResult();
+        if (path == null || path == "" || !File.Exists(path)) {
+            r.Ok = false; r.Error = "Macro file not found: " + (path != null ? path : "");
+            return r;
+        }
+        return CadScript.Run(ed, File.ReadAllText(path));
+    }
+
+    public static MacroResult EvalExpr(Editor ed, string expr) {
+        return CadScript.Run(ed, expr);
+    }
+
+    MacroResult Execute(Editor editor, string source) {
+        MacroResult r = new MacroResult();
+        ed = editor;
+        doc = editor != null ? editor.Doc : null;
+        vars = new Dictionary<string, ScriptVal>();
+        outBuf = new StringBuilder();
+        steps = 0;
+        err = "";
+        breaking = false;
+        continuing = false;
+        toks = Tokenize(source != null ? source : "");
+        pos = 0;
+        ScriptVal last = ScriptVal.FromNum(0.0);
+        while (!AtEnd() && err == "") {
+            if (MatchOp(";")) { continue; }
+            last = ExecStmt();
+        }
+        r.Ok = err == "";
+        r.Error = err;
+        r.Output = outBuf.ToString();
+        r.Value = last;
+        r.Steps = steps;
+        return r;
+    }
+
+    static List<ScriptTok> Tokenize(string s) {
+        List<ScriptTok> outp = new List<ScriptTok>();
+        int n = s.Length;
+        int i = 0;
+        while (i < n) {
+            int c = s[i] & 255;
+            if (c == 32 || c == 9 || c == 13 || c == 10) { i = i + 1; continue; }
+            // 行注释 // 或 #
+            if (c == 35 || (c == 47 && i + 1 < n && (s[i + 1] & 255) == 47)) {
+                while (i < n && (s[i] & 255) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 34 || c == 39) {
+                int q = c; i = i + 1;
+                StringBuilder sb = new StringBuilder();
+                while (i < n && (s[i] & 255) != q) {
+                    if ((s[i] & 255) == 92 && i + 1 < n) {
+                        i = i + 1;
+                        int esc = s[i] & 255;
+                        if (esc == 110) { sb.Append("\n"); }
+                        else if (esc == 116) { sb.Append("\t"); }
+                        else { sb.Append(s.Substring(i, 1)); }
+                    } else {
+                        sb.Append(s.Substring(i, 1));
+                    }
+                    i = i + 1;
+                }
+                if (i < n) { i = i + 1; }
+                outp.Add(new ScriptTok("str", sb.ToString()));
+                continue;
+            }
+            if ((c >= 48 && c <= 57) || (c == 46 && i + 1 < n && (s[i + 1] & 255) >= 48 && (s[i + 1] & 255) <= 57)) {
+                int st = i;
+                while (i < n) {
+                    int ch = s[i] & 255;
+                    if ((ch >= 48 && ch <= 57) || ch == 46) { i = i + 1; } else { break; }
+                }
+                outp.Add(new ScriptTok("num", s.Substring(st, i - st)));
+                continue;
+            }
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) {
+                int st = i;
+                while (i < n) {
+                    int ch = s[i] & 255;
+                    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95) { i = i + 1; }
+                    else { break; }
+                }
+                outp.Add(new ScriptTok("id", s.Substring(st, i - st)));
+                continue;
+            }
+            if (i + 1 < n) {
+                string two = s.Substring(i, 2);
+                if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||") {
+                    outp.Add(new ScriptTok("op", two));
+                    i = i + 2;
+                    continue;
+                }
+            }
+            outp.Add(new ScriptTok("op", s.Substring(i, 1)));
+            i = i + 1;
+        }
+        outp.Add(new ScriptTok("eof", ""));
+        return outp;
+    }
+
+    ScriptTok Peek() { return pos < toks.Count ? toks[pos] : toks[toks.Count - 1]; }
+    ScriptTok PeekAt(int offset) { int idx = pos + offset; return idx < toks.Count ? toks[idx] : toks[toks.Count - 1]; }
+    bool AtEnd() { return Peek().Kind == "eof"; }
+    bool MatchOp(string op) { if (Peek().Kind == "op" && Peek().Text == op) { pos = pos + 1; return true; } return false; }
+    bool MatchId(string kw) { if (Peek().Kind == "id" && Peek().Text == kw) { pos = pos + 1; return true; } return false; }
+
+    void Step() {
+        steps = steps + 1;
+        if (steps > CadScript.MaxSteps && err == "") { err = "Macro step limit exceeded"; }
+    }
+
+    ScriptVal ExecBlock() {
+        ScriptVal last = ScriptVal.FromNum(0.0);
+        if (!MatchOp("{")) { return ExecStmt(); }
+        while (!AtEnd() && !MatchOp("}") && err == "") {
+            if (MatchOp(";")) { continue; }
+            last = ExecStmt();
+            if (breaking || continuing) {
+                // 跳过当前块剩余语句
+                int depth = 1;
+                while (!AtEnd() && depth > 0) {
+                    if (MatchOp("{")) { depth = depth + 1; }
+                    else if (MatchOp("}")) { depth = depth - 1; }
+                    else { pos = pos + 1; }
+                }
+                return last;
+            }
+        }
+        return last;
+    }
+
+    void SkipStmtOrBlock() {
+        if (MatchOp("{")) {
+            int depth = 1;
+            while (!AtEnd() && depth > 0) {
+                if (MatchOp("{")) { depth = depth + 1; }
+                else if (MatchOp("}")) { depth = depth - 1; }
+                else { pos = pos + 1; }
+            }
+            return;
+        }
+        while (!AtEnd() && !MatchOp(";") && !(Peek().Kind == "op" && Peek().Text == "}")) { pos = pos + 1; }
+    }
+
+    ScriptVal ExecStmt() {
+        Step();
+        if (err != "") { return ScriptVal.FromNum(0.0); }
+        if (MatchId("break")) { breaking = true; MatchOp(";"); return ScriptVal.FromNum(0.0); }
+        if (MatchId("continue")) { continuing = true; MatchOp(";"); return ScriptVal.FromNum(0.0); }
+        if (MatchId("let") || MatchId("var")) {
+            if (Peek().Kind != "id") { err = "Expected variable name"; return ScriptVal.FromNum(0.0); }
+            string name = Peek().Text; pos = pos + 1;
+            ScriptVal v = ScriptVal.FromNum(0.0);
+            if (MatchOp("=")) { v = ParseExpr(); }
+            vars[name] = v;
+            MatchOp(";");
+            return v;
+        }
+        if (MatchId("if")) {
+            MatchOp("(");
+            ScriptVal cond = ParseExpr();
+            MatchOp(")");
+            ScriptVal r = ScriptVal.FromNum(0.0);
+            if (cond.Truthy()) {
+                r = ExecBlock();
+                if (MatchId("else")) { SkipStmtOrBlock(); }
+            } else {
+                SkipStmtOrBlock();
+                if (MatchId("else")) { r = ExecBlock(); }
+            }
+            return r;
+        }
+        if (MatchId("while")) {
+            int condStart = pos;
+            ScriptVal r = ScriptVal.FromNum(0.0);
+            while (err == "") {
+                pos = condStart;
+                MatchOp("(");
+                ScriptVal cond = ParseExpr();
+                MatchOp(")");
+                if (!cond.Truthy()) { SkipStmtOrBlock(); break; }
+                r = ExecBlock();
+                if (breaking) { breaking = false; break; }
+                if (continuing) { continuing = false; }
+            }
+            return r;
+        }
+        if (MatchId("for")) {
+            MatchOp("(");
+            if (!MatchOp(";")) { ExecStmt(); }
+            int condPos = pos;
+            while (!AtEnd() && !MatchOp(";")) { pos = pos + 1; }
+            int stepPos = pos;
+            int parenD = 0;
+            while (!AtEnd()) {
+                if (Peek().Kind == "op" && Peek().Text == "(") { parenD = parenD + 1; pos = pos + 1; }
+                else if (Peek().Kind == "op" && Peek().Text == ")") {
+                    if (parenD == 0) { pos = pos + 1; break; }
+                    parenD = parenD - 1; pos = pos + 1;
+                } else { pos = pos + 1; }
+            }
+            int bodyPos = pos;
+            ScriptVal r = ScriptVal.FromNum(0.0);
+            while (err == "") {
+                pos = condPos;
+                ScriptVal cond = (Peek().Kind == "op" && Peek().Text == ";") ? ScriptVal.FromNum(1.0) : ParseExpr();
+                if (!cond.Truthy()) { pos = bodyPos; SkipStmtOrBlock(); break; }
+                pos = bodyPos;
+                r = ExecBlock();
+                if (breaking) { breaking = false; pos = bodyPos; SkipStmtOrBlock(); break; }
+                if (continuing) { continuing = false; }
+                pos = stepPos;
+                if (!(Peek().Kind == "op" && Peek().Text == ")")) { ExecStmt(); }
+            }
+            return r;
+        }
+        if (Peek().Kind == "id" && PeekAt(1).Kind == "op" && PeekAt(1).Text == "=") {
+            string name = Peek().Text; pos = pos + 2;
+            ScriptVal v = ParseExpr();
+            vars[name] = v;
+            MatchOp(";");
+            return v;
+        }
+        ScriptVal ev = ParseExpr();
+        MatchOp(";");
+        return ev;
+    }
+
+    ScriptVal ParseExpr() { return ParseOr(); }
+
+    ScriptVal ParseOr() {
+        ScriptVal l = ParseAnd();
+        while (MatchOp("||")) {
+            ScriptVal r = ParseAnd();
+            l = ScriptVal.FromNum((l.Truthy() || r.Truthy()) ? 1.0 : 0.0);
+        }
+        return l;
+    }
+
+    ScriptVal ParseAnd() {
+        ScriptVal l = ParseEq();
+        while (MatchOp("&&")) {
+            ScriptVal r = ParseEq();
+            l = ScriptVal.FromNum((l.Truthy() && r.Truthy()) ? 1.0 : 0.0);
+        }
+        return l;
+    }
+
+    ScriptVal ParseEq() {
+        ScriptVal l = ParseRel();
+        while (Peek().Kind == "op" && (Peek().Text == "==" || Peek().Text == "!=")) {
+            string op = Peek().Text; pos = pos + 1;
+            ScriptVal r = ParseRel();
+            bool eq = (l.IsStr || r.IsStr) ? (l.AsText() == r.AsText()) : (Math.Abs(l.AsNumber() - r.AsNumber()) < 1e-9);
+            l = ScriptVal.FromNum((op == "==" ? eq : !eq) ? 1.0 : 0.0);
+        }
+        return l;
+    }
+
+    ScriptVal ParseRel() {
+        ScriptVal l = ParseAdd();
+        while (Peek().Kind == "op" && (Peek().Text == "<" || Peek().Text == "<=" || Peek().Text == ">" || Peek().Text == ">=")) {
+            string op = Peek().Text; pos = pos + 1;
+            ScriptVal r = ParseAdd();
+            double a = l.AsNumber(); double b = r.AsNumber();
+            bool res = op == "<" ? (a < b) : (op == "<=" ? (a <= b) : (op == ">" ? (a > b) : (a >= b)));
+            l = ScriptVal.FromNum(res ? 1.0 : 0.0);
+        }
+        return l;
+    }
+
+    ScriptVal ParseAdd() {
+        ScriptVal l = ParseMul();
+        while (Peek().Kind == "op" && (Peek().Text == "+" || Peek().Text == "-")) {
+            string op = Peek().Text; pos = pos + 1;
+            ScriptVal r = ParseMul();
+            if (op == "+" && (l.IsStr || r.IsStr)) { l = ScriptVal.FromStr(l.AsText() + r.AsText()); }
+            else if (op == "+") { l = ScriptVal.FromNum(l.AsNumber() + r.AsNumber()); }
+            else { l = ScriptVal.FromNum(l.AsNumber() - r.AsNumber()); }
+        }
+        return l;
+    }
+
+    ScriptVal ParseMul() {
+        ScriptVal l = ParseUnary();
+        while (Peek().Kind == "op" && (Peek().Text == "*" || Peek().Text == "/" || Peek().Text == "%")) {
+            string op = Peek().Text; pos = pos + 1;
+            ScriptVal r = ParseUnary();
+            double a = l.AsNumber(); double b = r.AsNumber();
+            if (op == "*") { l = ScriptVal.FromNum(a * b); }
+            else if (op == "/") { l = ScriptVal.FromNum(Math.Abs(b) > 1e-15 ? (a / b) : 0.0); }
+            else { l = ScriptVal.FromNum(Math.Abs(b) > 1e-15 ? (a - Math.Floor(a / b) * b) : 0.0); }
+        }
+        return l;
+    }
+
+    ScriptVal ParseUnary() {
+        if (MatchOp("-")) { return ScriptVal.FromNum(-ParseUnary().AsNumber()); }
+        if (MatchOp("+")) { return ScriptVal.FromNum(ParseUnary().AsNumber()); }
+        if (MatchOp("!")) { return ScriptVal.FromNum(ParseUnary().Truthy() ? 0.0 : 1.0); }
+        return ParsePrimary();
+    }
+
+    ScriptVal ParsePrimary() {
+        Step();
+        ScriptTok t = Peek();
+        if (t.Kind == "num") {
+            pos = pos + 1;
+            double v = 0.0;
+            double.TryParse(t.Text, out v);
+            return ScriptVal.FromNum(v);
+        }
+        if (t.Kind == "str") {
+            pos = pos + 1;
+            return ScriptVal.FromStr(t.Text);
+        }
+        if (MatchOp("(")) {
+            ScriptVal v = ParseExpr();
+            MatchOp(")");
+            return v;
+        }
+        if (t.Kind == "id") {
+            string name = t.Text; pos = pos + 1;
+            if (name == "true") { return ScriptVal.FromNum(1.0); }
+            if (name == "false") { return ScriptVal.FromNum(0.0); }
+            if (MatchOp("(")) {
+                List<ScriptVal> args = new List<ScriptVal>();
+                if (!MatchOp(")")) {
+                    while (!AtEnd()) {
+                        args.Add(ParseExpr());
+                        if (!MatchOp(",")) { break; }
+                    }
+                    MatchOp(")");
+                }
+                return CallBuiltin(name, args);
+            }
+            if (vars.ContainsKey(name)) { return vars[name]; }
+            if (doc != null) {
+                ParamVar pv = doc.FindParam(name);
+                if (pv != null) { return ScriptVal.FromNum(pv.Value); }
+            }
+            return ScriptVal.FromNum(0.0);
+        }
+        pos = pos + 1;
+        return ScriptVal.FromNum(0.0);
+    }
+
+    ScriptVal CallBuiltin(string fn, List<ScriptVal> a) {
+        string f = fn.ToLower();
+        double n0 = a.Count > 0 ? a[0].AsNumber() : 0.0;
+        double n1 = a.Count > 1 ? a[1].AsNumber() : 0.0;
+        double n2 = a.Count > 2 ? a[2].AsNumber() : 0.0;
+        double n3 = a.Count > 3 ? a[3].AsNumber() : 0.0;
+        double n4 = a.Count > 4 ? a[4].AsNumber() : 0.0;
+        double n5 = a.Count > 5 ? a[5].AsNumber() : 0.0;
+
+        // 数学与字符串内置函数
+        if (f == "pi") { return ScriptVal.FromNum(Math.PI); }
+        if (f == "sin") { return ScriptVal.FromNum(Math.Sin(Geo.Rad(n0))); }
+        if (f == "cos") { return ScriptVal.FromNum(Math.Cos(Geo.Rad(n0))); }
+        if (f == "tan") { return ScriptVal.FromNum(Math.Tan(Geo.Rad(n0))); }
+        if (f == "atan2") { return ScriptVal.FromNum(Geo.Deg(Math.Atan2(n0, n1))); }
+        if (f == "sqrt") { return ScriptVal.FromNum(n0 >= 0.0 ? Math.Sqrt(n0) : 0.0); }
+        if (f == "abs") { return ScriptVal.FromNum(Math.Abs(n0)); }
+        if (f == "min") { return ScriptVal.FromNum(Math.Min(n0, n1)); }
+        if (f == "max") { return ScriptVal.FromNum(Math.Max(n0, n1)); }
+        if (f == "floor") { return ScriptVal.FromNum(Math.Floor(n0)); }
+        if (f == "ceil") { return ScriptVal.FromNum(Math.Ceiling(n0)); }
+        if (f == "round") { return ScriptVal.FromNum(Math.Round(n0)); }
+        if (f == "pow") { return ScriptVal.FromNum(Math.Pow(n0, n1)); }
+        if (f == "str") { return ScriptVal.FromStr(a.Count > 0 ? a[0].AsText() : ""); }
+        if (f == "num") { return ScriptVal.FromNum(n0); }
+        if (f == "len") { return ScriptVal.FromNum(a.Count > 0 ? (double)a[0].AsText().Length : 0.0); }
+        if (f == "print") {
+            StringBuilder line = new StringBuilder();
+            for (int i = 0; i < a.Count; i = i + 1) {
+                if (i > 0) { line.Append(" "); }
+                line.Append(a[i].AsText());
+            }
+            string s = line.ToString();
+            outBuf.Append(s + "\n");
+            if (ed != null) { ed.Say(s); }
+            return ScriptVal.FromStr(s);
+        }
+
+        // CAD 编辑器与数据库 API
+        if (f == "cmd" && ed != null && a.Count >= 1) {
+            bool ok = ed.Execute(a[0].AsText());
+            return ScriptVal.FromNum(ok ? 1.0 : 0.0);
+        }
+        if (doc == null) { return ScriptVal.FromNum(0.0); }
+        if (f == "doc_count") { return ScriptVal.FromNum((double)doc.Entities.Count); }
+        if (f == "doc_selected") { return ScriptVal.FromNum((double)doc.SelectionCount()); }
+        if (f == "doc_layers") { return ScriptVal.FromNum((double)doc.Layers.Count); }
+        if (f == "doc_layer") { return ScriptVal.FromStr(doc.CurrentLayer); }
+        if (f == "add_line" && a.Count >= 4) {
+            doc.Checkpoint();
+            LineEnt e = new LineEnt(new P2(n0, n1), new P2(n2, n3));
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "add_circle" && a.Count >= 3 && n2 > 1e-9) {
+            doc.Checkpoint();
+            CircleEnt e = new CircleEnt(new P2(n0, n1), n2);
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "add_rect" && a.Count >= 4) {
+            doc.Checkpoint();
+            PolyEnt e = PolyEnt.Rect(new P2(n0, n1), new P2(n2, n3));
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "add_text" && a.Count >= 4) {
+            doc.Checkpoint();
+            TextEnt e = new TextEnt(new P2(n0, n1), n2 > 0.1 ? n2 : 3.5, a[3].AsText());
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "add_box" && a.Count >= 6) {
+            doc.Checkpoint();
+            Solid3DEnt e = Solid3DEnt.MakeBox(n0, n1, n2, n3, n4, n5);
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "add_cyl" && a.Count >= 5) {
+            doc.Checkpoint();
+            Solid3DEnt e = Solid3DEnt.MakeCylinder(n0, n1, n2, n3, n4, 32);
+            if (ed != null) { ed.Decorate(e); }
+            doc.Add(e); doc.Commit();
+            return ScriptVal.FromNum((double)e.Id);
+        }
+        if (f == "ent_layer" && a.Count >= 1) {
+            Entity e = doc.FindById((int)Math.Round(n0));
+            return ScriptVal.FromStr(e != null ? e.Layer : "");
+        }
+        if (f == "set_layer" && a.Count >= 2) {
+            Entity e = doc.FindById((int)Math.Round(n0));
+            if (e == null) { return ScriptVal.FromNum(0.0); }
+            string ln = a[1].AsText();
+            doc.Checkpoint(); doc.EnsureLayer(ln, Palette.ColorAt(0)); doc.NoteModify(e);
+            e.Layer = ln; doc.Commit();
+            return ScriptVal.FromNum(1.0);
+        }
+        if (f == "ent_length" && a.Count >= 1) {
+            Entity e = doc.FindById((int)Math.Round(n0));
+            if (e is LineEnt) { return ScriptVal.FromNum(((LineEnt)e).Length()); }
+            if (e is CircleEnt) { return ScriptVal.FromNum(2.0 * Math.PI * ((CircleEnt)e).R); }
+            if (e is PolyEnt) { return ScriptVal.FromNum(((PolyEnt)e).Length()); }
+            if (e is MLineEnt) { return ScriptVal.FromNum(((MLineEnt)e).CenterLength()); }
+            return ScriptVal.FromNum(0.0);
+        }
+        if (f == "ent_area" && a.Count >= 1) {
+            Entity e = doc.FindById((int)Math.Round(n0));
+            if (e is CircleEnt) { CircleEnt ce = (CircleEnt)e; return ScriptVal.FromNum(Math.PI * ce.R * ce.R); }
+            if (e is PolyEnt) { return ScriptVal.FromNum(((PolyEnt)e).Area()); }
+            if (e is HatchEnt) { return ScriptVal.FromNum(((HatchEnt)e).Area()); }
+            if (e is Solid3DEnt) { return ScriptVal.FromNum(((Solid3DEnt)e).Volume()); }
+            return ScriptVal.FromNum(0.0);
+        }
+        if (f == "ent_delete" && a.Count >= 1) {
+            Entity e = doc.FindById((int)Math.Round(n0));
+            if (e == null) { return ScriptVal.FromNum(0.0); }
+            doc.Checkpoint(); doc.Remove(e); doc.Commit();
+            return ScriptVal.FromNum(1.0);
+        }
+        err = "Unknown function: " + fn;
+        return ScriptVal.FromNum(0.0);
+    }
+}

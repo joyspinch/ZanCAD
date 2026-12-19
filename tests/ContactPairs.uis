@@ -1,0 +1,38 @@
+redraw full
+wait 4300
+redraw full
+clickid AssistButton
+wait 250
+clickid ContactInspect
+wait 250
+dump tree summary.json
+clickid IssueListToggle
+wait 230
+dump tree list.json
+clickid Finding0
+wait 300
+dump tree contact.json
+dump pixels contact.raw
+clickid IssueNext
+wait 300
+dump tree next.json
+dump pixels next.raw
+clickid IssuePageNext
+wait 220
+clickid Finding0
+wait 250
+dump tree last.json
+clickid IssueNext
+wait 240
+dump tree wrap.json
+keydown 27 0
+keyup 27 0
+wait 220
+clickid InspectButton
+wait 220
+clickid IssueNext
+wait 240
+clickid IssueNext
+wait 240
+dump tree protected.json
+quit

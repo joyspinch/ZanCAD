@@ -1,0 +1,35 @@
+redraw full
+wait 4300
+redraw full
+dump tree ready.json
+clickid AssistButton
+wait 210
+clickid BatchStart
+wait 210
+clickid BatchLayer
+wait 250
+keydown 35 0
+keyup 35 0
+wait 220
+keydown 13 0
+keyup 13 0
+wait 250
+dump tree layer.json
+clickid BatchColor
+wait 250
+keydown 35 0
+keyup 35 0
+wait 220
+keydown 13 0
+keyup 13 0
+wait 250
+dump tree color.json
+clickid PlanApply
+wait 230
+clickid AssistClose
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 900
+quit

@@ -1,0 +1,46 @@
+redraw full
+wait 4300
+redraw full
+dump tree ready.json
+clickid AssistButton
+wait 210
+clickid BatchStart
+wait 210
+dump tree initial.json
+clickid BatchCenter
+wait 210
+redraw full
+dump pixels styled.raw
+dump tree styled.json
+clickid BatchCompare
+wait 230
+redraw full
+dump pixels original.raw
+dump tree original.json
+clickid BatchCompare
+wait 230
+redraw full
+dump pixels restored.raw
+dump tree restored.json
+clickid BatchWeight
+wait 220
+keydown 35 0
+keyup 35 0
+wait 150
+keydown 13 0
+keyup 13 0
+wait 250
+clickid LwtToggle
+wait 2000
+redraw full
+dump pixels heavy.raw
+dump tree heavy.json
+clickid LwtToggle
+wait 2000
+redraw full
+dump pixels thin.raw
+dump tree thin.json
+clickid PlanCancel
+wait 250
+dump tree canceled.json
+quit

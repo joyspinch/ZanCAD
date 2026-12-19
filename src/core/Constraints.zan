@@ -1,0 +1,1104 @@
+using System;
+using Zan.Json;
+using System.Text;
+
+// 参数化表达式变量（如 w = 100, h = w / 2 + 10）。
+public class ParamVar {
+    public string Name = "";
+    public string Expr = "0";
+    public double Value = 0.0;
+
+    public ParamVar(string name, string expr, double val) {
+        Name = name == null ? "" : name.Trim();
+        Expr = expr == null || expr.Trim() == "" ? Geo.FmtPrec(val, 6) : expr.Trim();
+        Value = val;
+    }
+
+    public ParamVar Copy() { return new ParamVar(Name, Expr, Value); }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutStr("expr", Expr);
+        o.PutDouble("val", Value);
+    }
+
+    public static ParamVar Read(JsonValue o) {
+        return new ParamVar(o.Str("name", ""), o.Str("expr", "0"), o.Double("val", 0.0));
+    }
+}
+
+// 递归下降算术表达式求值器：支持 + - * / ()，内置 sqrt/sin/cos/tan/abs/min/max/pi 与文档参数表引用。
+public class ExprEval {
+    string src;
+    int pos;
+    List<ParamVar> vars;
+    public bool Ok = true;
+
+    public static bool TryEval(string expr, List<ParamVar> vars, out double val) {
+        val = 0.0;
+        if (expr == null) { return false; }
+        string s = expr.Trim();
+        if (s == "") { return false; }
+        double direct = 0.0;
+        if (double.TryParse(s, out direct)) { val = direct; return true; }
+        ExprEval ev = new ExprEval();
+        ev.src = s;
+        ev.pos = 0;
+        ev.vars = vars;
+        ev.Ok = true;
+        double r = ev.ParseExpr();
+        ev.SkipWs();
+        if (!ev.Ok || ev.pos < ev.src.Length) { return false; }
+        val = r;
+        return true;
+    }
+
+    public static void RecomputeAll(List<ParamVar> vars) {
+        if (vars == null) { return; }
+        // 最多迭代变量个数次，自动按依赖顺序收敛
+        int n = vars.Count;
+        for (int pass = 0; pass < n; pass = pass + 1) {
+            bool changed = false;
+            for (int i = 0; i < n; i = i + 1) {
+                double v = 0.0;
+                if (ExprEval.TryEval(vars[i].Expr, vars, out v)) {
+                    if (Math.Abs(v - vars[i].Value) > 1e-12) {
+                        vars[i].Value = v;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) { break; }
+        }
+    }
+
+    void SkipWs() {
+        while (pos < src.Length && (src[pos] == ' ' || src[pos] == '\t')) { pos = pos + 1; }
+    }
+
+    double ParseExpr() {
+        double v = ParseTerm();
+        while (Ok) {
+            SkipWs();
+            if (pos >= src.Length) { break; }
+            int ch = src[pos];
+            if (ch == '+') { pos = pos + 1; v = v + ParseTerm(); }
+            else if (ch == '-') { pos = pos + 1; v = v - ParseTerm(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    double ParseTerm() {
+        double v = ParseFactor();
+        while (Ok) {
+            SkipWs();
+            if (pos >= src.Length) { break; }
+            int ch = src[pos];
+            if (ch == '*') { pos = pos + 1; v = v * ParseFactor(); }
+            else if (ch == '/') {
+                pos = pos + 1;
+                double d = ParseFactor();
+                if (Math.Abs(d) < 1e-15) { Ok = false; return 0.0; }
+                v = v / d;
+            } else { break; }
+        }
+        return v;
+    }
+
+    static bool IsAlpha(int c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    static bool IsDigit(int c) { return c >= '0' && c <= '9'; }
+
+    double ParseFactor() {
+        SkipWs();
+        if (pos >= src.Length) { Ok = false; return 0.0; }
+        int ch = src[pos];
+        if (ch == '+') { pos = pos + 1; return ParseFactor(); }
+        if (ch == '-') { pos = pos + 1; return -ParseFactor(); }
+        if (ch == '(') {
+            pos = pos + 1;
+            double v = ParseExpr();
+            SkipWs();
+            if (pos >= src.Length || src[pos] != ')') { Ok = false; return 0.0; }
+            pos = pos + 1;
+            return v;
+        }
+        if (ExprEval.IsDigit(ch) || ch == '.') {
+            int start = pos;
+            while (pos < src.Length && (ExprEval.IsDigit(src[pos]) || src[pos] == '.')) { pos = pos + 1; }
+            double nv = 0.0;
+            if (!double.TryParse(src.Substring(start, pos - start), out nv)) { Ok = false; return 0.0; }
+            return nv;
+        }
+        if (ExprEval.IsAlpha(ch)) {
+            int start = pos;
+            while (pos < src.Length && (ExprEval.IsAlpha(src[pos]) || ExprEval.IsDigit(src[pos]))) { pos = pos + 1; }
+            string ident = src.Substring(start, pos - start);
+            string low = ident.ToLower();
+            SkipWs();
+            if (pos < src.Length && src[pos] == '(') {
+                pos = pos + 1;
+                double a = ParseExpr();
+                double b = 0.0;
+                bool two = false;
+                SkipWs();
+                if (pos < src.Length && src[pos] == ',') {
+                    pos = pos + 1;
+                    b = ParseExpr();
+                    two = true;
+                }
+                SkipWs();
+                if (pos >= src.Length || src[pos] != ')') { Ok = false; return 0.0; }
+                pos = pos + 1;
+                if (low == "sqrt") { if (a < 0.0) { Ok = false; return 0.0; } return Math.Sqrt(a); }
+                if (low == "abs") { return Math.Abs(a); }
+                if (low == "sin") { return Math.Sin(Geo.Rad(a)); }
+                if (low == "cos") { return Math.Cos(Geo.Rad(a)); }
+                if (low == "tan") { return Math.Tan(Geo.Rad(a)); }
+                if (low == "min" && two) { return Math.Min(a, b); }
+                if (low == "max" && two) { return Math.Max(a, b); }
+                Ok = false;
+                return 0.0;
+            }
+            if (low == "pi") { return Math.PI; }
+            if (vars != null) {
+                for (int i = 0; i < vars.Count; i = i + 1) {
+                    if (vars[i].Name.ToLower() == low) { return vars[i].Value; }
+                }
+            }
+            Ok = false;
+            return 0.0;
+        }
+        Ok = false;
+        return 0.0;
+    }
+}
+
+// 约束引用的图元或特定控制点（ParamIdx == -1 表示整条直线/圆/弧）。
+public class ParamRef {
+    public int EntId = -1;
+    public int ParamIdx = -1;
+
+    public ParamRef(int entId, int paramIdx) {
+        EntId = entId;
+        ParamIdx = paramIdx;
+    }
+
+    public ParamRef Copy() { return new ParamRef(EntId, ParamIdx); }
+
+    public void Write(JsonValue o) {
+        o.PutInt("id", EntId);
+        o.PutInt("p", ParamIdx);
+    }
+
+    public static ParamRef Read(JsonValue o) {
+        return new ParamRef(o.Int("id", -1), o.Int("p", -1));
+    }
+}
+
+// 二维几何与尺寸驱动约束。
+public class Constraint2D {
+    public const string Coincident = "coincident";
+    public const string Horizontal = "horizontal";
+    public const string Vertical = "vertical";
+    public const string Parallel = "parallel";
+    public const string Perpendicular = "perpendicular";
+    public const string Equal = "equal";
+    public const string Concentric = "concentric";
+    public const string Tangent = "tangent";
+    public const string Fix = "fix";
+    public const string Collinear = "collinear";
+    public const string Symmetric = "symmetric";
+    public const string Distance = "distance";
+    public const string DistX = "distx";
+    public const string DistY = "disty";
+    public const string Angle = "angle";
+    public const string Radius = "radius";
+    public const string Diameter = "diameter";
+
+    public int Id = 0;
+    public string Kind = "coincident";
+    public List<ParamRef> Refs;
+    public double Value = 0.0;
+    public double Value2 = 0.0;
+    public double Value3 = 0.0;
+    public double Value4 = 0.0;
+    public string Expr = "";
+    public int Sense = 0;          // 切线内外侧或方向符号 (+1 / -1 / 0)
+    public int DimId = -1;         // 关联的 DimBase 实体 Id（若存在）
+    public bool Enabled = true;
+
+    public Constraint2D(string kind) {
+        Kind = kind == null ? Constraint2D.Coincident : kind.ToLower();
+        Refs = new List<ParamRef>();
+    }
+
+    public bool IsDimensional() {
+        return Kind == Constraint2D.Distance || Kind == Constraint2D.DistX || Kind == Constraint2D.DistY
+            || Kind == Constraint2D.Angle || Kind == Constraint2D.Radius || Kind == Constraint2D.Diameter;
+    }
+
+    public string Badge() {
+        if (Kind == Constraint2D.Coincident) { return "*"; }
+        if (Kind == Constraint2D.Horizontal) { return "H"; }
+        if (Kind == Constraint2D.Vertical) { return "V"; }
+        if (Kind == Constraint2D.Parallel) { return "//"; }
+        if (Kind == Constraint2D.Perpendicular) { return "T"; }
+        if (Kind == Constraint2D.Equal) { return "="; }
+        if (Kind == Constraint2D.Concentric) { return "O"; }
+        if (Kind == Constraint2D.Tangent) { return "TAN"; }
+        if (Kind == Constraint2D.Fix) { return "FIX"; }
+        if (Kind == Constraint2D.Collinear) { return "COL"; }
+        if (Kind == Constraint2D.Symmetric) { return "SYM"; }
+        if (Kind == Constraint2D.Angle) { return Geo.FmtPrec(Value, 2) + "°"; }
+        if (Kind == Constraint2D.Radius) { return "R" + Geo.FmtPrec(Value, 2); }
+        if (Kind == Constraint2D.Diameter) { return "D" + Geo.FmtPrec(Value, 2); }
+        return Geo.FmtPrec(Value, 2);
+    }
+
+    public Constraint2D Copy() {
+        Constraint2D c = new Constraint2D(Kind);
+        c.Id = Id;
+        for (int i = 0; i < Refs.Count; i = i + 1) { c.Refs.Add(Refs[i].Copy()); }
+        c.Value = Value;
+        c.Value2 = Value2;
+        c.Value3 = Value3;
+        c.Value4 = Value4;
+        c.Expr = Expr;
+        c.Sense = Sense;
+        c.DimId = DimId;
+        c.Enabled = Enabled;
+        return c;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutInt("id", Id);
+        o.PutStr("kind", Kind);
+        JsonValue ra = JsonValue.NewArray();
+        for (int i = 0; i < Refs.Count; i = i + 1) {
+            JsonValue ro = JsonValue.NewObject();
+            Refs[i].Write(ro);
+            ra.Append(ro);
+        }
+        o.Put("refs", ra);
+        o.PutDouble("val", Value);
+        if (Value2 != 0.0) { o.PutDouble("val2", Value2); }
+        if (Value3 != 0.0) { o.PutDouble("val3", Value3); }
+        if (Value4 != 0.0) { o.PutDouble("val4", Value4); }
+        if (Expr != "") { o.PutStr("expr", Expr); }
+        if (Sense != 0) { o.PutInt("sense", Sense); }
+        if (DimId >= 0) { o.PutInt("dim", DimId); }
+        if (!Enabled) { o.PutBool("en", false); }
+    }
+
+    public static Constraint2D Read(JsonValue o) {
+        Constraint2D c = new Constraint2D(o.Str("kind", Constraint2D.Coincident));
+        c.Id = o.Int("id", 0);
+        JsonValue ra = o.Get("refs");
+        if (ra != null && ra.IsArray()) {
+            for (int i = 0; i < ra.Count(); i = i + 1) {
+                JsonValue ro = ra.At(i);
+                if (ro != null && ro.IsObject()) { c.Refs.Add(ParamRef.Read(ro)); }
+            }
+        }
+        c.Value = o.Double("val", 0.0);
+        c.Value2 = o.Double("val2", 0.0);
+        c.Value3 = o.Double("val3", 0.0);
+        c.Value4 = o.Double("val4", 0.0);
+        c.Expr = o.Str("expr", "");
+        c.Sense = o.Int("sense", 0);
+        c.DimId = o.Int("dim", -1);
+        c.Enabled = o.Bool("en", true);
+        return c;
+    }
+}
+
+public class SolveResult {
+    public bool Converged = true;
+    public int Iterations = 0;
+    public double Residual = 0.0;
+    public int Dof = 0;
+    public int EquationCount = 0;
+    public int ParamCount = 0;
+    public int Rank = 0;
+    public string Status = "well"; // "under" | "well" | "over" | "conflict"
+    public List<int> ConflictIds;
+
+    public SolveResult() {
+        ConflictIds = new List<int>();
+    }
+
+    public string Summary() {
+        string s = "Status=" + Status + " DOF=" + Convert.ToString(Dof)
+            + " Eqs=" + Convert.ToString(EquationCount)
+            + " Rank=" + Convert.ToString(Rank)
+            + " Iter=" + Convert.ToString(Iterations)
+            + " Res=" + Geo.FmtPrec(Residual, 6);
+        if (ConflictIds != null && ConflictIds.Count > 0) {
+            s = s + " Conflicts=[";
+            for (int i = 0; i < ConflictIds.Count; i = i + 1) {
+                if (i > 0) { s = s + ","; }
+                s = s + "#" + Convert.ToString(ConflictIds[i]);
+            }
+            s = s + "]";
+        }
+        return s;
+    }
+}
+
+class SolverSlot {
+    public Entity Ent;
+    public int Offset;
+    public int Count;
+    public string Kind; // "line" | "circle" | "arc" | "poly" | "pt"
+}
+
+// 阻尼高斯-牛顿 / Levenberg-Marquardt 二维几何约束求解器。
+public class ConstraintSolver {
+    public static SolveResult Solve(Document doc) {
+        SolveResult res = new SolveResult();
+        if (doc == null || doc.Constraints.Count == 0) { return res; }
+        ExprEval.RecomputeAll(doc.Parameters);
+
+        // 1. 为受约束实体构建紧致参数向量 p
+        Dictionary<int, SolverSlot> slotMap = new Dictionary<int, SolverSlot>();
+        List<SolverSlot> slots = new List<SolverSlot>();
+        List<double> pList = new List<double>();
+        List<Constraint2D> active = new List<Constraint2D>();
+
+        for (int ci = 0; ci < doc.Constraints.Count; ci = ci + 1) {
+            Constraint2D c = doc.Constraints[ci];
+            if (!c.Enabled) { continue; }
+            bool valid = c.Refs.Count > 0;
+            for (int ri = 0; ri < c.Refs.Count; ri = ri + 1) {
+                Entity e = doc.FindById(c.Refs[ri].EntId);
+                if (e == null) { valid = false; break; }
+            }
+            if (!valid) { continue; }
+            if (c.Expr != "") {
+                double ev = 0.0;
+                if (ExprEval.TryEval(c.Expr, doc.Parameters, out ev)) { c.Value = ev; }
+            }
+            // 初始化未确定符号的切线侧别 / 固定坐标
+            ConstraintSolver.InitConstraintState(doc, c);
+            active.Add(c);
+            for (int ri = 0; ri < c.Refs.Count; ri = ri + 1) {
+                int eid = c.Refs[ri].EntId;
+                if (!slotMap.ContainsKey(eid)) {
+                    Entity e = doc.FindById(eid);
+                    SolverSlot sl = ConstraintSolver.AllocSlot(e, pList);
+                    if (sl != null) {
+                        slotMap.Add(eid, sl);
+                        slots.Add(sl);
+                    }
+                }
+            }
+        }
+
+        int nP = pList.Count;
+        if (active.Count == 0 || nP == 0) { return res; }
+        double[] p = new double[nP];
+        for (int i = 0; i < nP; i = i + 1) { p[i] = pList[i]; }
+
+        int m = ConstraintSolver.CountEquations(active, slotMap);
+        if (m == 0) { return res; }
+        res.ParamCount = nP;
+        res.EquationCount = m;
+
+        // 2. 阻尼 Levenberg-Marquardt 迭代
+        double[] r = new double[m];
+        double[] rp = new double[m];
+        double[] rm = new double[m];
+        double[] jac = new double[m * nP];
+        double[] jtj = new double[nP * nP];
+        double[] jtr = new double[nP];
+        double[] dp = new double[nP];
+        double[] cand = new double[nP];
+        double lambda = 1e-6;
+        double err = ConstraintSolver.EvalResiduals(active, slotMap, p, r);
+
+        int maxIter = 80;
+        for (int iter = 0; iter < maxIter; iter = iter + 1) {
+            if (err < 1e-8) {
+                res.Iterations = iter;
+                break;
+            }
+            res.Iterations = iter + 1;
+            // 数值中心差分装配雅可比 J (m x nP)
+            for (int k = 0; k < m * nP; k = k + 1) { jac[k] = 0.0; }
+            for (int j = 0; j < nP; j = j + 1) {
+                double orig = p[j];
+                double eps = 1e-6 * Math.Max(1.0, Math.Abs(orig));
+                p[j] = orig + eps;
+                ConstraintSolver.EvalResiduals(active, slotMap, p, rp);
+                p[j] = orig - eps;
+                ConstraintSolver.EvalResiduals(active, slotMap, p, rm);
+                p[j] = orig;
+                double inv2e = 0.5 / eps;
+                for (int i = 0; i < m; i = i + 1) {
+                    jac[i * nP + j] = (rp[i] - rm[i]) * inv2e;
+                }
+            }
+
+            // 正规方程 J^T J + lambda * I, -J^T r
+            for (int a = 0; a < nP; a = a + 1) {
+                double g = 0.0;
+                for (int i = 0; i < m; i = i + 1) { g = g - jac[i * nP + a] * r[i]; }
+                jtr[a] = g;
+                for (int b = a; b < nP; b = b + 1) {
+                    double s = 0.0;
+                    for (int i = 0; i < m; i = i + 1) { s = s + jac[i * nP + a] * jac[i * nP + b]; }
+                    jtj[a * nP + b] = s;
+                    jtj[b * nP + a] = s;
+                }
+            }
+
+            bool accepted = false;
+            for (int tries = 0; tries < 10; tries = tries + 1) {
+                if (ConstraintSolver.SolveLinearDamped(jtj, jtr, nP, lambda, dp)) {
+                    for (int j = 0; j < nP; j = j + 1) { cand[j] = p[j] + dp[j]; }
+                    ConstraintSolver.ClampRadii(slots, cand);
+                    double errCand = ConstraintSolver.EvalResiduals(active, slotMap, cand, rp);
+                    if (errCand < err) {
+                        for (int j = 0; j < nP; j = j + 1) { p[j] = cand[j]; }
+                        for (int i = 0; i < m; i = i + 1) { r[i] = rp[i]; }
+                        err = errCand;
+                        lambda = Math.Max(1e-10, lambda * 0.3);
+                        accepted = true;
+                        break;
+                    }
+                }
+                lambda = lambda * 10.0;
+                if (lambda > 1e8) { break; }
+            }
+            if (!accepted) { break; }
+        }
+
+        // 在最终位置重算一次雅可比并估计矩阵秩 -> DOF
+        for (int j = 0; j < nP; j = j + 1) {
+            double orig = p[j];
+            double eps = 1e-6 * Math.Max(1.0, Math.Abs(orig));
+            p[j] = orig + eps;
+            ConstraintSolver.EvalResiduals(active, slotMap, p, rp);
+            p[j] = orig - eps;
+            ConstraintSolver.EvalResiduals(active, slotMap, p, rm);
+            p[j] = orig;
+            double inv2e = 0.5 / eps;
+            for (int i = 0; i < m; i = i + 1) { jac[i * nP + j] = (rp[i] - rm[i]) * inv2e; }
+        }
+        res.Residual = err;
+        res.Converged = err <= 1e-4;
+        res.Rank = ConstraintSolver.ComputeRank(jac, m, nP);
+        res.Dof = Math.Max(0, nP - res.Rank);
+        if (!res.Converged) {
+            res.Status = "conflict";
+            // 精确诊断每条残差超限的冲突约束 ID，且绝不把未收敛的畸变几何写回文档
+            int rIdx = 0;
+            for (int ci = 0; ci < active.Count; ci = ci + 1) {
+                int eqc = ConstraintSolver.EqCountOf(active[ci], slotMap);
+                bool bad = false;
+                for (int q = 0; q < eqc && rIdx + q < m; q = q + 1) {
+                    if (Math.Abs(r[rIdx + q]) > 1e-4) { bad = true; break; }
+                }
+                if (bad) { res.ConflictIds.Add(active[ci].Id); }
+                rIdx = rIdx + eqc;
+            }
+        }
+        else if (m > res.Rank) { res.Status = "over"; }
+        else if (res.Dof == 0) { res.Status = "well"; }
+        else { res.Status = "under"; }
+
+        // 3. 仅在收敛时把求解后的坐标写回文档，防止冲突约束破坏原有几何
+        if (res.Converged) {
+            for (int si = 0; si < slots.Count; si = si + 1) {
+                ConstraintSolver.WriteBackSlot(doc, slots[si], p);
+            }
+            for (int ci = 0; ci < active.Count; ci = ci + 1) {
+                Constraint2D c = active[ci];
+                if (c.DimId >= 0) {
+                    Entity de = doc.FindById(c.DimId);
+                    if (de is DimBase) {
+                        DimBase db = (DimBase)de;
+                        doc.NoteModify(db);
+                        db.UpdateFromRefs(doc);
+                    }
+                }
+            }
+        }
+        doc.LastSolve = res;
+        return res;
+    }
+
+    static SolverSlot AllocSlot(Entity e, List<double> p) {
+        SolverSlot sl = new SolverSlot();
+        sl.Ent = e;
+        sl.Offset = p.Count;
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            sl.Kind = "line"; sl.Count = 4;
+            p.Add(l.A.X); p.Add(l.A.Y); p.Add(l.B.X); p.Add(l.B.Y);
+        } else if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            sl.Kind = "circle"; sl.Count = 3;
+            p.Add(c.C.X); p.Add(c.C.Y); p.Add(c.R);
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            sl.Kind = "arc"; sl.Count = 5;
+            p.Add(a.C.X); p.Add(a.C.Y); p.Add(a.R);
+            p.Add(Geo.Rad(a.A0)); p.Add(Geo.Rad(a.A1));
+        } else if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            sl.Kind = "poly"; sl.Count = pl.Pts.Count * 2;
+            for (int i = 0; i < pl.Pts.Count; i = i + 1) { p.Add(pl.Pts[i].X); p.Add(pl.Pts[i].Y); }
+        } else if (e is TextEnt) {
+            TextEnt te = (TextEnt)e;
+            sl.Kind = "pt"; sl.Count = 2;
+            p.Add(te.P.X); p.Add(te.P.Y);
+        } else if (e is MTextEnt) {
+            MTextEnt mt = (MTextEnt)e;
+            sl.Kind = "pt"; sl.Count = 2;
+            p.Add(mt.P.X); p.Add(mt.P.Y);
+        } else if (e is InsertEnt) {
+            InsertEnt ie = (InsertEnt)e;
+            sl.Kind = "pt"; sl.Count = 2;
+            p.Add(ie.P.X); p.Add(ie.P.Y);
+        } else {
+            return null;
+        }
+        return sl;
+    }
+
+    static void ClampRadii(List<SolverSlot> slots, double[] p) {
+        for (int i = 0; i < slots.Count; i = i + 1) {
+            SolverSlot sl = slots[i];
+            if (sl.Kind == "circle" || sl.Kind == "arc") {
+                if (p[sl.Offset + 2] < 1e-4) { p[sl.Offset + 2] = 1e-4; }
+            }
+        }
+    }
+
+    static void WriteBackSlot(Document doc, SolverSlot sl, double[] p) {
+        int o = sl.Offset;
+        bool changed = false;
+        if (sl.Kind == "line") {
+            LineEnt l = (LineEnt)sl.Ent;
+            if (Math.Abs(l.A.X - p[o]) > 1e-9 || Math.Abs(l.A.Y - p[o + 1]) > 1e-9
+                || Math.Abs(l.B.X - p[o + 2]) > 1e-9 || Math.Abs(l.B.Y - p[o + 3]) > 1e-9) {
+                doc.NoteModify(l);
+                l.A = new P2(p[o], p[o + 1]);
+                l.B = new P2(p[o + 2], p[o + 3]);
+                l.GeometryChanged();
+                changed = true;
+            }
+        } else if (sl.Kind == "circle") {
+            CircleEnt c = (CircleEnt)sl.Ent;
+            double nr = Math.Max(1e-4, p[o + 2]);
+            if (Math.Abs(c.C.X - p[o]) > 1e-9 || Math.Abs(c.C.Y - p[o + 1]) > 1e-9 || Math.Abs(c.R - nr) > 1e-9) {
+                doc.NoteModify(c);
+                c.C = new P2(p[o], p[o + 1]);
+                c.R = nr;
+                c.GeometryChanged();
+                changed = true;
+            }
+        } else if (sl.Kind == "arc") {
+            ArcEnt a = (ArcEnt)sl.Ent;
+            double nr = Math.Max(1e-4, p[o + 2]);
+            double na0 = Geo.NormDeg(p[o + 3] * 180.0 / Math.PI);
+            double na1 = Geo.NormDeg(p[o + 4] * 180.0 / Math.PI);
+            if (Math.Abs(a.C.X - p[o]) > 1e-9 || Math.Abs(a.C.Y - p[o + 1]) > 1e-9
+                || Math.Abs(a.R - nr) > 1e-9 || Math.Abs(a.A0 - na0) > 1e-7 || Math.Abs(a.A1 - na1) > 1e-7) {
+                doc.NoteModify(a);
+                a.C = new P2(p[o], p[o + 1]);
+                a.R = nr;
+                a.A0 = na0;
+                a.A1 = na1;
+                a.GeometryChanged();
+                changed = true;
+            }
+        } else if (sl.Kind == "poly") {
+            PolyEnt pl = (PolyEnt)sl.Ent;
+            for (int k = 0; k < pl.Pts.Count; k = k + 1) {
+                if (Math.Abs(pl.Pts[k].X - p[o + k * 2]) > 1e-9 || Math.Abs(pl.Pts[k].Y - p[o + k * 2 + 1]) > 1e-9) {
+                    changed = true; break;
+                }
+            }
+            if (changed) {
+                doc.NoteModify(pl);
+                for (int k = 0; k < pl.Pts.Count; k = k + 1) {
+                    pl.Pts[k] = new P2(p[o + k * 2], p[o + k * 2 + 1]);
+                }
+                pl.GeometryChanged();
+            }
+        } else if (sl.Kind == "pt") {
+            if (sl.Ent is TextEnt) {
+                TextEnt te = (TextEnt)sl.Ent;
+                if (Math.Abs(te.P.X - p[o]) > 1e-9 || Math.Abs(te.P.Y - p[o + 1]) > 1e-9) {
+                    doc.NoteModify(te); te.P = new P2(p[o], p[o + 1]); te.GeometryChanged();
+                }
+            } else if (sl.Ent is MTextEnt) {
+                MTextEnt mt = (MTextEnt)sl.Ent;
+                if (Math.Abs(mt.P.X - p[o]) > 1e-9 || Math.Abs(mt.P.Y - p[o + 1]) > 1e-9) {
+                    doc.NoteModify(mt); mt.P = new P2(p[o], p[o + 1]); mt.GeometryChanged();
+                }
+            } else if (sl.Ent is InsertEnt) {
+                InsertEnt ie = (InsertEnt)sl.Ent;
+                if (Math.Abs(ie.P.X - p[o]) > 1e-9 || Math.Abs(ie.P.Y - p[o + 1]) > 1e-9) {
+                    doc.NoteModify(ie); ie.P = new P2(p[o], p[o + 1]); ie.GeometryChanged();
+                }
+            }
+        }
+    }
+
+    static void InitConstraintState(Document doc, Constraint2D c) {
+        if (c.Kind == Constraint2D.Fix && c.Sense == 0 && c.Refs.Count >= 1) {
+            Entity e = doc.FindById(c.Refs[0].EntId);
+            if (c.Refs[0].ParamIdx < 0 && e is LineEnt) {
+                LineEnt l = (LineEnt)e;
+                c.Value = l.A.X; c.Value2 = l.A.Y;
+                c.Value3 = l.B.X; c.Value4 = l.B.Y;
+                c.Sense = 1;
+            } else if (c.Refs[0].ParamIdx < 0 && e is CircleEnt) {
+                CircleEnt ce = (CircleEnt)e;
+                c.Value = ce.C.X; c.Value2 = ce.C.Y; c.Value3 = ce.R;
+                c.Sense = 1;
+            } else {
+                P2 pt = ConstraintSolver.ResolveInitialPoint(e, c.Refs[0].ParamIdx);
+                if (pt != null) {
+                    c.Value = pt.X;
+                    c.Value2 = pt.Y;
+                    c.Sense = 1;
+                }
+            }
+        } else if ((c.Kind == Constraint2D.DistX || c.Kind == Constraint2D.DistY) && c.Sense == 0 && c.Refs.Count >= 1) {
+            P2 p1 = null; P2 p2 = null;
+            Entity e1 = doc.FindById(c.Refs[0].EntId);
+            if (c.Refs.Count >= 2) {
+                p1 = ConstraintSolver.ResolveInitialPoint(e1, c.Refs[0].ParamIdx);
+                p2 = ConstraintSolver.ResolveInitialPoint(doc.FindById(c.Refs[1].EntId), c.Refs[1].ParamIdx);
+            } else if (e1 is LineEnt) {
+                p1 = ((LineEnt)e1).A; p2 = ((LineEnt)e1).B;
+            }
+            if (p1 != null && p2 != null) {
+                if (c.Kind == Constraint2D.DistX) { c.Sense = p2.X >= p1.X ? 1 : -1; }
+                else { c.Sense = p2.Y >= p1.Y ? 1 : -1; }
+            }
+        } else if (c.Kind == Constraint2D.Tangent && c.Sense == 0 && c.Refs.Count >= 2) {
+            Entity e1 = doc.FindById(c.Refs[0].EntId);
+            Entity e2 = doc.FindById(c.Refs[1].EntId);
+            if (e1 is LineEnt && (e2 is CircleEnt || e2 is ArcEnt)) {
+                LineEnt l = (LineEnt)e1;
+                P2 cc = e2 is CircleEnt ? ((CircleEnt)e2).C : ((ArcEnt)e2).C;
+                double sd = (cc.X - l.A.X) * (l.B.Y - l.A.Y) - (cc.Y - l.A.Y) * (l.B.X - l.A.X);
+                c.Sense = sd >= 0.0 ? 1 : -1;
+            } else if ((e1 is CircleEnt || e1 is ArcEnt) && e2 is LineEnt) {
+                LineEnt l = (LineEnt)e2;
+                P2 cc = e1 is CircleEnt ? ((CircleEnt)e1).C : ((ArcEnt)e1).C;
+                double sd = (cc.X - l.A.X) * (l.B.Y - l.A.Y) - (cc.Y - l.A.Y) * (l.B.X - l.A.X);
+                c.Sense = sd >= 0.0 ? 1 : -1;
+            } else if ((e1 is CircleEnt || e1 is ArcEnt) && (e2 is CircleEnt || e2 is ArcEnt)) {
+                P2 c1 = e1 is CircleEnt ? ((CircleEnt)e1).C : ((ArcEnt)e1).C;
+                double r1 = e1 is CircleEnt ? ((CircleEnt)e1).R : ((ArcEnt)e1).R;
+                P2 c2 = e2 is CircleEnt ? ((CircleEnt)e2).C : ((ArcEnt)e2).C;
+                double r2 = e2 is CircleEnt ? ((CircleEnt)e2).R : ((ArcEnt)e2).R;
+                c.Sense = c1.DistTo(c2) < Math.Max(r1, r2) ? -1 : 1;
+            }
+        }
+    }
+
+    static P2 ResolveInitialPoint(Entity e, int pIdx) {
+        if (e == null) { return null; }
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            if (pIdx <= 0) { return l.A; }
+            if (pIdx == 1) { return l.B; }
+            return new P2((l.A.X + l.B.X) * 0.5, (l.A.Y + l.B.Y) * 0.5);
+        }
+        if (e is CircleEnt) { return ((CircleEnt)e).C; }
+        if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            if (pIdx <= 0) { return a.C; }
+            if (pIdx == 1) { return a.StartPoint(); }
+            if (pIdx == 2) { return a.EndPoint(); }
+            return a.C;
+        }
+        if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            if (pIdx >= 0 && pIdx < pl.Pts.Count) { return pl.Pts[pIdx]; }
+            return pl.Pts.Count > 0 ? pl.Pts[0] : null;
+        }
+        if (e is TextEnt) { return ((TextEnt)e).P; }
+        if (e is MTextEnt) { return ((MTextEnt)e).P; }
+        if (e is InsertEnt) { return ((InsertEnt)e).P; }
+        return null;
+    }
+
+    static void EvalPoint(SolverSlot sl, int pIdx, double[] p, out double x, out double y) {
+        int o = sl.Offset;
+        if (sl.Kind == "line") {
+            if (pIdx <= 0) { x = p[o]; y = p[o + 1]; return; }
+            if (pIdx == 1) { x = p[o + 2]; y = p[o + 3]; return; }
+            x = (p[o] + p[o + 2]) * 0.5; y = (p[o + 1] + p[o + 3]) * 0.5; return;
+        }
+        if (sl.Kind == "circle") {
+            double cx = p[o]; double cy = p[o + 1]; double r = p[o + 2];
+            if (pIdx == 4) { x = cx + r; y = cy; return; }
+            if (pIdx == 5) { x = cx; y = cy + r; return; }
+            if (pIdx == 6) { x = cx - r; y = cy; return; }
+            if (pIdx == 7) { x = cx; y = cy - r; return; }
+            x = cx; y = cy; return;
+        }
+        if (sl.Kind == "arc") {
+            double cx = p[o]; double cy = p[o + 1]; double r = p[o + 2];
+            if (pIdx == 1) { x = cx + r * Math.Cos(p[o + 3]); y = cy + r * Math.Sin(p[o + 3]); return; }
+            if (pIdx == 2) { x = cx + r * Math.Cos(p[o + 4]); y = cy + r * Math.Sin(p[o + 4]); return; }
+            if (pIdx == 3) {
+                double am = 0.5 * (p[o + 3] + p[o + 4]);
+                x = cx + r * Math.Cos(am); y = cy + r * Math.Sin(am); return;
+            }
+            x = cx; y = cy; return;
+        }
+        if (sl.Kind == "poly") {
+            int k = pIdx < 0 ? 0 : pIdx;
+            if (k * 2 + 1 < sl.Count) { x = p[o + k * 2]; y = p[o + k * 2 + 1]; return; }
+            x = p[o]; y = p[o + 1]; return;
+        }
+        x = p[o]; y = p[o + 1];
+    }
+
+    static bool EvalLineSeg(SolverSlot sl, double[] p, out double x0, out double y0, out double x1, out double y1) {
+        int o = sl.Offset;
+        if (sl.Kind == "line") {
+            x0 = p[o]; y0 = p[o + 1]; x1 = p[o + 2]; y1 = p[o + 3]; return true;
+        }
+        x0 = 0.0; y0 = 0.0; x1 = 0.0; y1 = 0.0;
+        return false;
+    }
+
+    static int CountEquations(List<Constraint2D> active, Dictionary<int, SolverSlot> slotMap) {
+        int m = 0;
+        for (int i = 0; i < active.Count; i = i + 1) {
+            m = m + ConstraintSolver.EqCountOf(active[i], slotMap);
+        }
+        return m;
+    }
+
+    static int EqCountOf(Constraint2D c, Dictionary<int, SolverSlot> slotMap) {
+        string k = c.Kind;
+        if (k == Constraint2D.Coincident || k == Constraint2D.Concentric
+            || k == Constraint2D.Collinear || k == Constraint2D.Symmetric) { return 2; }
+        if (k == Constraint2D.Fix) {
+            if (c.Refs.Count >= 1 && c.Refs[0].ParamIdx < 0) {
+                SolverSlot sl = slotMap[c.Refs[0].EntId];
+                if (sl.Kind == "line") { return 4; }
+                if (sl.Kind == "circle") { return 3; }
+            }
+            return 2;
+        }
+        return 1;
+    }
+
+    static double EvalResiduals(List<Constraint2D> active, Dictionary<int, SolverSlot> slotMap, double[] p, double[] r) {
+        int idx = 0;
+        double sumSq = 0.0;
+        for (int i = 0; i < active.Count; i = i + 1) {
+            Constraint2D c = active[i];
+            string k = c.Kind;
+            if (k == Constraint2D.Coincident && c.Refs.Count >= 2) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                double dx = x1 - x2; double dy = y1 - y2;
+                r[idx] = dx; r[idx + 1] = dy;
+                sumSq = sumSq + dx * dx + dy * dy;
+                idx = idx + 2;
+            } else if (k == Constraint2D.Horizontal) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                if (c.Refs.Count >= 2) {
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                } else {
+                    ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out x1, out y1, out x2, out y2);
+                }
+                double d = y2 - y1;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Vertical) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                if (c.Refs.Count >= 2) {
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                } else {
+                    ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out x1, out y1, out x2, out y2);
+                }
+                double d = x2 - x1;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if ((k == Constraint2D.Parallel || k == Constraint2D.Perpendicular || k == Constraint2D.Angle) && c.Refs.Count >= 2) {
+                double ax0 = 0.0; double ay0 = 0.0; double ax1 = 0.0; double ay1 = 0.0;
+                double bx0 = 0.0; double by0 = 0.0; double bx1 = 0.0; double by1 = 0.0;
+                ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out ax0, out ay0, out ax1, out ay1);
+                ConstraintSolver.EvalLineSeg(slotMap[c.Refs[1].EntId], p, out bx0, out by0, out bx1, out by1);
+                double ux = ax1 - ax0; double uy = ay1 - ay0;
+                double vx = bx1 - bx0; double vy = by1 - by0;
+                double lu = Math.Sqrt(ux * ux + uy * uy);
+                double lv = Math.Sqrt(vx * vx + vy * vy);
+                double d = 0.0;
+                if (lu > 1e-12 && lv > 1e-12) {
+                    ux = ux / lu; uy = uy / lu;
+                    vx = vx / lv; vy = vy / lv;
+                    if (k == Constraint2D.Parallel) { d = (ux * vy - uy * vx) * 10.0; }
+                    else if (k == Constraint2D.Perpendicular) { d = (ux * vx + uy * vy) * 10.0; }
+                    else {
+                        double ang = Math.Atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+                        double target = Geo.Rad(c.Value);
+                        double diff = ang - target;
+                        while (diff > Math.PI) { diff = diff - 2.0 * Math.PI; }
+                        while (diff < -Math.PI) { diff = diff + 2.0 * Math.PI; }
+                        d = diff * 10.0;
+                    }
+                }
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Equal && c.Refs.Count >= 2) {
+                SolverSlot s1 = slotMap[c.Refs[0].EntId];
+                SolverSlot s2 = slotMap[c.Refs[1].EntId];
+                double m1 = ConstraintSolver.MeasureSlot(s1, p);
+                double m2 = ConstraintSolver.MeasureSlot(s2, p);
+                double d = m1 - m2;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Concentric && c.Refs.Count >= 2) {
+                SolverSlot s1 = slotMap[c.Refs[0].EntId];
+                SolverSlot s2 = slotMap[c.Refs[1].EntId];
+                double dx = p[s1.Offset] - p[s2.Offset];
+                double dy = p[s1.Offset + 1] - p[s2.Offset + 1];
+                r[idx] = dx; r[idx + 1] = dy;
+                sumSq = sumSq + dx * dx + dy * dy;
+                idx = idx + 2;
+            } else if (k == Constraint2D.Tangent && c.Refs.Count >= 2) {
+                SolverSlot s1 = slotMap[c.Refs[0].EntId];
+                SolverSlot s2 = slotMap[c.Refs[1].EntId];
+                double d = 0.0;
+                if (s1.Kind == "line" && (s2.Kind == "circle" || s2.Kind == "arc")) {
+                    d = ConstraintSolver.TangentLineCircle(s1, s2, p, c.Sense);
+                } else if ((s1.Kind == "circle" || s1.Kind == "arc") && s2.Kind == "line") {
+                    d = ConstraintSolver.TangentLineCircle(s2, s1, p, c.Sense);
+                } else if ((s1.Kind == "circle" || s1.Kind == "arc") && (s2.Kind == "circle" || s2.Kind == "arc")) {
+                    double dx = p[s2.Offset] - p[s1.Offset];
+                    double dy = p[s2.Offset + 1] - p[s1.Offset + 1];
+                    double dist = Math.Sqrt(dx * dx + dy * dy);
+                    double r1 = p[s1.Offset + 2];
+                    double r2 = p[s2.Offset + 2];
+                    d = c.Sense < 0 ? dist - Math.Abs(r1 - r2) : dist - (r1 + r2);
+                }
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Collinear && c.Refs.Count >= 2) {
+                double ax0 = 0.0; double ay0 = 0.0; double ax1 = 0.0; double ay1 = 0.0;
+                double bx0 = 0.0; double by0 = 0.0; double bx1 = 0.0; double by1 = 0.0;
+                ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out ax0, out ay0, out ax1, out ay1);
+                ConstraintSolver.EvalLineSeg(slotMap[c.Refs[1].EntId], p, out bx0, out by0, out bx1, out by1);
+                double ux = ax1 - ax0; double uy = ay1 - ay0;
+                double lu = Math.Sqrt(ux * ux + uy * uy);
+                double d1 = 0.0; double d2 = 0.0;
+                if (lu > 1e-12) {
+                    ux = ux / lu; uy = uy / lu;
+                    d1 = (bx0 - ax0) * uy - (by0 - ay0) * ux;
+                    d2 = (bx1 - ax0) * uy - (by1 - ay0) * ux;
+                }
+                r[idx] = d1; r[idx + 1] = d2;
+                sumSq = sumSq + d1 * d1 + d2 * d2;
+                idx = idx + 2;
+            } else if (k == Constraint2D.Symmetric && c.Refs.Count >= 3) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                double mx = (x1 + x2) * 0.5; double my = (y1 + y2) * 0.5;
+                double lx0 = 0.0; double ly0 = 0.0; double lx1 = 0.0; double ly1 = 0.0;
+                ConstraintSolver.EvalLineSeg(slotMap[c.Refs[2].EntId], p, out lx0, out ly0, out lx1, out ly1);
+                double ux = lx1 - lx0; double uy = ly1 - ly0;
+                double lu = Math.Sqrt(ux * ux + uy * uy);
+                double d1 = 0.0; double d2 = 0.0;
+                if (lu > 1e-12) {
+                    ux = ux / lu; uy = uy / lu;
+                    d1 = (mx - lx0) * uy - (my - ly0) * ux;
+                    d2 = (x2 - x1) * ux + (y2 - y1) * uy;
+                }
+                r[idx] = d1; r[idx + 1] = d2;
+                sumSq = sumSq + d1 * d1 + d2 * d2;
+                idx = idx + 2;
+            } else if (k == Constraint2D.Fix && c.Refs.Count >= 1) {
+                SolverSlot sl = slotMap[c.Refs[0].EntId];
+                if (c.Refs[0].ParamIdx < 0 && sl.Kind == "line") {
+                    double d0 = p[sl.Offset] - c.Value; double d1 = p[sl.Offset + 1] - c.Value2;
+                    double d2 = p[sl.Offset + 2] - c.Value3; double d3 = p[sl.Offset + 3] - c.Value4;
+                    r[idx] = d0; r[idx + 1] = d1; r[idx + 2] = d2; r[idx + 3] = d3;
+                    sumSq = sumSq + d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+                    idx = idx + 4;
+                } else if (c.Refs[0].ParamIdx < 0 && sl.Kind == "circle") {
+                    double d0 = p[sl.Offset] - c.Value; double d1 = p[sl.Offset + 1] - c.Value2;
+                    double d2 = p[sl.Offset + 2] - c.Value3;
+                    r[idx] = d0; r[idx + 1] = d1; r[idx + 2] = d2;
+                    sumSq = sumSq + d0 * d0 + d1 * d1 + d2 * d2;
+                    idx = idx + 3;
+                } else {
+                    double px = 0.0; double py = 0.0;
+                    ConstraintSolver.EvalPoint(sl, c.Refs[0].ParamIdx, p, out px, out py);
+                    double d0 = px - c.Value;
+                    double d1 = py - c.Value2;
+                    r[idx] = d0; r[idx + 1] = d1;
+                    sumSq = sumSq + d0 * d0 + d1 * d1;
+                    idx = idx + 2;
+                }
+            } else if (k == Constraint2D.Distance) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                if (c.Refs.Count >= 2) {
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                } else {
+                    ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out x1, out y1, out x2, out y2);
+                }
+                double dist = Math.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+                double d = dist - c.Value;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.DistX) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                if (c.Refs.Count >= 2) {
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                } else {
+                    ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out x1, out y1, out x2, out y2);
+                }
+                double d = Math.Abs(x2 - x1) - c.Value;
+                if (c.Sense > 0) { d = (x2 - x1) - c.Value; }
+                else if (c.Sense < 0) { d = (x1 - x2) - c.Value; }
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.DistY) {
+                double x1 = 0.0; double y1 = 0.0; double x2 = 0.0; double y2 = 0.0;
+                if (c.Refs.Count >= 2) {
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[0].EntId], c.Refs[0].ParamIdx, p, out x1, out y1);
+                    ConstraintSolver.EvalPoint(slotMap[c.Refs[1].EntId], c.Refs[1].ParamIdx, p, out x2, out y2);
+                } else {
+                    ConstraintSolver.EvalLineSeg(slotMap[c.Refs[0].EntId], p, out x1, out y1, out x2, out y2);
+                }
+                double d = Math.Abs(y2 - y1) - c.Value;
+                if (c.Sense > 0) { d = (y2 - y1) - c.Value; }
+                else if (c.Sense < 0) { d = (y1 - y2) - c.Value; }
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Radius && c.Refs.Count >= 1) {
+                SolverSlot sl = slotMap[c.Refs[0].EntId];
+                double rv = (sl.Kind == "circle" || sl.Kind == "arc") ? p[sl.Offset + 2] : c.Value;
+                double d = rv - c.Value;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else if (k == Constraint2D.Diameter && c.Refs.Count >= 1) {
+                SolverSlot sl = slotMap[c.Refs[0].EntId];
+                double rv = (sl.Kind == "circle" || sl.Kind == "arc") ? p[sl.Offset + 2] * 2.0 : c.Value;
+                double d = rv - c.Value;
+                r[idx] = d; sumSq = sumSq + d * d; idx = idx + 1;
+            } else {
+                int ec = ConstraintSolver.EqCountOf(c, slotMap);
+                for (int q = 0; q < ec; q = q + 1) { r[idx] = 0.0; idx = idx + 1; }
+            }
+        }
+        return Math.Sqrt(sumSq);
+    }
+
+    static double MeasureSlot(SolverSlot sl, double[] p) {
+        int o = sl.Offset;
+        if (sl.Kind == "line") {
+            double dx = p[o + 2] - p[o];
+            double dy = p[o + 3] - p[o + 1];
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+        if (sl.Kind == "circle" || sl.Kind == "arc") { return p[o + 2]; }
+        return 0.0;
+    }
+
+    static double TangentLineCircle(SolverSlot lineSl, SolverSlot circSl, double[] p, int sense) {
+        double ax = p[lineSl.Offset]; double ay = p[lineSl.Offset + 1];
+        double bx = p[lineSl.Offset + 2]; double by = p[lineSl.Offset + 3];
+        double cx = p[circSl.Offset]; double cy = p[circSl.Offset + 1];
+        double cr = p[circSl.Offset + 2];
+        double dx = bx - ax; double dy = by - ay;
+        double l = Math.Sqrt(dx * dx + dy * dy);
+        if (l < 1e-12) { return 0.0; }
+        double sd = ((cx - ax) * dy - (cy - ay) * dx) / l;
+        double sign = sense >= 0 ? 1.0 : -1.0;
+        return sd - sign * cr;
+    }
+
+    // 主元高斯消元求解 (J^T J + lambda * I) * x = b
+    static bool SolveLinearDamped(double[] matIn, double[] rhsIn, int n, double lambda, double[] outX) {
+        double[] a = new double[n * n];
+        double[] b = new double[n];
+        for (int i = 0; i < n; i = i + 1) {
+            b[i] = rhsIn[i];
+            for (int j = 0; j < n; j = j + 1) { a[i * n + j] = matIn[i * n + j]; }
+            double diag = a[i * n + i];
+            a[i * n + i] = diag + lambda * Math.Max(1.0, Math.Abs(diag));
+        }
+        for (int col = 0; col < n; col = col + 1) {
+            int piv = col;
+            double best = Math.Abs(a[col * n + col]);
+            for (int row = col + 1; row < n; row = row + 1) {
+                double v = Math.Abs(a[row * n + col]);
+                if (v > best) { best = v; piv = row; }
+            }
+            if (best < 1e-14) { return false; }
+            if (piv != col) {
+                for (int j = col; j < n; j = j + 1) {
+                    double tmp = a[col * n + j];
+                    a[col * n + j] = a[piv * n + j];
+                    a[piv * n + j] = tmp;
+                }
+                double tb = b[col]; b[col] = b[piv]; b[piv] = tb;
+            }
+            double diagInv = 1.0 / a[col * n + col];
+            for (int row = col + 1; row < n; row = row + 1) {
+                double f = a[row * n + col] * diagInv;
+                if (Math.Abs(f) < 1e-15) { continue; }
+                for (int j = col; j < n; j = j + 1) {
+                    a[row * n + j] = a[row * n + j] - f * a[col * n + j];
+                }
+                b[row] = b[row] - f * b[col];
+            }
+        }
+        for (int i = n - 1; i >= 0; i = i - 1) {
+            double s = b[i];
+            for (int j = i + 1; j < n; j = j + 1) { s = s - a[i * n + j] * outX[j]; }
+            outX[i] = s / a[i * n + i];
+        }
+        return true;
+    }
+
+    // 数值行阶梯形估计雅可比矩阵 J (m x n) 的秩，用于 DOF / 过约束诊断
+    static int ComputeRank(double[] jac, int m, int n) {
+        double[] a = new double[m * n];
+        for (int i = 0; i < m * n; i = i + 1) { a[i] = jac[i]; }
+        int rank = 0;
+        for (int col = 0; col < n && rank < m; col = col + 1) {
+            int piv = rank;
+            double best = Math.Abs(a[rank * n + col]);
+            for (int row = rank + 1; row < m; row = row + 1) {
+                double v = Math.Abs(a[row * n + col]);
+                if (v > best) { best = v; piv = row; }
+            }
+            if (best < 1e-5) { continue; }
+            if (piv != rank) {
+                for (int j = col; j < n; j = j + 1) {
+                    double tmp = a[rank * n + j];
+                    a[rank * n + j] = a[piv * n + j];
+                    a[piv * n + j] = tmp;
+                }
+            }
+            double inv = 1.0 / a[rank * n + col];
+            for (int row = rank + 1; row < m; row = row + 1) {
+                double f = a[row * n + col] * inv;
+                if (Math.Abs(f) < 1e-12) { continue; }
+                for (int j = col; j < n; j = j + 1) {
+                    a[row * n + j] = a[row * n + j] - f * a[rank * n + j];
+                }
+            }
+            rank = rank + 1;
+        }
+        return rank;
+    }
+}

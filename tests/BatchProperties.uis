@@ -1,0 +1,61 @@
+redraw full
+wait 4300
+redraw full
+dump tree ready.json
+clickid AssistButton
+wait 210
+clickid BatchStart
+wait 210
+dump tree initial.json
+clickid BatchCenter
+wait 210
+dump tree styled.json
+clickid BatchCompare
+wait 230
+dump tree original.json
+clickid BatchCompare
+wait 230
+dump tree restored.json
+clickid BatchByLayer
+wait 210
+dump tree bylayer.json
+clickid BatchCenter
+wait 210
+clickid BatchReset
+wait 210
+dump tree reset.json
+clickid BatchCenter
+wait 210
+clickid PlanCancel
+wait 210
+dump tree cancelled.json
+clickid BatchStart
+wait 210
+clickid BatchCenter
+wait 210
+clickid PlanApply
+wait 210
+dump tree applied.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid BatchStart
+wait 210
+dump tree undoStyle.json
+clickid PlanCancel
+wait 210
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid BatchStart
+wait 210
+dump tree redoStyle.json
+clickid PlanCancel
+wait 210
+clickid AssistClose
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 900
+quit

@@ -1,0 +1,18 @@
+redraw full
+wait 3500
+clickid AssistButton
+wait 345
+clickid AssistPrompt
+type create a circle with radius 7
+wait 200
+clickid ModelPlan
+wait 250
+dump tree consent.json
+keydown 13 0
+keyup 13 0
+wait 2400
+dump tree model.json
+clickid PlanApply
+wait 200
+dump tree applied.json
+quit

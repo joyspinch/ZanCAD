@@ -1,0 +1,613 @@
+using System;
+using Zan.Json;
+
+// Local binding for an explicit selection. Neither entity IDs nor the measured
+// parameters are included in model requests. A reply can only change dimensions.
+public class SelectionDesign {
+    Document owner;
+    int scene;
+    string layer;
+    List<Entity> targets = new List<Entity>();
+    List<int> versions = new List<int>();
+    JsonValue original = JsonValue.NewObject();
+    List<Entity> picked;
+    public PlateLink Link;
+    public int SlotAxis;
+    public double SlotAngle;
+    public DimensionEdit Dimension;
+    public bool IsPlate() { return targets.Count >= 5; }
+    public bool Bind(Document doc) {
+        if (!IsPlate() || Dimension != null || Link != null || !Current(doc) || Constrained()) { return false; }
+        PlateLink link = new PlateLink(); link.Grid = new PlateGrid(2,2,SlotAxis,SlotAngle);
+        for (int i = 0; i < 5; i = i + 1) {
+            if (doc.PlateFor(targets[i].Id) != null) { return false; }
+            link.Ids.Add(targets[i].Id);
+        }
+        doc.Checkpoint(); doc.PlateLinks.Add(link); doc.SceneVersion = doc.SceneVersion + 1; doc.CommitPlateEdit();
+        return true;
+    }
+    // Also allow unlinking after ordinary editing breaks symmetry. No geometry is rebuilt.
+    public static PlateLink PickedLink(Document doc) {
+        if (!doc.IsWorldUcs() || doc.SelectionCount() < 1 || doc.SelectionCount() > 257) { return null; }
+        List<Entity> sel = doc.Selection();
+        PlateLink link = doc.PlateFor(sel[0].Id);
+        if (link == null) { return null; }
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (link.Ids.IndexOf(sel[i].Id) < 0) { return null; }
+        }
+        for (int i = 0; i < link.Ids.Count; i = i + 1) {
+            Entity e = doc.FindById(link.Ids[i]);
+            if (e == null || !doc.IsEditable(e)) { return null; }
+        }
+        return link;
+    }
+    public static bool Unbind(Document doc, PlateLink link) {
+        if (link == null || link != SelectionDesign.PickedLink(doc)) { return false; }
+        doc.Checkpoint(); doc.PlateLinks.RemoveAt(doc.PlateLinks.IndexOf(link));
+        doc.SceneVersion = doc.SceneVersion + 1; doc.CommitPlateEdit(); return true;
+    }
+    int start;
+    int step = 1;
+    public string Summary = "";
+    const double Tol = 0.0000001;
+
+    public bool Current(Document doc) {
+        if (Dimension != null && !Dimension.Current(doc)) { return false; }
+        if (owner != doc || scene != doc.SceneVersion || layer != doc.CurrentLayer || !doc.IsWorldUcs()
+            || picked.Count != doc.SelectionCount() || doc.FindLayer(layer) == null) { return false; }
+        for (int i = 0; i < picked.Count; i = i + 1) { if (!picked[i].Selected) { return false; } }
+        for (int i = 0; i < targets.Count; i = i + 1) {
+            Entity e = targets[i];
+            if (e.Version != versions[i] || doc.FindById(e.Id) != e || e.Layer != layer || !doc.IsEditable(e)) { return false; }
+        }
+        return true;
+    }
+    // A rounded rectangle is the inner rectangle swept by a circle of radius R.
+    // In a corner the closest boundary lies on the ray from the inner corner.
+    static P2 NearestEdge(BBox b, double r, P2 c) {
+        double x = Math.Max(b.MinX+r,Math.Min(c.X,b.MaxX-r));
+        double y = Math.Max(b.MinY+r,Math.Min(c.Y,b.MaxY-r));
+        double d = Geo.Dist(x,y,c.X,c.Y);
+        if (d > 0.0) { return new P2(x+(c.X-x)*r/d,y+(c.Y-y)*r/d); }
+        x = c.X-b.MinX <= b.MaxX-c.X ? b.MinX : b.MaxX;
+        y = c.Y-b.MinY <= b.MaxY-c.Y ? b.MinY : b.MaxY;
+        return Math.Abs(c.X-x) <= Math.Abs(c.Y-y) ? new P2(x,c.Y) : new P2(c.X,y);
+    }
+    public static bool ValidWeb(double limit) { return limit >= 0.000001 && limit <= 2000000.0; }
+    public DesignReview InspectWeb(Document doc, double limit) {
+        if (!SelectionDesign.ValidWeb(limit) || Link == null || Dimension != null || !Current(doc)) { return null; }
+        DesignReview report = new DesignReview(); report.Scene = doc.SceneVersion; report.SelectedOnly = true;
+        report.Count = targets.Count; report.MinimumWeb = limit; report.EdgeWeb = 1e300; report.HoleWeb = 1e300;
+        PlateGrid grid = Link.Grid; BBox box = targets[0].Bounds(); report.Bounds = box.Copy();
+        double r = original.Double("corner",0.0); double radius = original.Double("diameter",0.0)*0.5;
+        double reach = original.Double("length",0.0)*0.5-radius;
+        P2 dir = SlotShape.Direction(grid.Angle);
+        double dx = SlotAxis == 0 ? 0.0 : dir.X*reach; double dy = SlotAxis == 0 ? 0.0 : dir.Y*reach;
+        int[] slots = new int[targets.Count-1]; List<P2> centers = new List<P2>();
+        for (int i = 1; i < targets.Count; i = i + 1) {
+            slots[grid.Cells[i]] = i;
+            Entity hole = targets[i];
+            if (hole is CircleEnt) { centers.Add(((CircleEnt)hole).C); }
+            else {
+                SlotShape slot = SlotShape.Read((PolyEnt)hole);
+                if (slot == null) { return null; }
+                centers.Add(slot.Center);
+            }
+        }
+        // For a capsule in a convex plate a minimum occurs at one of its end discs.
+        // Axial grids need only adjacent pairs. Oblique slots can approach across multiple rows.
+        for (int cell = 0; cell < grid.Rows*grid.Columns; cell = cell + 1) {
+            int i = slots[cell]; P2 c = centers[i-1]; P2 end = c.Add(-dx,-dy);
+            P2 edge = SelectionDesign.NearestEdge(box,r,end);
+            if (SlotAxis != 0) {
+                P2 other = c.Add(dx,dy); P2 q = SelectionDesign.NearestEdge(box,r,other);
+                if (other.DistTo(q) < end.DistTo(edge)) { end = other; edge = q; }
+            }
+            double scale = radius/end.DistTo(edge);
+            report.MeasureWeb(true,targets[i],targets[0],end.Add((edge.X-end.X)*scale,(edge.Y-end.Y)*scale),edge);
+            if (grid.Oblique()) {
+                for (int k = cell+1; k < slots.Length; k = k+1) {
+                    int j = slots[k]; P2 b = centers[j-1];
+                    P2 v = SlotShape.Separation(dir,reach*2.0,b.X-c.X,b.Y-c.Y);
+                    double distance = Math.Sqrt(v.X*v.X+v.Y*v.Y);
+                    double gap = distance-2.0*radius;
+                    report.HoleWeb = Math.Min(report.HoleWeb,gap);
+                    if (gap+1e-9 >= limit) { continue; }
+                    P2 mid = new P2((c.X+b.X)*0.5,(c.Y+b.Y)*0.5);
+                    double t = 0.5*gap/distance;
+                    report.MeasureWeb(false,targets[i],targets[j],mid.Add(-v.X*t,-v.Y*t),mid.Add(v.X*t,v.Y*t));
+                }
+                continue;
+            }
+            if (cell % grid.Columns < grid.Columns-1) {
+                int j = slots[cell+1];
+                report.MeasureWeb(false,targets[i],targets[j],c.Add(dx+radius,0),centers[j-1].Add(-dx-radius,0));
+            }
+            if (cell + grid.Columns < grid.Rows*grid.Columns) {
+                int j = slots[cell+grid.Columns];
+                report.MeasureWeb(false,targets[i],targets[j],c.Add(0,dy+radius),centers[j-1].Add(0,-dy-radius));
+            }
+        }
+        return report;
+    }
+    public bool Constrained() {
+        for (int i = 0; i < owner.Constraints.Count; i = i + 1) {
+            Constraint2D c = owner.Constraints[i];
+            for (int j = 0; j < c.Refs.Count; j = j + 1) {
+                for (int k = 0; k < targets.Count; k = k + 1) {
+                    if (c.Refs[j].EntId == targets[k].Id) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+    // Keep the original starting vertex and winding so associative vertex
+    // references remain meaningful after a resize, including imported DXF.
+    bool MatchOutline(PolyEnt actual, PolyEnt shape) {
+        int n = shape.Pts.Count;
+        if (actual.Pts.Count != n) { return false; }
+        for (int offset = 0; offset < n; offset = offset + 1) {
+            for (int dir = 1; dir >= -1; dir = dir - 2) {
+                bool ok = true;
+                for (int i = 0; i < n; i = i + 1) {
+                    int j = (offset + dir*i + n) % n;
+                    int seg = dir == 1 ? j : (j + n - 1) % n;
+                    double bulge = shape.BulgeAt(seg) * dir;
+                    double tol = bulge == 0.0 ? 1e-12 : 0.0000005;
+                    if (!(actual.Pts[i].DistTo(shape.Pts[j]) <= SelectionDesign.Tol && Math.Abs(actual.BulgeAt(i)-bulge) <= tol)) {
+                        ok = false; break;
+                    }
+                }
+                if (ok) { start = offset; step = dir; return true; }
+            }
+        }
+        return false;
+    }
+    public static SelectionDesign Read(Document doc, out string reason) {
+        reason = "Select a circle, a rectangle or a plate outline with its four holes.";
+        int count = doc.SelectionCount();
+        if (count < 1 || count > 257) { return null; }
+        List<Entity> selected = doc.Selection();
+        SelectionDesign edit = new SelectionDesign();
+        edit.picked = selected;
+        if (count == 1 && selected[0] is DimBase) {
+            reason = "Choose an associative 1:1 overall dimension or a circle radius or diameter.";
+            DimensionEdit driver = DimensionEdit.Read(doc,(DimBase)selected[0]);
+            if (driver == null) { return null; }
+            Entity source = doc.FindById(driver.Label.RefId1);
+            if (source == null) { return null; }
+            edit.Dimension = driver;
+            selected = new List<Entity>(); selected.Add(source);
+            edit.Link = doc.PlateFor(source.Id);
+        } else { edit.Link = SelectionDesign.PickedLink(doc); }
+        if (edit.Link != null) {
+            selected = new List<Entity>();
+            for (int i = 0; i < edit.Link.Ids.Count; i = i + 1) {
+                Entity member = doc.FindById(edit.Link.Ids[i]);
+                if (member == null) { return null; }
+                selected.Add(member);
+            }
+            count = selected.Count;
+        } else {
+            if (count != 1 && count != 5) { return null; }
+            for (int i = 0; i < count; i = i + 1) {
+                if (doc.PlateFor(selected[i].Id) != null) {
+                    reason = "Select only members of one editable linked plate in WCS."; return null;
+                }
+            }
+        }
+        edit.owner = doc; edit.scene = doc.SceneVersion; edit.layer = doc.CurrentLayer;
+        PolyEnt outline = null;
+        List<Entity> holes = new List<Entity>();
+        List<P2> centers = new List<P2>();
+        double diameter = 0.0; double length = 0.0;
+        for (int i = 0; i < count; i = i + 1) {
+            Entity e = selected[i];
+            if (e.Layer != doc.CurrentLayer || !doc.IsEditable(e) || !doc.IsWorldUcs()) {
+                reason = "Select objects on the editable current layer in WCS."; return null;
+            }
+            int axis = 0; double angle = 0.0; double dia = 0.0; double span = 0.0;
+            if (e is CircleEnt) {
+                CircleEnt c = (CircleEnt)e; centers.Add(c.C); dia = c.R*2.0;
+            } else if (e is PolyEnt) {
+                SlotShape slot = SlotShape.Read((PolyEnt)e);
+                if (slot == null) {
+                    if (outline != null) { return null; }
+                    outline = (PolyEnt)e; continue;
+                }
+                centers.Add(slot.Center); axis = slot.Axis; angle = slot.Angle; dia = slot.Width; span = slot.Length;
+            } else { return null; }
+            if (holes.Count == 0) { edit.SlotAxis = axis; edit.SlotAngle = angle; diameter = dia; length = span; }
+            if (axis != edit.SlotAxis || Math.Abs(edit.SlotAngle-angle) > SelectionDesign.Tol || !(Math.Abs(dia-diameter) <= SelectionDesign.Tol && Math.Abs(span-length) <= SelectionDesign.Tol)) {
+                reason = "Use equal holes with the same orientation."; return null;
+            }
+            holes.Add(e);
+        }
+        JsonValue o = edit.original;
+        if (edit.Link != null && (edit.SlotAxis != edit.Link.Grid.Axis || Math.Abs(edit.SlotAngle-edit.Link.Grid.Angle) > SelectionDesign.Tol)) {
+            reason = "Plate no longer matches its link. Undo or unlink first."; return null;
+        }
+        if (edit.Link != null) { edit.SlotAngle = edit.Link.Grid.Angle; }
+        if (edit.SlotAxis != 0) { o.PutDouble("length",length); }
+        if (outline == null) {
+            if (holes.Count != 1) { return null; }
+            o.PutDouble("x",centers[0].X); o.PutDouble("y",centers[0].Y);
+            if (edit.SlotAxis == 0) { o.PutStr("op","circle"); o.PutDouble("r",diameter*0.5); }
+            else { o.PutStr("op",edit.SlotAxis == 1 ? "slot" : "vslot"); o.PutDouble("diameter",diameter); }
+            edit.targets.Add(holes[0]);
+        } else {
+            reason = "Use an axis-aligned rectangle with equal corners and zero line width.";
+            int n = outline.Pts.Count;
+            if (!outline.Closed || (n != 4 && n != 8) || outline.GlobalWidth != 0.0 || outline.HasVariableWidth()) { return null; }
+            BBox box = new BBox();
+            for (int i = 0; i < n; i = i + 1) { box.AddPoint(outline.Pts[i]); }
+            bool plate = count >= 5;
+            string op = plate ? "plate" : "rect";
+            if (n == 8) {
+                double radius = 0.0;
+                for (int i = 0; i < n; i = i + 1) {
+                    if (outline.Pts[i].Y == box.MinY) {
+                        radius = Math.Min(outline.Pts[i].X - box.MinX, box.MaxX - outline.Pts[i].X); break;
+                    }
+                }
+                if (!(radius > 0.0)) { return null; }
+                o.PutDouble("corner", radius); op = "round" + op;
+            }
+            o.PutStr("op",op); o.PutDouble("x",box.MinX); o.PutDouble("y",box.MinY);
+            o.PutDouble("w",box.Width()); o.PutDouble("h",box.Height());
+            edit.targets.Add(outline);
+            if (plate) {
+                reason = "Select four equal holes with symmetric center margins.";
+                if (holes.Count != count-1) { return null; }
+                double margin = Math.Min(centers[0].X - box.MinX, box.MaxX - centers[0].X);
+                o.PutDouble("margin",margin); o.PutDouble("diameter",diameter);
+                // Match each corner by position, independently of selection or drawing order.
+                for (int i = 0; i < 4; i = i + 1) {
+                    P2 p = new P2(i % 2 == 0 ? box.MinX + margin : box.MaxX - margin,
+                        i < 2 ? box.MinY + margin : box.MaxY - margin);
+                    int index = -1;
+                    for (int j = 0; j < holes.Count; j = j + 1) {
+                        if (centers[j].DistTo(p) <= SelectionDesign.Tol) { index = j; break; }
+                    }
+                    if (index < 0) { return null; }
+                    edit.targets.Add(holes[index]); holes.RemoveAt(index); centers.RemoveAt(index);
+                }
+            }
+        }
+        DesignPlan shape = DesignPlan.ParseGrid(doc, o.ToJson(), edit.Link == null ? new PlateGrid(2,2,edit.SlotAxis,edit.SlotAngle) : edit.Link.Grid, out reason);
+        if (shape == null) { return null; }
+        if (outline != null && !edit.MatchOutline(outline, (PolyEnt)shape.Preview[0])) {
+            reason = "Use an axis-aligned rectangle with equal corners and zero line width."; return null;
+        }
+        if (edit.Link != null) {
+            reason = "Plate no longer matches its link. Undo or unlink first.";
+            if (shape.Preview.Count != count) { return null; }
+            for (int i = 5; i < count; i = i + 1) {
+                if (!SelectionDesign.SameGeometry(selected[i],shape.Preview[i])) { return null; }
+                edit.targets.Add(selected[i]);
+            }
+            edit.GridSummary = shape.GridSummary;
+            reason = "";
+        }
+        if (edit.Constrained()) { reason = "Selection has constraints. Edit the driving constraints instead."; return null; }
+        for (int i = 0; i < count; i = i + 1) { edit.versions.Add(edit.targets[i].Version); }
+        edit.Summary = I18n.T("Edit selection") + "  ·  #" + Convert.ToString(edit.targets[0].Id) + "  ·  " + shape.Summary;
+        if (edit.Link != null) {
+            reason = "Plate no longer matches its link. Undo or unlink first.";
+            for (int i = 0; i < 5; i = i + 1) { if (edit.targets[i].Id != edit.Link.Ids[i]) { return null; } }
+            if (!edit.Link.Matches(o)) { return null; }
+            edit.Summary = I18n.T("Linked plate") + " #" + Convert.ToString(edit.targets[0].Id) + edit.Link.Description() + "  ·  " + shape.Summary;
+            reason = "";
+        }
+        if (edit.Dimension != null) {
+            DimensionEdit d = edit.Dimension;
+            string head = d.Name() + " " + Geo.Num(d.Label.Measure());
+            if (edit.Link != null && edit.Link.Rules.Has(d.Key)) {
+                head = head + "  ·  " + I18n.T("Formula driven. Edit the plate or its input dimension.");
+            } else { head = head + "  ·  " + I18n.T("Enter a new value and press Enter to preview."); }
+            edit.Summary = head + "  ·  " + edit.Summary;
+        }
+        return edit;
+    }
+
+    public DesignPlan Local(Document doc, string text, out string reason) {
+        if (Dimension != null) {
+            reason = "Enter a positive number in drawing units.";
+            double value = 0.0;
+            if (text == null || text.Length > 48 || !double.TryParse(text.Trim(),out value) || !(value > 0.0 && value <= 2000000.0)) { return null; }
+            if (Link != null && Link.Rules.Has(Dimension.Key)) {
+                reason = "Formula driven. Edit the plate or its input dimension."; return null;
+            }
+            JsonValue change = JsonValue.NewObject(); change.PutStr("op","resize");
+            change.PutDouble(Dimension.Key, Dimension.Radius ? value*2.0 : value);
+            DesignPlan plan = Build(doc,change,false,out reason);
+            if (plan == null) { return null; }
+            int slot = Link == null ? 0 : Link.Ids.IndexOf(Dimension.Label.RefId1);
+            reason = "Dimension no longer matches the geometry.";
+            if (slot < 0 || slot >= plan.Preview.Count) { return null; }
+            DimBase projected = Dimension.Project(plan.Preview[slot]);
+            if (projected == null || Math.Abs(projected.Measure()-value) > SelectionDesign.Tol) { return null; }
+            plan.Measurement = projected; plan.Bounds.AddBox(projected.Bounds());
+            string head = Dimension.Name() + " " + Geo.Num(Dimension.Label.Measure()) + " → " + Geo.Num(projected.Measure());
+            if (plan.CompactSummary == "") { plan.CompactSummary = head + "  ·  " + plan.Summary; }
+            else if (Dimension.Radius) { plan.CompactSummary = head + "  ·  " + plan.CompactSummary; }
+            reason = ""; return plan;
+        }
+        reason = "Enter dimension and value pairs, e.g. w 320 diameter 16.";
+        if (text == null || text.Length > 1024) { return null; }
+        List<string> tokens = text.Trim().ToLower().Replace("=", " ").Replace(",", " ").Replace("，", " ").Split(' ');
+        JsonValue patch = JsonValue.NewObject(); patch.PutStr("op", "resize");
+        string key = "";
+        PlateGrid rotated = null;
+        for (int i = 0; i < tokens.Count; i = i + 1) {
+            string token = tokens[i];
+            if (token == "") { continue; }
+            if (key == "") {
+                key = token;
+                if (key == "宽" || key == "width") { key = "w"; }
+                if (key == "高" || key == "height") { key = "h"; }
+                if (key == "孔径" || key == "直径") { key = "diameter"; }
+                if (key == "槽长" || key == "总长") { key = "length"; }
+                if (key == "槽宽" || key == "slotwidth") { key = "diameter"; }
+                if (key == "边距") { key = "margin"; }
+                if (key == "圆角") { key = "corner"; }
+                if (key == "半径" || key == "radius") { key = "r"; }
+                if (key == "槽角" || key == "角度") { key = "angle"; }
+                if (patch.Has(key) || (key == "angle" && rotated != null)) { return null; }
+            } else {
+                double v = 0.0;
+                if (key == "angle") {
+                    if (SlotAxis == 0 || !double.TryParse(token,out v) || !(Math.Abs(v) <= 360.0)) {
+                        reason = "Select a slot and enter an angle from -360 to 360 degrees."; return null;
+                    }
+                    rotated = new PlateGrid(Link == null ? 2 : Link.Grid.Rows,Link == null ? 2 : Link.Grid.Columns,1,v);
+                } else if (double.TryParse(token, out v)) {
+                    if (!(v > 0.0 && v <= 2000000.0)) { return null; }
+                    patch.PutDouble(key, v);
+                } else if (Link != null && token.Length <= 96) { patch.PutStr(key,token); }
+                else { return null; }
+                key = "";
+            }
+        }
+        if (key != "") { return null; }
+        return Build(doc, patch, true, out reason,rotated);
+    }
+    public DesignPlan Parse(Document doc, string text, out string reason) {
+        if (Dimension != null) { reason = "Enter a positive number in drawing units."; return null; }
+        reason = "Drawing changed. Run the preview again.";
+        if (!Current(doc)) { return null; }
+        reason = "Unsupported change. Only dimensions of the selected shape can be edited.";
+        if (text == null || text.Length > 2048) { return null; }
+        JsonValue patch = null;
+        try { patch = JsonValue.Parse(text); } catch (Exception) { return null; }
+        return Build(doc, patch, false, out reason);
+    }
+    public string GridSummary = "";
+    public string Field(string key) {
+        if (Link == null) { return ""; }
+        if (key == "angle") { return Geo.Num(SlotAngle); }
+        if (key == "rows") { return Convert.ToString(Link.Grid.Rows); }
+        if (key == "columns") { return Convert.ToString(Link.Grid.Columns); }
+        if (!PlateLink.Dimension(key) || !original.Has(key)) { return ""; }
+        return Link.Rules.Str(key,Geo.Num(original.Double(key,0.0)));
+    }
+    // Unedited fields retain full precision, even when their displayed values are rounded.
+    public DesignPlan Parameters(Document doc, JsonValue fields, out string reason, int axis = -1) {
+        reason = "Select a linked plate on the current editable layer.";
+        if (Link == null || Dimension != null) { return null; }
+        if (axis == -1) { axis = SlotAxis; }
+        if (axis < 0 || axis > 2 || (axis > 0 && SlotAxis == 0 && !fields.Has("length"))) { return null; }
+        reason = "Rows and columns must be whole numbers from 2 to 16.";
+        int rows = 0; int cols = 0;
+        string r = fields.Str("rows","").Trim(); string c = fields.Str("columns","").Trim();
+        if (r.Length > 2 || c.Length > 2 || !int.TryParse(r,out rows) || !int.TryParse(c,out cols) || !PlateGrid.Valid(rows,cols)) { return null; }
+        JsonValue patch = JsonValue.NewObject(); patch.PutStr("op","resize");
+        double angle = axis == SlotAxis ? SlotAngle : (axis == 2 ? 90.0 : 0.0);
+        if (fields.Has("angle")) {
+            string degrees = fields.Str("angle","").Trim();
+            if (axis == 0 || degrees.Length > 32 || !double.TryParse(degrees,out angle) || !(Math.Abs(angle) <= 360.0)) {
+                reason = "Enter an angle from -360 to 360 degrees."; return null;
+            }
+            if (axis == SlotAxis && degrees == Field("angle")) { angle = SlotAngle; }
+        }
+        reason = "Enter a number or a formula in each dimension field.";
+        for (int i = 0; i < fields.Count(); i = i + 1) {
+            string key = fields.KeyAt(i);
+            if (key == "rows" || key == "columns" || key == "angle") { continue; }
+            string text = fields.Str(key,"").Trim();
+            if (!PlateLink.Dimension(key) || (key == "length" ? axis == 0 : !original.Has(key)) || text == "" || text.Length > 96) { return null; }
+            if (text == Field(key)) { continue; }
+            double v = 0.0;
+            if (double.TryParse(text,out v)) { patch.PutDouble(key,v); }
+            else { patch.PutStr(key,text.ToLower()); }
+        }
+        return Build(doc,patch,true,out reason,new PlateGrid(rows,cols,axis == 0 ? 0 : 1,angle));
+    }
+    DesignPlan Build(Document doc, JsonValue patch, bool local, out string reason, PlateGrid grid = null) {
+        reason = "Drawing changed. Run the preview again.";
+        if (!Current(doc)) { return null; }
+        reason = "Unsupported change. Only dimensions of the selected shape can be edited.";
+        if (patch == null || !patch.IsObject() || patch.Str("op", "") != "resize" || (grid == null && patch.Count() < 2)) { return null; }
+        JsonValue next = JsonValue.Parse(original.ToJson());
+        if (next == null) { return null; }
+        if (patch.Count() > 7) { return null; }
+        JsonValue rules = null;
+        string changes = "";
+        if (grid != null && grid.Axis != 0 && SlotAxis != 0 && Math.Abs(grid.Angle-SlotAngle) > 1e-9) {
+            changes = "  ·  " + I18n.T("Slot angle") + " " + Geo.Num(SlotAngle) + "° → " + Geo.Num(grid.Angle) + "°";
+            if (!IsPlate()) { next.Set("op",JsonValue.NewStr(grid.Axis == 2 ? "vslot" : "slot")); }
+            // A fixed-axis width from a legacy drawing would become a projection.
+            for (int i = 0; i < doc.Entities.Count; i = i+1) {
+                Entity e = doc.Entities[i];
+                if (!(e is DimEnt)) { continue; }
+                DimEnt d = (DimEnt)e;
+                if (d.Aligned || d.RefId1 != d.RefId2) { continue; }
+                int index = Link == null ? (targets[0].Id == d.RefId1 && !IsPlate() ? 0 : -1) : Link.Ids.IndexOf(d.RefId1);
+                if (index < 0 || (index == 0 && IsPlate())) { continue; }
+                if (DimensionEdit.Axis(d,(PolyEnt)targets[index]) != "") {
+                    reason = "Replace fixed slot width dimensions with aligned dimensions before rotating."; return null;
+                }
+            }
+        }
+        if (Link != null) {
+            if (grid == null) { grid = Link.Grid; }
+            if (grid.Rows != Link.Grid.Rows || grid.Columns != Link.Grid.Columns) {
+                changes = changes + "  ·  " + Convert.ToString(Link.Grid.Rows) + " × " + Convert.ToString(Link.Grid.Columns)
+                    + " → " + Convert.ToString(grid.Rows) + " × " + Convert.ToString(grid.Columns);
+            }
+            rules = JsonValue.Parse(Link.Rules.ToJson());
+            if (rules == null) { return null; }
+            if ((grid.Axis == 0) != (SlotAxis == 0)) {
+                changes = changes + "  ·  " + (grid.Axis == 0 ? I18n.T("Round hole") : SlotShape.Name(grid.Axis,grid.Angle));
+                if (grid.Axis == 0) { next.Remove("length"); rules.Remove("length"); }
+                else if (SlotAxis == 0) { next.PutDouble("length",0.0); }
+            }
+            JsonValue dims = JsonValue.Parse(next.ToJson());
+            if (dims == null) { return null; }
+            for (int i = 0; i < patch.Count(); i = i + 1) {
+                string key = patch.KeyAt(i);
+                for (int j = 0; j < i; j = j + 1) { if (key == patch.KeyAt(j)) { return null; } }
+                if (key == "op") { continue; }
+                JsonValue item = patch.Get(key);
+                if (!PlateLink.Dimension(key) || !dims.Has(key) || item == null) { return null; }
+                if (local && item.IsString()) { rules.Set(key,item); }
+                else if (item.IsNumber()) {
+                    if (rules.Has(key) && !local) { reason = "Formula driven. Use local preview to replace the formula."; return null; }
+                    if (rules.Remove(key)) { changes = changes + "  ·  " + key + " " + I18n.T("fixed value") + " " + Geo.Num(patch.Double(key,0.0)); }
+                    dims.Set(key,item);
+                } else { return null; }
+            }
+            if (!PlateLink.Evaluate(dims,rules)) { reason = "Check formula names, cycles, division and range."; return null; }
+            if (rules.ToJson() != Link.Rules.ToJson()) {
+                for (int i = 0; i < rules.Count(); i = i + 1) {
+                    string key = rules.KeyAt(i);
+                    if (rules.Str(key,"") != Link.Rules.Str(key,"")) { changes = changes + "  ·  " + key + "=" + rules.Str(key,""); }
+                }
+            }
+            for (int i = 0; i < rules.Count(); i = i + 1) {
+                string key = rules.KeyAt(i); patch.Set(key, JsonValue.NewDouble(dims.Double(key,0.0)));
+            }
+        }
+        bool outlineChanged = false;
+        for (int i = 0; i < patch.Count(); i = i + 1) {
+            string key = patch.KeyAt(i);
+            for (int j = 0; j < i; j = j + 1) { if (key == patch.KeyAt(j)) { return null; } }
+            if (key == "op") { continue; }
+            JsonValue item = patch.Get(key);
+            if (item == null || !item.IsNumber()) { return null; }
+            double v = patch.Double(key,0.0);
+            string label = "";
+            if (key == "w") { label = I18n.T("Width"); }
+            if (key == "h") { label = I18n.T("Height"); }
+            if (key == "corner") { label = "R"; }
+            if (key == "margin") { label = I18n.T("Margin"); }
+            if (key == "length") { label = I18n.T("Slot length"); }
+            if (key == "diameter") { label = next.Has("length") ? I18n.T("Slot width") : "Ø"; }
+            if (key == "r") { label = "R"; }
+            if (label == "") { return null; }
+            if (key == "diameter" && original.Has("r")) {
+                if (patch.Has("r")) { return null; }
+                key = "r"; v = v / 2.0; label = "R";
+            }
+            if (!next.Has(key)) { return null; }
+            double old = original.Double(key,0.0);
+            if (Math.Abs(v-old) < 1e-9) { continue; }
+            if (key == "w" || key == "h" || key == "corner") { outlineChanged = true; }
+            changes = changes + "  ·  " + label + " " + Geo.Num(old) + " → " + Geo.Num(v);
+            next.Set(key, JsonValue.NewDouble(v));
+        }
+        if (changes == "") { reason = "Dimensions unchanged."; return null; }
+        if (grid == null && SlotAxis != 0) { grid = new PlateGrid(2,2,SlotAxis,SlotAngle); }
+        DesignPlan result = DesignPlan.ParseGrid(doc, next.ToJson(),grid,out reason);
+        if (result == null) { return null; }
+        if (targets[0] is PolyEnt && (SlotAxis == 0 || IsPlate())) {
+            PolyEnt shape = (PolyEnt)result.Preview[0];
+            PolyEnt mapped = (PolyEnt)targets[0].Clone();
+            if (outlineChanged) {
+                int n = shape.Pts.Count;
+                for (int i = 0; i < n; i = i + 1) { mapped.Pts[i] = shape.Pts[(start + step*i + n) % n].Copy(); }
+                mapped.GeometryChanged();
+            }
+            result.Preview[0] = mapped;
+        }
+        if (Link != null && grid != null && grid != Link.Grid) {
+            for (int i = 1; i < targets.Count; i = i + 1) {
+                if ((grid.Axis == 0) != (SlotAxis == 0) || Link.Grid.Source(i,grid) < 0) {
+                    result.Retired.Add(targets[i].Id); result.RemovedShapes.Add(targets[i]);
+                }
+            }
+            if (doc.HasPlateReferences(result.Retired)) {
+                reason = "A hole to remove is referenced by a dimension or hatch. Keep it or resolve the reference first."; return null;
+            }
+            if (result.Retired.Count > 0) {
+                result.GridSummary = I18n.T("Holes to remove") + " " + Convert.ToString(result.Retired.Count) + "  ·  " + result.GridSummary;
+            }
+        }
+        for (int i = 0; i < result.Preview.Count; i = i + 1) {
+            int source = Link == null ? i : result.Grid.Source(i,Link.Grid);
+            if (source < 0 || (i > 0 && Link != null && (result.Grid.Axis == 0) != (SlotAxis == 0))) { result.AddedShapes.Add(result.Preview[i]); }
+            else if (!SelectionDesign.SameGeometry(targets[source],result.Preview[i])) { result.ChangedShapes.Add(result.Preview[i]); }
+        }
+        result.Edit = this; result.PlateRules = rules;
+        result.Bounds.AddBox(targets[0].Bounds());
+        string delta = I18n.T(Link == null ? "Edit selection" : "Linked plate") + " #" + Convert.ToString(targets[0].Id) + changes;
+        if (IsPlate()) { result.CompactSummary = delta + result.Clearances; }
+        result.Summary = delta + "  ·  " + result.Summary;
+        return result;
+    }
+
+    static bool SameGeometry(Entity old, Entity next) {
+        if (old is CircleEnt && next is CircleEnt) {
+            CircleEnt a = (CircleEnt)old; CircleEnt b = (CircleEnt)next;
+            return a.C.DistTo(b.C) <= SelectionDesign.Tol && Math.Abs(a.R-b.R) <= SelectionDesign.Tol;
+        }
+        if (!(old is PolyEnt) || !(next is PolyEnt)) { return false; }
+        PolyEnt a = (PolyEnt)old; PolyEnt b = (PolyEnt)next;
+        if (a.Pts.Count != b.Pts.Count) { return false; }
+        for (int i = 0; i < a.Pts.Count; i = i + 1) {
+            if (!(a.Pts[i].DistTo(b.Pts[i]) <= SelectionDesign.Tol && Math.Abs(a.BulgeAt(i)-b.BulgeAt(i)) <= SelectionDesign.Tol)) { return false; }
+        }
+        return true;
+    }
+    // The caller checks the binding and opens one undo group before mutation.
+    public void CommitChanges(Document doc, DesignPlan plan) {
+        List<Entity> preview = plan.Preview; JsonValue rules = plan.PlateRules;
+        List<int> ids = new List<int>();
+        if (Link != null && rules != null && Link.Rules.ToJson() != rules.ToJson()) {
+            Link.Rules = rules; doc.SceneVersion = doc.SceneVersion + 1;
+        }
+        for (int i = 0; i < preview.Count; i = i + 1) {
+            int source = Link == null ? i : plan.Grid.Source(i,Link.Grid);
+            if (source < 0 || (i > 0 && Link != null && (plan.Grid.Axis == 0) != (SlotAxis == 0))) {
+                Entity added = preview[i].Clone(); Entity style = targets[source < 0 ? 1 : source];
+                style.CopyStyleTo(added); doc.Add(added);
+                if (source >= 0 && style.Selected) { added.Selected = true; }
+                ids.Add(added.Id); continue;
+            }
+            Entity e = targets[source]; ids.Add(e.Id);
+            if (e is CircleEnt) {
+                CircleEnt c = (CircleEnt)e; CircleEnt p = (CircleEnt)preview[i];
+                if (c.R == p.R && c.C.DistTo(p.C) < 1e-10) { continue; }
+                doc.NoteModify(c); c.C = p.C.Copy(); c.R = p.R;
+            } else {
+                PolyEnt poly = (PolyEnt)e; PolyEnt p = (PolyEnt)preview[i];
+                bool changed = false;
+                for (int j = 0; j < poly.Pts.Count; j = j + 1) {
+                    if (poly.Pts[j].DistTo(p.Pts[j]) > 0.0) { changed = true; break; }
+                }
+                if (!changed) { continue; }
+                doc.NoteModify(poly);
+                for (int j = 0; j < poly.Pts.Count; j = j + 1) { poly.Pts[j] = p.Pts[j].Copy(); }
+            }
+            e.GeometryChanged();
+        }
+        if (Link != null) {
+            // Remove only after publishing the new membership so Remove cannot unlink the plate.
+            Link.Grid = plan.Grid; Link.Ids = ids;
+            for (int i = plan.Retired.Count-1; i >= 0; i = i - 1) {
+                Entity retired = doc.FindById(plan.Retired[i]);
+                if (retired != null) { doc.Remove(retired); }
+            }
+        }
+    }
+}

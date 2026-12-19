@@ -1,0 +1,75 @@
+using System;
+using System.IO;
+using System.Text;
+
+// 分块文本输出：写文件时每满 64 KB 追加一次，不在内存里拼出整个大字符串。
+// 背景：Zan SDK 在拼接超过约 2 MiB 的 JSON 文本时会丢失数字（见 tools/sdk-fixes/json-2mib），
+// 图纸文件因此必须分块写出，并在替换原文件前读回校验。
+public class TextSink {
+    StringBuilder sb;
+    string path;
+    bool toFile;
+    List<string> chunks;
+    public static TextSink ToChunks(List<string> output) {
+        TextSink sink = TextSink.ToMemory();
+        sink.chunks = output;
+        return sink;
+    }
+    long written;
+    const int ChunkSize = 65536;
+
+    public static TextSink ToMemory() {
+        TextSink s = new TextSink();
+        s.sb = new StringBuilder();
+        s.toFile = false;
+        s.path = "";
+        return s;
+    }
+
+    // 打开（截断）目标文件。
+    public static TextSink ToFile(string path) {
+        TextSink s = new TextSink();
+        s.sb = new StringBuilder();
+        s.toFile = true;
+        s.path = path;
+        File.WriteAllText(path, "");
+        return s;
+    }
+
+    public void Write(string text) {
+        sb.Append(text);
+        if ((toFile || chunks != null) && sb.Length >= TextSink.ChunkSize) { Flush(); }
+    }
+
+    public void Flush() {
+        if ((!toFile && chunks == null) || sb.Length == 0) { return; }
+        string chunk = sb.ToString();
+        if (chunks != null) { chunks.Add(chunk); } else { File.AppendAllText(path, chunk); }
+        written = written + (long)chunk.Length;
+        sb = new StringBuilder();
+    }
+
+    public long BytesWritten() { return written + (long)sb.Length; }
+
+    // 内存模式下的全部文本。
+    public string Text() { return sb.ToString(); }
+}
+
+public class SafeFile {
+    // 同目录一次替换。Windows 由 SDK 使用 MoveFileExW，避免先把原图移走。
+    public static void Replace(string tmp, string dest) {
+        File.Move(tmp, dest, true);
+    }
+
+    // 每次写入使用独立的同目录临时文件，避免与其它保存或遗留的 .tmp~ 冲突。
+    public static string TempPath(string dest) {
+        Random nonce = new Random();
+        return dest + ".tmp~" + Convert.ToString(Environment.ProcessId) + "-" + Convert.ToString(nonce.NextRaw());
+    }
+
+    public static void DeleteQuiet(string path) {
+        try {
+            if (File.Exists(path)) { File.Delete(path); }
+        } catch (Exception) { }
+    }
+}

@@ -1,0 +1,214 @@
+using System;
+
+// A circle represents a disk of removed material. Negative margins denote
+// interference, even if one hole is completely inside another.
+public class RoundWeb {
+    public string Layer;
+    public int Conflicts;
+    public int Shortfalls;
+    public int Ignored;
+    public const int MaxIssues = 128;
+    public const double Tolerance = 1e-9;
+    public string Summary(DesignReview report) {
+        string text = I18n.T(report.SelectedOnly ? "Selection" : "Layer") + " " + Layer
+            + "  ·  " + I18n.T("Circles") + " " + Convert.ToString(report.Circles)
+            + "  ·  " + I18n.T("Conflicts") + " " + Convert.ToString(Conflicts)
+            + "  ·  " + I18n.T("Below minimum") + " " + Convert.ToString(Shortfalls);
+        if (report.Incomplete) { text = text + "  ·  " + I18n.T("Worst 128 shown"); }
+        if (Ignored > 0) { text = text + "  ·  " + I18n.T("Ignored") + " " + Convert.ToString(Ignored); }
+        return text;
+    }
+    public string Minima(DesignReview report) {
+        return I18n.T("Hole clearance") + " " + (report.HoleWeb == 1e300 ? "—" : Geo.FmtPrec(report.HoleWeb,9))
+            + "  ·  " + I18n.T("Edge clearance") + " " + (report.EdgeWeb == 1e300 ? "—" : Geo.FmtPrec(report.EdgeWeb,9));
+    }
+    // Stable ascending order keeps the most negative margins even when the
+    // display is full. Counts and minima always cover the entire scope.
+    void Record(DesignReview report, string kind, double value, Entity first, Entity second, P2 a, P2 b) {
+        if (value <= 0.0) { Conflicts = Conflicts+1; } else { Shortfalls = Shortfalls+1; }
+        List<DesignIssue> list = report.Issues;
+        int n = list.Count;
+        if (n == RoundWeb.MaxIssues) {
+            report.Incomplete = true;
+            if (value >= list[n-1].Clearance) { return; }
+        }
+        DesignIssue issue = new DesignIssue(kind,first,second,a,b);
+        issue.SignedWeb = true; issue.Clearance = value; issue.Required = report.MinimumWeb;
+        if (n < RoundWeb.MaxIssues) { list.Add(issue); } else { n = n-1; }
+        while (n > 0 && list[n-1].Clearance > value) { list[n] = list[n-1]; n = n-1; }
+        list[n] = issue;
+    }
+    static double Clean(double value) { return Math.Abs(value) <= RoundWeb.Tolerance ? 0.0 : value; }
+    void Pair(DesignReview report, CircleEnt a, CircleEnt b) {
+        double d = a.C.DistTo(b.C);
+        double margin = RoundWeb.Clean(d-a.R-b.R);
+        report.HoleWeb = Math.Min(report.HoleWeb,margin);
+        if (margin+RoundWeb.Tolerance >= report.MinimumWeb) { return; }
+        string kind = "Hole clearance";
+        if (margin == 0.0) { kind = "Holes touch"; }
+        if (margin < 0.0) {
+            kind = "Holes overlap";
+            if (d <= Math.Abs(a.R-b.R)) { kind = "Nested holes"; }
+            if (d == 0.0 && a.R == b.R) { kind = "Coincident holes"; }
+        }
+        double ux = d == 0.0 ? 1.0 : (b.C.X-a.C.X)/d;
+        double uy = d == 0.0 ? 0.0 : (b.C.Y-a.C.Y)/d;
+        Record(report,kind,margin,a,b,a.C.Add(ux*a.R,uy*a.R),b.C.Add(-ux*b.R,-uy*b.R));
+    }
+    void Edge(DesignReview report, CircleEnt hole, PolyEnt border, List<Prim> parts) {
+        P2 foot = parts[0].Nearest(hole.C); double d = foot.DistTo(hole.C);
+        for (int i = 1; i < parts.Count; i = i+1) {
+            P2 q = parts[i].Nearest(hole.C); double dist = q.DistTo(hole.C);
+            if (dist < d) { foot = q; d = dist; }
+        }
+        bool outside = d > RoundWeb.Tolerance && !Manufacturing.ContourContains(border,hole.C);
+        double margin = RoundWeb.Clean((outside ? -d : d)-hole.R);
+        report.EdgeWeb = Math.Min(report.EdgeWeb,margin);
+        if (margin+RoundWeb.Tolerance >= report.MinimumWeb) { return; }
+        string kind = "Edge clearance";
+        if (outside) { kind = "Center outside outline"; }
+        else if (margin < 0.0) { kind = "Hole beyond outline"; }
+        else if (margin == 0.0) { kind = "Hole touches outline"; }
+        double scale = d == 0.0 ? 0.0 : (outside ? -hole.R : hole.R)/d;
+        P2 rim = d == 0.0 ? hole.C.Add(hole.R,0) : hole.C.Add((foot.X-hole.C.X)*scale,(foot.Y-hole.C.Y)*scale);
+        Record(report,kind,margin,hole,border,rim,foot);
+    }
+    // A single validated trial scope can serve many candidate centers.
+    public List<CircleEnt> Neighbors = new List<CircleEnt>();
+    public List<Prim> Edges = new List<Prim>();
+    PolyEnt outline;
+    public bool Fits(P2 center, double radius, double minimum) {
+        for (int i = 0; i < Neighbors.Count; i = i+1) {
+            CircleEnt c = Neighbors[i];
+            if (!(center.DistTo(c.C)-radius-c.R+RoundWeb.Tolerance >= minimum)) { return false; }
+        }
+        if (outline == null) { return true; }
+        DesignReview test = new DesignReview(); test.MinimumWeb = minimum; test.EdgeWeb = 1e300;
+        RoundWeb check = new RoundWeb(); check.Edge(test,new CircleEnt(center,radius),outline,Edges);
+        return test.Issues.Count == 0;
+    }
+    // Reuse a validated full-layer scope only within a synchronous search.
+    // The original references are never changed. Every trial owns its findings.
+    List<CircleEnt> circles;
+    public DesignReview Trial(CircleEnt source, CircleEnt target, double minimum) {
+        if (circles == null || circles.IndexOf(source) < 0) { return null; }
+        DesignReview result = new DesignReview(); result.MinimumWeb = minimum;
+        result.HoleWeb = 1e300; result.EdgeWeb = 1e300;
+        RoundWeb check = new RoundWeb(); result.Round = check;
+        check.Edges = Edges; check.outline = outline;
+        if (outline != null) { check.Edge(result,target,outline,Edges); }
+        for (int i = 0; i < circles.Count; i = i+1) {
+            CircleEnt c = circles[i];
+            if (c != source) { check.Neighbors.Add(c); check.Pair(result,target,c); }
+        }
+        return result;
+    }
+    // Offer the shortcut for an unambiguous selection only. Inspect still
+    // validates the actual outline, radii and limit when the command runs.
+    public static bool CanSuggest(Document doc) {
+        if (doc == null || doc.SelectionCount() < 2 || doc.SelectionCount() > 1001) { return false; }
+        List<Entity> selected = doc.Selection(); int holes = 0; bool border = false;
+        for (int i=0; i<selected.Count; i=i+1) {
+            Entity e = selected[i];
+            if (!doc.IsVisible(e) || e.Layer != selected[0].Layer) { return false; }
+            if (e is CircleEnt && ((CircleEnt)e).R > 0.0) { holes = holes+1; }
+            else if (!border && e is PolyEnt && ((PolyEnt)e).Closed && ((PolyEnt)e).Pts.Count <= 512) { border = true; }
+            else { return false; }
+        }
+        return holes > 0 && holes <= 1000;
+    }
+    public static DesignReview Inspect(Document doc, double minimum, out string reason, CircleEnt source = null, CircleEnt candidate = null, bool entireLayer = false, List<Entity> replacements = null) {
+        // A move must clear the whole active layer, including unselected holes.
+        bool trial = source != null;
+        bool found = false;
+        reason = "Minimum web must be between 0.000001 and 2000000.";
+        if (!SelectionDesign.ValidWeb(minimum)) { return null; }
+        DesignReview report = new DesignReview(); RoundWeb check = new RoundWeb(); report.Round = check;
+        report.Scene = doc.SceneVersion; report.SelectionVersion = doc.SelectionVersion;
+        report.SelectedOnly = !trial && !entireLayer && doc.SelectionCount() > 0; report.MinimumWeb = minimum;
+        report.EdgeWeb = 1e300; report.HoleWeb = 1e300;
+        check.Layer = report.SelectedOnly ? "" : doc.CurrentLayer;
+        List<Entity> scope = report.SelectedOnly ? doc.Selection() : doc.Entities;
+        List<CircleEnt> holes = new List<CircleEnt>(); PolyEnt border = null;
+        for (int i = 0; i < scope.Count; i = i+1) {
+            Entity e = scope[i];
+            if (!doc.IsVisible(e) || (!report.SelectedOnly && e.Layer != check.Layer)) { continue; }
+            if (!(e is CircleEnt) && !(e is PolyEnt && ((PolyEnt)e).Closed)) { check.Ignored = check.Ignored+1; continue; }
+            if (check.Layer == "") { check.Layer = e.Layer; }
+            if (check.Layer != e.Layer) { reason = "Select holes and outline on one layer."; return null; }
+            if (e is CircleEnt) {
+                CircleEnt c = (CircleEnt)e;
+                if (!(c.R > 0.0)) { reason = "Invalid radius"; return null; }
+                if (trial && c == source) { c = candidate; found = true; }
+                // Evaluate a proposed group without changing the live document.
+                if (entireLayer && replacements != null) {
+                    for (int j = 0; j < replacements.Count; j = j+1) {
+                        if (replacements[j].Id == c.Id) { c = (CircleEnt)replacements[j]; break; }
+                    }
+                }
+                holes.Add(c);
+            } else {
+                if (border != null) { reason = "Select at most one closed polyline as the outline."; return null; }
+                border = (PolyEnt)e;
+            }
+        }
+        if (trial && (!found || candidate == null)) { reason = "Drawing changed. Run the preview again."; return null; }
+        int n = holes.Count;
+        if (n == 0 || (n == 1 && border == null)) { reason = "Select two circles or a circle and one closed outline."; return null; }
+        if (n > 1000 || (border != null && border.Pts.Count > 512)) { reason = "Select up to 1000 holes and an outline of up to 512 vertices."; return null; }
+        List<Prim> parts = new List<Prim>();
+        if (border != null) {
+            reason = "Use a simple closed outline without crossings or zero-length segments.";
+            parts = Kernel.PrimsOf(border);
+            if (parts.Count < 2 || !(Math.Abs(border.Area()) > 1e-12) || Manufacturing.FindContourHit(border,true) != null) { return null; }
+            for (int i = 0; i < parts.Count; i = i+1) {
+                if (parts[i].Length() < 1e-6) { return null; }
+                for (int j = i+1; j < parts.Count; j = j+1) {
+                    if (parts[i].Start().DistTo(parts[j].Start()) < 1e-6) { return null; }
+                }
+            }
+        }
+        check.circles = holes; check.Edges = parts; check.outline = border;
+        report.Circles = n; report.Count = n + (border == null ? 0 : 1);
+        if (trial) {
+            check.Edges = parts; check.outline = border;
+            if (border != null) { check.Edge(report,candidate,border,parts); }
+            for (int i = 0; i < n; i = i+1) {
+                if (holes[i] != candidate) { check.Neighbors.Add(holes[i]); check.Pair(report,candidate,holes[i]); }
+            }
+            reason = ""; return report;
+        }
+        // Bound consecutive groups without changing draw order or issue ties.
+        // A block can be skipped only if it cannot improve the global minimum
+        // AND cannot contain a violation. Include the largest radius in it.
+        int stride = 16;
+        List<BBox> boxes = new List<BBox>(); List<double> radii = new List<double>();
+        if (n >= 64) {
+            for (int start = 0; start < n; start = start+stride) {
+                BBox box = new BBox(); double radius = 0.0;
+                for (int k = start; k < start+stride && k < n; k = k+1) {
+                    box.AddPoint(holes[k].C); radius = Math.Max(radius,holes[k].R);
+                }
+                boxes.Add(box); radii.Add(radius);
+            }
+        }
+        for (int i = 0; i < n; i = i+1) {
+            CircleEnt a = holes[i];
+            if (border != null) { check.Edge(report,a,border,parts); }
+            int j = i+1;
+            while (j < n) {
+                int end = n;
+                if (n >= 64) {
+                    int group = j/stride; BBox box = boxes[group];
+                    if ((group+1)*stride < end) { end = (group+1)*stride; }
+                    double dx = Math.Max(box.MinX-a.C.X,a.C.X-box.MaxX);
+                    double dy = Math.Max(box.MinY-a.C.Y,a.C.Y-box.MaxY);
+                    double bound = Math.Max(dx,dy)-a.R-radii[group];
+                    if (bound > Math.Max(report.HoleWeb,minimum)+RoundWeb.Tolerance) { j = end; continue; }
+                }
+                while (j < end) { check.Pair(report,a,holes[j]); j = j+1; }
+            }
+        }
+        reason = ""; return report;
+    }
+}

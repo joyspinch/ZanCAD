@@ -1,0 +1,187 @@
+using System;
+using Zan.Json;
+
+// Canonical order: outline, lower left, lower right, upper left, upper right.
+// Remaining holes follow in row-major order, starting at the bottom.
+public class PlateGrid {
+    public int Axis; // 0 circle, 1 horizontal or oblique slot, 2 vertical slot
+    public double Angle;
+    public int Rows;
+    public int Columns;
+    public List<int> Cells = new List<int>();
+    public static bool Valid(int rows, int cols) { return rows >= 2 && rows <= 16 && cols >= 2 && cols <= 16; }
+    public PlateGrid(int rows, int cols, int axis = 0, double angle = 0.0) {
+        Angle = axis == 2 ? 90.0 : (axis == 1 ? SlotShape.Normalize(angle) : 0.0);
+        Axis = Angle == 90.0 ? 2 : axis;
+        Rows = rows; Columns = cols;
+        Cells.Add(-1); // outline slot
+        Cells.Add(0); Cells.Add(cols-1); Cells.Add((rows-1)*cols); Cells.Add(rows*cols-1);
+        for (int i = 1; i < rows*cols-1; i = i + 1) {
+            if (i != cols-1 && i != (rows-1)*cols) { Cells.Add(i); }
+        }
+    }
+    public bool Oblique() { return Axis == 1 && Angle != 0.0; }
+    // An array repeats the same displacement for many hole pairs. Only one
+    // sign of X can minimize the distance for a given absolute displacement.
+    public double MinBetween(double dx, double dy, double length, double dia) {
+        if (dx <= 0.0 || dy <= 0.0) { return -dia; }
+        if (!Oblique()) { return Math.Min(dx-(Axis == 1 ? length : dia),dy-(Axis == 2 ? length : dia)); }
+        P2 dir = SlotShape.Direction(Angle); double best = 1e300;
+        for (int row = 0; row < Rows; row = row+1) {
+            for (int col = row == 0 ? 1 : 0; col < Columns; col = col+1) {
+                P2 v = SlotShape.Separation(dir,length-dia,col*(dir.X < 0.0 ? -dx : dx),row*dy);
+                best = Math.Min(best,Math.Sqrt(v.X*v.X+v.Y*v.Y)-dia);
+            }
+        }
+        return best;
+    }
+    // The most exposed end disc occurs at a corner cell of a symmetric grid.
+    public double MinEdge(double m, double corner, double length, double dia) {
+        P2 dir = SlotShape.Direction(Angle); double reach = Axis == 0 ? 0.0 : (length-dia)*0.5;
+        double x = m-Math.Abs(dir.X)*reach; double y = m-Math.Abs(dir.Y)*reach;
+        double edge = Math.Min(x,y);
+        if (x < corner && y < corner) { edge = corner-Geo.Dist(x,y,corner,corner); }
+        return edge-dia*0.5;
+    }
+    // Match fractions of the original spans exactly, without comparing floating point coordinates.
+    public int Source(int slot, PlateGrid old) {
+        if (slot < 5 || (Rows == old.Rows && Columns == old.Columns)) { return slot; }
+        int x = (Cells[slot] % Columns) * (old.Columns-1);
+        int y = (Cells[slot] / Columns) * (old.Rows-1);
+        if (x % (Columns-1) != 0 || y % (Rows-1) != 0) { return -1; }
+        return old.Cells.IndexOf(y / (Rows-1) * old.Columns + x / (Columns-1));
+    }
+}
+
+public class PlateLink {
+    public PlateGrid Grid = new PlateGrid(2,2);
+    public List<int> Ids = new List<int>();
+    public JsonValue Rules = JsonValue.NewObject();
+
+    public static bool Dimension(string key) {
+        return key == "length" || key == "w" || key == "h" || key == "corner" || key == "diameter" || key == "margin";
+    }
+    public string Description() {
+        string s = "";
+        for (int i = 0; i < Rules.Count(); i = i + 1) {
+            string key = Rules.KeyAt(i);
+            s = s + "  ·  " + key + "=" + Rules.Str(key, "");
+        }
+        return s;
+    }
+    // Seed only independent dimensions. An unresolved name cannot accidentally
+    // read yesterday's value, even when a cycle would numerically converge.
+    public static bool Evaluate(JsonValue dims, JsonValue rules) {
+        List<ParamVar> vars = new List<ParamVar>();
+        for (int i = 0; i < dims.Count(); i = i + 1) {
+            string key = dims.KeyAt(i);
+            if (PlateLink.Dimension(key) && !rules.Has(key)) { vars.Add(new ParamVar(key, "", dims.Double(key,0.0))); }
+        }
+        List<string> done = new List<string>();
+        while (done.Count < rules.Count()) {
+            int before = done.Count;
+            for (int i = 0; i < rules.Count(); i = i + 1) {
+                string key = rules.KeyAt(i);
+                if (done.IndexOf(key) >= 0) { continue; }
+                string expr = rules.Str(key, "");
+                if (!PlateLink.Dimension(key) || !dims.Has(key) || expr.Length == 0 || expr.Length > 96) { return false; }
+                double v = 0.0;
+                if (!ExprEval.TryEval(expr, vars, out v)) { continue; }
+                if (!(v >= 0.00001 && v <= 1000000.0)) { return false; }
+                dims.Set(key, JsonValue.NewDouble(v));
+                vars.Add(new ParamVar(key, expr, v)); done.Add(key);
+            }
+            if (before == done.Count) { return false; }
+        }
+        return true;
+    }
+    public bool Matches(JsonValue dims) {
+        if (Rules.Count() == 0) { return true; }
+        JsonValue copy = JsonValue.Parse(dims.ToJson());
+        if (copy == null || !PlateLink.Evaluate(copy, Rules)) { return false; }
+        for (int i = 0; i < Rules.Count(); i = i + 1) {
+            string key = Rules.KeyAt(i);
+            if (Math.Abs(copy.Double(key,0.0) - dims.Double(key,0.0)) > 1e-7) { return false; }
+        }
+        return true;
+    }
+    public static void Write(List<PlateLink> links, JsonValue root) {
+        if (links.Count == 0) { return; }
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = 0; i < links.Count; i = i + 1) {
+            PlateLink link = links[i];
+            JsonValue row = JsonValue.NewObject(); JsonValue ids = JsonValue.NewArray();
+            for (int j = 0; j < link.Ids.Count; j = j + 1) { ids.Append(JsonValue.NewInt(link.Ids[j])); }
+            if (link.Grid.Rows != 2 || link.Grid.Columns != 2) {
+                row.PutInt("rows",link.Grid.Rows); row.PutInt("columns",link.Grid.Columns);
+            }
+            if (link.Grid.Axis != 0) { row.PutInt("slotAxis",link.Grid.Axis); }
+            if (link.Grid.Oblique()) { row.PutDouble("slotAngle",link.Grid.Angle); }
+            row.Put("ids",ids); row.Put("rules",link.Rules); rows.Append(row);
+        }
+        root.Put("plateLinks",rows);
+    }
+    static PlateLink ReadOne(Document doc, JsonValue row) {
+        if (row == null || !row.IsObject()) { return null; }
+        int nr = 2; int nc = 2; int axis = 0; int fields = row.Count();
+        if (row.Has("slotAxis")) {
+            JsonValue av = row.Get("slotAxis");
+            if (av == null || !av.IsNumber() || !int.TryParse(av.ToJson(),out axis) || (axis != 1 && axis != 2)) { return null; }
+            fields = fields - 1;
+        }
+        double angle = 0.0;
+        if (row.Has("slotAngle")) {
+            JsonValue degrees = row.Get("slotAngle"); angle = row.Double("slotAngle",0.0);
+            if (axis != 1 || degrees == null || !degrees.IsNumber() || !(angle > 0.0 && angle < 180.0) || angle == 90.0) { return null; }
+            fields = fields - 1;
+        }
+        if (fields != 2 && fields != 4) { return null; }
+        if (fields == 4) {
+            JsonValue r = row.Get("rows"); JsonValue c = row.Get("columns");
+            if (r == null || c == null || !r.IsNumber() || !c.IsNumber() || !int.TryParse(r.ToJson(),out nr)
+                || !int.TryParse(c.ToJson(),out nc) || !PlateGrid.Valid(nr,nc)) { return null; }
+        }
+        JsonValue ids = row.Get("ids"); JsonValue rules = row.Get("rules");
+        if (ids == null || !ids.IsArray() || ids.Count() != 1 + nr*nc || rules == null || !rules.IsObject() || rules.Count() > (axis == 0 ? 5 : 6)) { return null; }
+        PlateLink link = new PlateLink();
+        if (nr != 2 || nc != 2 || axis != 0) { link.Grid = new PlateGrid(nr,nc,axis,angle); }
+        for (int j = 0; j < ids.Count(); j = j + 1) {
+            JsonValue v = ids.At(j); int id = 0;
+            if (v == null || !v.IsNumber() || !int.TryParse(v.ToJson(),out id) || id <= 0 || link.Ids.IndexOf(id) >= 0) { return null; }
+            Entity e = doc.FindById(id);
+            if (e == null || (j == 0 && !(e is PolyEnt)) || (j > 0 && (axis == 0 ? !(e is CircleEnt) : !(e is PolyEnt)))) { return null; }
+            link.Ids.Add(id);
+        }
+        for (int j = 0; j < rules.Count(); j = j + 1) {
+            string key = rules.KeyAt(j); JsonValue v = rules.Get(key);
+            if ((axis == 0 && key == "length") || !PlateLink.Dimension(key) || link.Rules.Has(key) || v == null || !v.IsString()) { return null; }
+            string expr = rules.Str(key, "");
+            if (expr.Length == 0 || expr.Length > 96) { return null; }
+            link.Rules.PutStr(key,expr);
+        }
+        return link;
+    }
+    public static List<PlateLink> Read(Document doc, JsonValue root) {
+        List<PlateLink> links = new List<PlateLink>();
+        JsonValue rows = root.Get("plateLinks");
+        if (rows == null || !rows.IsArray()) { return links; }
+        Dictionary<int,int> uses = new Dictionary<int,int>();
+        for (int i = 0; i < rows.Count(); i = i + 1) {
+            PlateLink link = PlateLink.ReadOne(doc,rows.At(i));
+            if (link == null) { continue; }
+            for (int j = 0; j < link.Ids.Count; j = j + 1) {
+                int id = link.Ids[j];
+                if (uses.ContainsKey(id)) { uses[id] = 2; } else { uses.Add(id,1); }
+            }
+            links.Add(link);
+        }
+        // Ambiguous membership invalidates both records, regardless of order.
+        List<PlateLink> valid = new List<PlateLink>();
+        for (int i = 0; i < links.Count; i = i + 1) {
+            PlateLink link = links[i]; bool unique = true;
+            for (int j = 0; j < link.Ids.Count; j = j + 1) { if (uses[link.Ids[j]] != 1) { unique = false; } }
+            if (unique) { valid.Add(link); }
+        }
+        return valid;
+    }
+}

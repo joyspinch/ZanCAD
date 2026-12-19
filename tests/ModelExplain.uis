@@ -1,0 +1,30 @@
+redraw full
+wait 3500
+clickid AssistButton
+wait 345
+clickid RoundCheck
+wait 345
+clickid MoveSuggest
+wait 345
+clickid MoveWhy
+wait 345
+dump tree consent.json
+redraw full
+dump pixels consent.raw
+keydown 13 0
+keyup 13 0
+wait 360
+wait 1700
+dump tree reply.json
+clickid MoveStrategy
+wait 345
+clickid MoveWhy
+wait 345
+keydown 13 0
+keyup 13 0
+wait 360
+clickid MoveBack
+wait 345
+wait 1900
+dump tree late.json
+quit

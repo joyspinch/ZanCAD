@@ -1,0 +1,111 @@
+redraw full
+wait 4400
+redraw full
+clickid AssistButton
+wait 240
+clickid InspectButton
+wait 240
+clickid IssueNext
+wait 240
+clickid CopyCheck
+wait 240
+dump tree first.json
+clickid CopyCheck
+wait 240
+dump tree unchecked.json
+clickid CopyCheck
+wait 240
+clickid Finding1
+wait 240
+clickid CopyCheck
+wait 240
+clickid Finding2
+wait 240
+clickid CopyCheck
+wait 240
+dump tree three.json
+redraw full
+dump pixels three.raw
+clickid IssueNext
+wait 240
+dump tree protected.json
+clickid IssueNext
+wait 240
+dump tree skipped.json
+clickid IssueNext
+wait 240
+clickid CopyCheck
+wait 240
+dump tree four.json
+clickid CopyPreview
+wait 240
+dump tree preview.json
+redraw full
+dump pixels preview.raw
+clickid IssuePageNext
+wait 240
+dump tree page.json
+clickid Finding0
+wait 240
+dump tree focus.json
+clickid CopyBack
+wait 240
+dump tree back.json
+clickid CopyCheck
+wait 240
+dump tree reduced.json
+clickid CopyPreview
+wait 240
+dump tree smaller.json
+keydown 27 0
+keyup 27 0
+wait 260
+dump tree cancel.json
+clickid InspectButton
+wait 240
+clickid IssueNext
+wait 240
+clickid CopyCheck
+wait 240
+clickid IssueNext
+wait 240
+clickid CopyCheck
+wait 240
+clickid IssueNext
+wait 240
+clickid CopyCheck
+wait 240
+clickid IssuePageNext
+wait 240
+clickid Finding2
+wait 240
+clickid CopyCheck
+wait 240
+clickid CopyPreview
+wait 240
+dump tree ready.json
+clickid ConfirmRemoval
+wait 240
+dump tree applied.json
+clickid UndoButton
+wait 240
+dump tree undo.json
+clickid RedoButton
+wait 240
+dump tree redo.json
+clickid InspectButton
+wait 240
+dump tree review.json
+clickid IssueNext
+wait 240
+dump tree remaining.json
+clickid IssueNext
+wait 240
+dump tree unmarked.json
+clickid PlanCancel
+wait 240
+clickid CmdInput
+type autosavenow
+char 13
+wait 1100
+quit

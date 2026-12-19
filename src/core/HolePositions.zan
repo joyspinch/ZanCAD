@@ -1,0 +1,84 @@
+using System;
+
+// Nearby clearance loci propose centers only. Every proposal is tested against
+// the full active layer by RoundWeb, including geometry outside the selection.
+public class HolePositions {
+    public bool Available;
+    public List<P2> Centers = new List<P2>();
+    List<Prim> loci = new List<Prim>();
+    List<double> distances = new List<double>();
+    P2 origin;
+    double radius;
+    void Consider(Prim p) {
+        double d = origin.DistTo(p.Nearest(origin));
+        if (!(d <= radius+RoundWeb.Tolerance)) { return; }
+        int n = loci.Count;
+        if (n < 12) { loci.Add(p); distances.Add(d); }
+        else {
+            n = n-1;
+            if (d >= distances[n]) { return; }
+        }
+        while (n > 0 && d < distances[n-1]) {
+            loci[n] = loci[n-1]; distances[n] = distances[n-1]; n = n-1;
+        }
+        loci[n] = p; distances[n] = d;
+    }
+    void Outline(Prim p, double offset) {
+        // Endpoint circles cover corners, including concave transitions.
+        Consider(Prim.Arc(p.Start(),offset,0,360));
+        if (p.IsArc) {
+            Consider(Prim.Arc(p.C,p.R+offset,0,360));
+            double inner = Math.Abs(p.R-offset);
+            if (inner > RoundWeb.Tolerance) { Consider(Prim.Arc(p.C,inner,0,360)); }
+            return;
+        }
+        double k = offset/p.Length();
+        double x = (p.A.Y-p.B.Y)*k; double y = (p.B.X-p.A.X)*k;
+        Consider(Prim.Seg(p.A.Add(x,y),p.B.Add(x,y)));
+        Consider(Prim.Seg(p.A.Add(-x,-y),p.B.Add(-x,-y)));
+    }
+    bool Distinct(P2 p, double d) {
+        for (int i = 0; i < Centers.Count; i = i+1) {
+            P2 q = Centers[i];
+            double dot = (p.X-origin.X)*(q.X-origin.X)+(p.Y-origin.Y)*(q.Y-origin.Y);
+            if (dot > 0.866025404*d*origin.DistTo(q)) { return false; }
+        }
+        return true;
+    }
+    public void Find(RoundWeb scope, CircleEnt hole, double minimum, double shortfall) {
+        Centers.Clear(); loci.Clear(); distances.Clear(); origin = hole.C;
+        radius = Math.Max(hole.R*2.0,shortfall*4.0);
+        double offset = hole.R+minimum;
+        for (int i = 0; i < scope.Neighbors.Count; i = i+1) {
+            CircleEnt c = scope.Neighbors[i]; Consider(Prim.Arc(c.C,c.R+offset,0,360));
+        }
+        for (int i = 0; i < scope.Edges.Count; i = i+1) { Outline(scope.Edges[i],offset); }
+        List<P2> points = new List<P2>();
+        for (int i = 0; i < loci.Count; i = i+1) {
+            Prim a = loci[i]; points.Add(a.Nearest(origin));
+            for (int j = 0; j < i; j = j+1) { Kernel.Intersect(loci[j],a,false,false,points); }
+        }
+        for (int i = 0; i < 24; i = i+1) {
+            double angle = Geo.Rad(15.0*i);
+            Prim ray = Prim.Ray(origin,new P2(Math.Cos(angle),Math.Sin(angle)),false);
+            for (int j = 0; j < loci.Count; j = j+1) { Kernel.Intersect(ray,loci[j],false,false,points); }
+        }
+        // Stable ties favor exact intersections over angular samples. Test
+        // each center once at most, then discard directions close to a winner.
+        List<double> lengths = new List<double>();
+        for (int i = 0; i < points.Count; i = i+1) {
+            P2 p = points[i]; double d = p.DistTo(origin);
+            lengths.Add(d > RoundWeb.Tolerance && d <= radius+RoundWeb.Tolerance && Math.Abs(p.X) <= 1e9 && Math.Abs(p.Y) <= 1e9 ? d : 0.0);
+        }
+        while (Centers.Count < 4) {
+            int best = -1; double shortest = 1e300;
+            for (int i = 0; i < points.Count; i = i+1) {
+                double d = lengths[i];
+                if (d > 0.0 && d+1e-10 < shortest) { best = i; shortest = d; }
+            }
+            if (best < 0) { break; }
+            lengths[best] = 0.0; P2 point = points[best];
+            if (Distinct(point,shortest) && scope.Fits(point,hole.R,minimum)) { Centers.Add(point); }
+        }
+    }
+}

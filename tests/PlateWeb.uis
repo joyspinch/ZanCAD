@@ -1,0 +1,59 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 220
+clickid EditSelection
+wait 220
+clickid WebLimit
+type 27
+char 13
+wait 240
+dump tree worst.json
+clickid IssueNext
+wait 180
+dump tree pair.json
+clickid IssuePrev
+wait 180
+dump tree back.json
+clickid WebLimit
+keydown 65 1
+keyup 65 1
+type 0
+char 13
+wait 220
+dump tree invalid.json
+clickid WebLimit
+keydown 65 1
+keyup 65 1
+type 10.5
+clickid WebInspect
+wait 220
+dump tree equal.json
+clickid WebLimit
+keydown 65 1
+keyup 65 1
+type 27
+clickid WebInspect
+wait 220
+clickid PlateParameters
+wait 180
+clickid Param_w
+keydown 65 1
+keyup 65 1
+type 260
+wait 220
+dump tree advisory.json
+clickid PlateParameters
+wait 200
+clickid AssistPrompt
+type diameter 18
+char 13
+wait 240
+dump tree local.json
+clickid PlanCancel
+wait 200
+clickid EditSelection
+wait 200
+dump tree reset.json
+quit

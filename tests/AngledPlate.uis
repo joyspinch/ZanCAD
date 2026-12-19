@@ -1,0 +1,54 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 220
+clickid EditSelection
+wait 220
+clickid PlateParameters
+wait 220
+dump tree start.json
+clickid Param_angle
+keydown 65 1
+keyup 65 1
+type 45
+wait 220
+dump tree proposed.json
+clickid TemplateSave
+wait 220
+dump tree remembered.json
+clickid Param_angle
+keydown 65 1
+keyup 65 1
+type 361
+wait 220
+clickid TemplateSave
+wait 220
+dump tree invalid.json
+clickid ParamReset
+wait 220
+dump tree reset.json
+clickid TemplateLoad
+wait 220
+dump tree loaded.json
+clickid PlanApply
+wait 220
+dump tree applied.json
+clickid UndoButton
+wait 220
+dump tree undo.json
+clickid RedoButton
+wait 220
+dump tree redo.json
+clickid EditSelection
+wait 220
+clickid PlateDimensions
+wait 220
+dump tree labels.json
+clickid PlanApply
+wait 220
+clickid AssistClose
+wait 220
+clickid SaveButton
+wait 900
+quit

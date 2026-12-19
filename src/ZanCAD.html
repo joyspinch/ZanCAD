@@ -1,0 +1,335 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ZanCAD</title>
+<style>
+  body { margin: 0; padding: 0; display: flex; flex-direction: column; background: var(--window-bg); }
+  .fixed { flex-shrink: 0; }
+  .qat { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: var(--gap-small);
+         padding: var(--padding-tiny) var(--padding-medium); background: var(--bg-secondary); border-bottom: 1 var(--divider); }
+  .recent { width: 148px; flex-shrink: 0; }
+  .qlayer { width: 132px; flex-shrink: 0; }
+  .lang { width: 108px; flex-shrink: 0; }
+  .sep { width: 1px; height: var(--height-tiny); background: var(--divider); margin: 0 var(--space-xs); flex-shrink: 0; }
+  .spacer { flex-grow: 1; min-width: 0; }
+  .workspace { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .dock-pane { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); }
+  .dock-fill { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; }
+  .doc-tabs { flex-shrink: 0; min-height: 28px; background: var(--bg-tertiary); border-bottom: 1 var(--divider); }
+  .bedit-bar { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: var(--gap-small);
+               padding: var(--padding-tiny) var(--padding-medium); background: var(--accent-subtle); border-bottom: 1 var(--divider); }
+  .sheet-tabs { flex-shrink: 0; min-height: 28px; background: var(--bg-secondary); border-top: 1 var(--divider); }
+  .canvas-slot { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); }
+  .view { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; }
+  .pane { display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium);
+          flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; overflow: auto; }
+  .pane select { width: 100%; }
+  .pane-row { display: flex; flex-direction: row; align-items: center; gap: var(--gap-small); min-width: 0; }
+  .pane-row button { flex-grow: 1; flex-basis: 0; min-width: 0; }
+  .pane-row select { flex-grow: 1; flex-basis: 0; min-width: 0; }
+  .sec-title { margin-top: var(--space-xs); font-size: var(--font-size-small); font-weight: bold; color: var(--text-primary); }
+  .layer-list { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 120px; border: 1 var(--border-secondary); border-radius: var(--radius-small);
+                background: var(--bg-primary); }
+  .console-pane { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+                  background: var(--bg-tertiary); }
+  .console-slot { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .cmdrow { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: var(--gap-small);
+            padding: var(--padding-tiny) var(--padding-medium); background: var(--bg-secondary); border-top: 1 var(--divider); }
+  .chipbar { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: var(--gap-small);
+             min-width: 0; overflow: hidden; }
+  .cmd { flex-grow: 1; min-width: 0; }
+  .statusbar { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: var(--gap-small);
+               padding: var(--padding-tiny) var(--padding-medium); background: var(--bg-secondary); border-top: 1 var(--divider); }
+  .coords { width: 168px; flex-shrink: 0; }
+</style>
+</head>
+<body data-zan-design id="ZanCAD" data-win-title="ZanCAD" data-win-w="1360" data-win-h="860" data-win-center="true">
+  <div class="qat">
+    <button id="NewButton" class="small ghost" icon="cad-new" data-arg="new" @click="OnFile" tip="New">New</button>
+    <button id="OpenButton" class="small ghost" icon="cad-open" @click="OnBrowseOpen" tip="Open">Open</button>
+    <button id="SaveButton" class="small primary" icon="cad-save" @click="OnSave" tip="Save">Save</button>
+    <button id="SaveAsButton" class="small ghost" icon="cad-save-as" @click="OnBrowseSave" tip="Save As"></button>
+    <select id="RecentSelect" class="small recent"></select>
+    <div class="sep"></div>
+    <button id="UndoButton" class="small ghost" icon="cad-undo" @click="OnUndo" tip="Undo"></button>
+    <button id="RedoButton" class="small ghost" icon="cad-redo" @click="OnRedo" tip="Redo"></button>
+    <button id="ZoomButton" class="small ghost" icon="cad-zoom-extents" @click="OnZoomExtents" tip="Zoom extents"></button>
+    <div class="sep"></div>
+    <button id="DxfButton" class="small ghost" icon="cad-export-dxf" data-arg="dxf" @click="OnFile" tip="Export DXF"></button>
+    <button id="SvgButton" class="small ghost" icon="cad-export-svg" data-arg="svg" @click="OnFile" tip="Export SVG"></button>
+    <div class="sep"></div>
+    <select id="QuickLayerSelect" class="small qlayer"></select>
+    <div class="spacer"></div>
+    <select id="LangSelect" class="small lang"></select>
+    <button id="SkinToggleButton" class="small ghost" icon="cad-theme" @click="OnToggleSkin" tip="Switch theme"></button>
+    <button id="AboutButton" class="small ghost" icon="cad-about" @click="OnAbout" tip="About"></button>
+  </div>
+
+  <ribbon id="MainRibbon" class="fixed"></ribbon>
+
+  <div id="WorkspaceHost" class="workspace">
+    <div id="PaneViewport" class="dock-pane">
+      <tabs id="DocTabs" class="small card doc-tabs"></tabs>
+      <div id="BeditBanner" class="bedit-bar" style="display:none;">
+        <label id="BeditLabel" class="small primary">Block editor</label>
+        <div class="spacer"></div>
+        <button id="BeditSaveBtn" class="tiny primary" @click="OnBeditSave">Save block</button>
+        <button id="BeditCloseBtn" class="tiny" @click="OnBeditClose">Close block</button>
+      </div>
+      <div id="CanvasSlot" class="canvas-slot"></div>
+      <tabs id="SheetTabs" class="small line sheet-tabs"></tabs>
+    </div>
+
+    <div id="PaneOutline" class="dock-pane">
+      <treeview id="OutlineTree" class="dock-fill"></treeview>
+    </div>
+
+    <div id="PaneProps" class="dock-pane"></div>
+
+    <div id="PaneLayers" class="pane">
+      <label id="CurrentLayerLabel" class="small secondary">Current layer</label>
+      <select id="LayerSelect" class="small"></select>
+      <div class="pane-row">
+        <button id="AddLayerButton" class="small" icon="cad-layer" @click="OnAddLayer">New layer</button>
+        <button id="ToLayerButton" class="small" icon="cad-to-layer" @click="OnMoveToLayer">Assign</button>
+      </div>
+      <div class="pane-row">
+        <button id="LayerVisButton" class="small" icon="cad-eye" @click="OnToggleLayerVisible">Hide</button>
+        <button id="LayerFreezeButton" class="small" icon="cad-eye" @click="OnToggleLayerFreeze">Freeze</button>
+        <button id="LayerLockButton" class="small" icon="cad-lock" @click="OnToggleLayerLock">Lock</button>
+        <button id="LayerPlotButton" class="small" icon="cad-noplot" @click="OnToggleLayerPlot">Plot</button>
+      </div>
+      <div class="pane-row">
+        <button id="RenameLayerButton" class="small" icon="cad-rename" @click="OnRenameLayer">Rename</button>
+        <button id="DeleteLayerButton" class="small" icon="cad-delete" @click="OnDeleteLayer">Delete</button>
+        <button id="PurgeButton" class="small" icon="cad-purge" @click="OnPurge">Purge</button>
+      </div>
+      <label id="LayerColorLabel" class="small secondary">Layer color</label>
+      <div class="pane-row">
+        <select id="LayerColorSelect" class="small"></select>
+        <button id="LayerColorPickButton" class="small" style="flex-grow:0;flex-shrink:0;" icon="cad-color" @click="OnOpenLayerColorModal">Color...</button>
+      </div>
+      <label id="LayerListHeading" class="sec-title">All Layers</label>
+      <input id="LayerFilterInput" class="small">
+      <listview id="LayerList" class="layer-list"></listview>
+    </div>
+
+    <div id="PanePlot" class="pane">
+      <label id="SheetLabel" class="small secondary">Sheet</label>
+      <select id="SheetSelect" class="small"></select>
+      <label id="PaperLabel" class="small secondary">Paper & Orientation</label>
+      <div class="pane-row">
+        <select id="PaperSelect" class="small"></select>
+        <select id="OrientSelect" class="small"></select>
+      </div>
+      <label id="ScaleStyleLabel" class="small secondary">Scale & Style</label>
+      <div class="pane-row">
+        <select id="ScaleSelect" class="small"></select>
+        <select id="StyleSelect" class="small"></select>
+      </div>
+      <label id="PlotAreaLabel" class="small secondary">Plot area</label>
+      <div class="pane-row">
+        <select id="PlotAreaSelect" class="small"></select>
+        <button id="PlotWinButton" class="small" icon="cad-zoom-win" @click="OnPlotWindow">Pick window</button>
+      </div>
+      <div class="pane-row">
+        <button id="PreviewButton" class="small" icon="cad-preview" @click="OnPlotPreview">Preview</button>
+        <button id="PrintButton" class="small" icon="cad-print" @click="OnPrint">Print</button>
+      </div>
+      <div class="pane-row">
+        <button id="PdfButton" class="small primary" icon="cad-pdf" @click="OnPdf">PDF</button>
+        <button id="PdfAllButton" class="small" @click="OnPdfAll">PDF (all sheets)</button>
+      </div>
+    </div>
+
+    <div id="PaneCommands" class="pane">
+      <label id="HelpHeading" class="sec-title">Commands</label>
+      <input id="CmdSearchInput" class="small">
+      <listview id="CmdList" class="layer-list"></listview>
+      <label id="HelpText" class="small secondary" data-wrap="true"></label>
+    </div>
+
+    <div id="PaneConsole" class="console-pane">
+      <div id="ConsoleSlot" class="console-slot"></div>
+    </div>
+  </div>
+  <div id="AssistPanel" class="fixed" style="display:none;">
+    <div class="cmdrow" id="RoundRow" style="display:none;">
+      <label id="RoundTitle" class="small secondary">Hole spacing</label>
+      <label id="RoundLabel" class="small">Minimum web</label>
+      <input id="RoundLimit" class="small" style="width:104px;flex-shrink:0;">
+      <button id="RoundRun" class="small" data-arg="roundcheck" @click="OnAssist">Recheck</button>
+      <label id="RoundStats" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;"></label>
+      <button id="MoveSuggest" class="small" style="display:none;" data-arg="movesuggest" @click="OnAssist">Suggest moves</button>
+      <button id="MoveRemove" class="small" style="display:none;" data-arg="moveremove" @click="OnAssist">Remove move</button>
+      <button id="MoveClear" class="small" style="display:none;" data-arg="moveclear" @click="OnAssist">Clear group</button>
+      <button id="MoveGroup" class="small" style="display:none;" data-arg="movegroup" @click="OnAssist">Preview group</button>
+      <button id="MoveConfirm" class="small primary" style="display:none;" data-arg="moveconfirm" @click="OnAssist">Confirm move</button>
+      <button id="RoundBack" class="small" data-arg="cancel" @click="OnAssist">Back to assistant</button>
+    </div>
+    <div class="cmdrow" id="AssistCommands">
+      <label id="GapLabel" class="small secondary">Gap limit</label>
+      <input id="GapLimit" class="small" style="width:74px;flex-shrink:0;">
+      <button id="HealthCheck" class="small" style="display:none;" data-arg="healthcheck" @click="OnAssist">Drawing health</button>
+      <button id="InspectButton" class="small" data-arg="review" @click="OnAssist">Inspect</button>
+      <button id="ContactInspect" class="small" style="display:none;" data-arg="contacts" @click="OnAssist">Check contacts</button>
+      <button id="RoundCheck" class="small" data-arg="roundcheck" @click="OnAssist">Hole spacing</button>
+      <div class="sep"></div>
+      <label id="WebLabel" class="small secondary" style="display:none;">Minimum web</label>
+      <input id="WebLimit" class="small" style="display:none;">
+      <button id="WebInspect" class="small" style="display:none;" data-arg="web" @click="OnAssist">Check web</button>
+      <button id="EditSelection" class="small" data-arg="edit" @click="OnAssist">Edit selection</button>
+      <input id="AssistPrompt" class="small cmd">
+      <button id="LocalPlan" class="small" data-arg="preview" @click="OnAssist">Local preview</button>
+      <button id="ModelPlan" class="small" data-arg="model" @click="OnAssist">AI preview</button>
+      <button id="AssistClose" class="small ghost" data-arg="close" @click="OnAssist">Close</button>
+    </div>
+    <div class="cmdrow" id="PlateFields" style="display:none;">
+      <label class="small secondary" id="ParamLabel_w">Width</label>
+      <input id="Param_w" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <label class="small secondary" id="ParamLabel_h">Height</label>
+      <input id="Param_h" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <button id="BoreType" class="small" data-arg="bore" @click="OnAssist">Round hole</button>
+      <label class="small secondary" id="ParamLabel_angle">Slot angle</label>
+      <input id="Param_angle" class="small" style="width:72px;flex-shrink:0;">
+      <label class="small secondary" id="ParamLabel_length">Slot length</label>
+      <input id="Param_length" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <label class="small secondary" id="ParamLabel_diameter">Hole Ø</label>
+      <input id="Param_diameter" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <label class="small secondary" id="ParamLabel_margin">Margin</label>
+      <input id="Param_margin" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <label class="small secondary" id="ParamLabel_corner">Corner R</label>
+      <input id="Param_corner" class="small" style="flex-grow:1;flex-basis:0;min-width:0;">
+      <label class="small secondary" id="ParamLabel_rows">Rows</label>
+      <input id="Param_rows" class="small" style="width:52px;flex-shrink:0;">
+      <label class="small secondary" id="ParamLabel_columns">Columns</label>
+      <input id="Param_columns" class="small" style="width:52px;flex-shrink:0;">
+    </div>
+    <div class="cmdrow" id="LibraryRow" style="display:none;">
+      <input id="LibrarySearch" class="small" style="width:142px;flex-shrink:0;">
+      <button id="LibraryPrev" class="small" data-arg="libprev" @click="OnAssist">‹</button>
+      <label id="LibraryIndex" class="small secondary"></label>
+      <button id="LibraryNext" class="small" data-arg="libnext" @click="OnAssist">›</button>
+      <input id="LibraryName" class="small" style="flex-grow:1;flex-basis:0;min-width:120px;">
+      <button id="LibraryLoad" class="small" data-arg="libload" @click="OnAssist">Load preset</button>
+      <button id="LibraryPrevious" class="small" data-arg="libprevious" @click="OnAssist">Prior version</button>
+      <button id="LibraryFavorite" class="small" data-arg="libstar" @click="OnAssist">Favorite</button>
+      <button id="LibrarySave" class="small" data-arg="libsave" @click="OnAssist">Save preset</button>
+      <button id="LibraryDelete" class="small ghost" data-arg="libdelete" @click="OnAssist">Remove preset</button>
+      <label id="LibraryNote" class="small secondary" style="flex-grow:2;flex-basis:0;min-width:0;overflow:hidden;"></label>
+    </div>
+    <div class="cmdrow" id="BatchFields" style="display:none;">
+      <label class="small secondary" id="BatchLabelLayer">Layer</label>
+      <select id="BatchLayer" class="small" style="flex-grow:1;flex-basis:0;min-width:64px;"></select>
+      <label class="small secondary" id="BatchLabelColor">Color</label>
+      <select id="BatchColor" class="small" style="flex-grow:1;flex-basis:0;min-width:64px;"></select>
+      <label class="small secondary" id="BatchLabelPattern">Linetype</label>
+      <select id="BatchPattern" class="small" style="flex-grow:1;flex-basis:0;min-width:64px;"></select>
+      <label class="small secondary" id="BatchLabelWeight">Lineweight</label>
+      <select id="BatchWeight" class="small" style="flex-grow:1;flex-basis:0;min-width:64px;"></select>
+      <button id="BatchCenter" class="small" data-arg="batchcenter" @click="OnAssist">Center lines</button>
+      <button id="BatchByLayer" class="small" data-arg="batchlayer" @click="OnAssist">ByLayer</button>
+      <button id="BatchReset" class="small" data-arg="batchreset" @click="OnAssist">Reset</button>
+    </div>
+    <div class="cmdrow" id="StepFields" style="display:none;">
+      <button id="StepPrev" class="small" data-arg="stepprev" @click="OnAssist">‹</button>
+      <button id="StepNext" class="small" data-arg="stepnext" @click="OnAssist">›</button>
+      <label id="StepInfo" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;"></label>
+      <button id="StepToggle" class="small" data-arg="steptoggle" @click="OnAssist">Exclude step</button>
+      <button id="StepOnly" class="small" data-arg="steponly" @click="OnAssist">Only this step</button>
+      <button id="StepAll" class="small" data-arg="stepall" @click="OnAssist">Include all</button>
+    </div>
+    <div class="cmdrow" id="RiskRow" style="display:none;">
+      <label id="RiskLabel" class="small secondary">Minimum clearance</label>
+      <input id="RiskLimit" class="small" style="width:82px;flex-shrink:0;">
+      <label id="RiskInfo" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;"></label>
+      <button id="RiskLocate" class="small" data-arg="risklocate" @click="OnAssist">Locate</button>
+      <button id="RiskNext" class="small" data-arg="risknext" @click="OnAssist">Next risk</button>
+    </div>
+    <div class="cmdrow" id="IssueList" style="display:none;">
+      <button id="IssuePagePrev" class="small" data-arg="pageprev" @click="OnAssist">‹</button>
+      <label id="IssuePage" class="small secondary"></label>
+      <button id="IssuePageNext" class="small" data-arg="pagenext" @click="OnAssist">›</button>
+      <button id="Finding0" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;" data-arg="finding0" @click="OnAssist"></button>
+      <button id="Finding1" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;" data-arg="finding1" @click="OnAssist"></button>
+      <button id="Finding2" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;" data-arg="finding2" @click="OnAssist"></button>
+    </div>
+    <div class="cmdrow">
+      <label id="AssistResult" class="small" style="flex-grow:1;flex-basis:0;min-width:0;overflow:hidden;"></label>
+      <button id="BatchCompare" class="small" style="display:none;" data-arg="batchcompare" @click="OnAssist">Show original</button>
+      <button id="BatchStart" class="small" data-arg="batch" @click="OnAssist">Batch properties</button>
+      <button id="IssueListToggle" class="small" style="display:none;" data-arg="issues" @click="OnAssist">Findings</button>
+      <button id="LibraryToggle" class="small" style="display:none;" data-arg="library" @click="OnAssist">Template library</button>
+      <button id="TemplateSave" class="small" style="display:none;" data-arg="remember" @click="OnAssist">Remember template</button>
+      <button id="TemplateLoad" class="small" style="display:none;" data-arg="recall" @click="OnAssist">Load template</button>
+      <button id="ParamReset" class="small" style="display:none;" data-arg="restore" @click="OnAssist">Restore values</button>
+      <button id="IssuePrev" class="small" data-arg="prev" @click="OnAssist">Locate previous</button>
+      <button id="IssueNext" class="small" data-arg="next" @click="OnAssist">Locate next</button>
+      <button id="MoveFirst" class="small" style="display:none;" data-arg="movefirst" @click="OnAssist"></button>
+      <button id="MoveSecond" class="small" style="display:none;" data-arg="movesecond" @click="OnAssist"></button>
+      <button id="MoveSearch" class="small" style="display:none;" data-arg="movesearch" @click="OnAssist"></button>
+      <button id="MovePrev" class="small" style="display:none;" data-arg="moveprev" @click="OnAssist">Previous option</button>
+      <button id="MoveNext" class="small" style="display:none;" data-arg="movenext" @click="OnAssist">Next option</button>
+      <button id="MoveAdd" class="small" style="display:none;" data-arg="moveadd" @click="OnAssist">Add to group</button>
+      <button id="MoveCompare" class="small" style="display:none;" data-arg="movecompare" @click="OnAssist">Show original</button>
+      <button id="MoveStrategy" class="small" style="display:none;" data-arg="movestrategy" @click="OnAssist">Try</button>
+      <button id="MoveAdopt" class="small" style="display:none;" data-arg="moveadopt" @click="OnAssist">Edit group</button>
+      <button id="MoveWhy" class="small" style="display:none;" data-arg="movewhy" @click="OnAssist">Review moves</button>
+      <button id="MoveBack" class="small" style="display:none;" data-arg="moveback" @click="OnAssist">Back to finding</button>
+      <button id="IssueBridge" class="small" data-arg="bridge" @click="OnAssist">Preview bridge</button>
+      <button id="IssueRemove" class="small" style="display:none;" data-arg="remove" @click="OnAssist">Preview removal</button>
+      <button id="CopyCheck" class="small" style="display:none;" data-arg="copycheck" @click="OnAssist"></button>
+      <button id="CopyPreview" class="small" style="display:none;" data-arg="copypreview" @click="OnAssist"></button>
+      <button id="CopyBack" class="small" style="display:none;" data-arg="copyback" @click="OnAssist"></button>
+      <button id="PlateParameters" class="small" style="display:none;" data-arg="parameters" @click="OnAssist">Parameters &amp; grid</button>
+      <button id="PlateDimensions" class="small" style="display:none;" data-arg="dimensions" @click="OnAssist">Add dimensions</button>
+      <button id="PitchChain" class="small" style="display:none;" data-arg="chain" @click="OnAssist">Pitch chain</button>
+      <button id="PitchBaseline" class="small" style="display:none;" data-arg="baseline" @click="OnAssist">Pitch baseline</button>
+      <button id="PlateBinding" class="small" style="display:none;" data-arg="binding" @click="OnAssist">Link plate</button>
+      <button id="PlanApply" class="small primary" data-arg="apply" @click="OnAssist">Apply</button>
+      <button id="ConfirmRemoval" class="small" style="display:none;" data-arg="confirmremove" @click="OnAssist">Confirm removal</button>
+      <button id="PlanCancel" class="small" data-arg="cancel" @click="OnAssist">Cancel</button>
+    </div>
+  </div>
+  <div id="CommandStrip" class="fixed" style="display:flex;flex-direction:column;">
+      <div class="cmdrow">
+        <label id="PromptLabel" class="small primary"></label>
+        <input id="CmdInput" class="small cmd" style="min-width:112px;">
+        <div id="CmdChipBar" class="chipbar" style="display:none;">
+          <label id="CmdChipTitle" class="tiny secondary"></label>
+          <button id="CmdChip0" class="tiny" data-arg="0" @click="OnCmdChip"></button>
+          <button id="CmdChip1" class="tiny" data-arg="1" @click="OnCmdChip"></button>
+          <button id="CmdChip2" class="tiny" data-arg="2" @click="OnCmdChip"></button>
+          <button id="CmdChip3" class="tiny" data-arg="3" @click="OnCmdChip"></button>
+          <button id="CmdChip4" class="tiny" data-arg="4" @click="OnCmdChip"></button>
+          <button id="CmdChip5" class="tiny" data-arg="5" @click="OnCmdChip"></button>
+          <button id="CmdChip6" class="tiny" data-arg="6" @click="OnCmdChip"></button>
+        </div>
+        <label id="CmdFeedback" class="small secondary" style="max-width:260px;overflow:hidden;"></label>
+        <button id="AssistButton" class="small" data-arg="toggle" @click="OnAssist">Design assistant</button>
+        <button id="HistoryButton" class="small ghost" data-arg="console" @click="OnWorkspace">History</button>
+        <button id="PropsButton" class="small ghost" data-arg="properties" @click="OnWorkspace">Properties</button>
+        <button id="FocusButton" class="small ghost" data-arg="focus" @click="OnWorkspace" tip="Ctrl+0">Focus</button>
+      </div>
+  </div>
+
+  <div class="statusbar">
+    <label id="CoordLabel" class="small coords">0, 0</label>
+    <button id="SpaceToggle" class="tiny" @click="OnSpaceToggle" tip="Model / Paper Space">MODEL</button>
+    <button id="View3DToggle" class="tiny" @click="OnView3DToggle" tip="2D / 3D Viewport">2D</button>
+    <button id="AnnoScaleBtn" class="tiny" @click="OnCycleAnnoScale" tip="Annotative Scale">1:1</button>
+    <button id="UcsToggle" class="tiny" @click="OnUcsButton" tip="UCS">WCS</button>
+    <button id="GridToggle" class="tiny" data-arg="grid" @click="OnToggle">GRID</button>
+    <button id="SnapToggle" class="tiny" data-arg="snap" @click="OnToggle">SNAP</button>
+    <button id="OrthoToggle" class="tiny" data-arg="ortho" @click="OnToggle">ORTHO</button>
+    <button id="OsnapToggle" class="tiny" data-arg="osnap" @click="OnToggle">OSNAP</button>
+    <button id="PolarToggle" class="tiny" data-arg="polar" @click="OnToggle">POLAR</button>
+    <button id="LwtToggle" class="tiny" data-arg="lwt" @click="OnToggle">LWT</button>
+    <button id="DynToggle" class="tiny" data-arg="dyn" @click="OnToggle">DYN</button>
+    <label id="ToolLabel" class="small secondary"></label>
+    <div class="spacer"></div>
+    <label id="StatusLabel" class="small secondary"></label>
+  </div>
+</body>
+</html>

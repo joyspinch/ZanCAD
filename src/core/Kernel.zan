@@ -1,0 +1,357 @@
+using System;
+
+// 几何原语：线段或圆弧（整圆是 Sweep=360 的圆弧）。修剪、延伸、偏移、捕捉都在原语层计算。
+// 参数化：线段 t∈[0,1] 从 A 到 B；圆弧 t∈[0,1] 从 A0 逆时针扫过 Sweep 度。
+public class Prim {
+    public bool IsArc;
+    public int InfMode; // 0 = 有限线段/弧；1 = 射线（t>=0）；2 = 无限构造线
+    public P2 A;
+    public P2 B;
+    public P2 C;
+    public double R;
+    public double A0;
+    public double Sweep;
+    public bool Rev;   // 圆弧沿参数方向是顺时针（内部仍按逆时针存 A0/Sweep）
+
+    public static Prim Seg(P2 a, P2 b) {
+        Prim p = new Prim();
+        p.IsArc = false;
+        p.InfMode = 0;
+        p.A = a.Copy();
+        p.B = b.Copy();
+        return p;
+    }
+
+    public static Prim Ray(P2 a, P2 dir, bool isXline) {
+        Prim p = new Prim();
+        p.IsArc = false;
+        p.InfMode = isXline ? 2 : 1;
+        p.A = a.Copy();
+        p.B = a.Add(dir.X, dir.Y);
+        return p;
+    }
+
+    public static Prim Arc(P2 c, double r, double a0, double sweep) {
+        Prim p = new Prim();
+        p.IsArc = true;
+        p.C = c.Copy();
+        p.R = r;
+        p.A0 = Geo.NormDeg(a0);
+        p.Sweep = sweep;
+        return p;
+    }
+
+    public bool IsFullCircle() { return IsArc && Sweep >= 360.0 - 1e-9; }
+
+    public P2 PointAt(double t) {
+        if (!IsArc) { return new P2(A.X + (B.X - A.X) * t, A.Y + (B.Y - A.Y) * t); }
+        double raw = Rev ? 1.0 - t : t;
+        double a = Geo.Rad(A0 + Sweep * raw);
+        return new P2(C.X + R * Math.Cos(a), C.Y + R * Math.Sin(a));
+    }
+
+    public P2 Start() { return PointAt(0.0); }
+    public P2 End() { return PointAt(1.0); }
+
+    public double Length() {
+        if (!IsArc) { return A.DistTo(B); }
+        return Geo.Rad(Sweep) * R;
+    }
+
+    // 点 p 在原语上的参数（线段：在无限直线上的投影参数，可超出 [0,1]；
+    // 圆弧：从 A0 逆时针到 p 方向的角度 / Sweep，取值 [0, 360/Sweep)）。
+    public double ParamOf(P2 p) {
+        if (!IsArc) {
+            double vx = B.X - A.X;
+            double vy = B.Y - A.Y;
+            double len2 = vx * vx + vy * vy;
+            if (len2 < 1e-24) { return 0.0; }
+            return ((p.X - A.X) * vx + (p.Y - A.Y) * vy) / len2;
+        }
+        double ang = Geo.Deg(Math.Atan2(p.Y - C.Y, p.X - C.X));
+        double rel = Geo.NormDeg(ang - A0);
+        if (Sweep <= 1e-12) { return 0.0; }
+        double raw = rel / Sweep;
+        return Rev ? 1.0 - raw : raw;
+    }
+
+    // 参数是否落在原语范围内（含端点，eps 为参数容差）。
+    public bool Contains(double t, double eps) {
+        if (InfMode == 2) { return true; }
+        if (InfMode == 1) { return t >= -eps; }
+        if (IsFullCircle()) { return true; }
+        if (!IsArc) { return t >= -eps && t <= 1.0 + eps; }
+        double raw = Rev ? 1.0 - t : t;
+        if (raw >= -eps && raw <= 1.0 + eps) { return true; }
+        // 刚好在起点之前一点点：角度绕回 360
+        return (360.0 / Sweep - raw) <= eps;
+    }
+
+    // 原语上离 p 最近的点。
+    public P2 Nearest(P2 p) {
+        if (!IsArc) {
+            double t = ParamOf(p);
+            if (InfMode == 0) {
+                if (t < 0.0) { t = 0.0; }
+                if (t > 1.0) { t = 1.0; }
+            } else if (InfMode == 1 && t < 0.0) {
+                t = 0.0;
+            }
+            return PointAt(t);
+        }
+        double d = p.DistTo(C);
+        if (d < 1e-12) { return Start(); }
+        P2 onCircle = new P2(C.X + (p.X - C.X) / d * R, C.Y + (p.Y - C.Y) / d * R);
+        if (Contains(ParamOf(onCircle), 1e-9)) { return onCircle; }
+        P2 s = Start();
+        P2 e = End();
+        return p.DistTo(s) <= p.DistTo(e) ? s : e;
+    }
+
+    public double DistTo(P2 p) { return p.DistTo(Nearest(p)); }
+
+    // 圆弧上参数 t 处的切线方向（单位向量，沿参数增加方向）。
+    public P2 TangentAt(double t) {
+        if (!IsArc) {
+            double len = A.DistTo(B);
+            if (len < 1e-12) { return new P2(1.0, 0.0); }
+            return new P2((B.X - A.X) / len, (B.Y - A.Y) / len);
+        }
+        double raw = Rev ? 1.0 - t : t;
+        double a = Geo.Rad(A0 + Sweep * raw);
+        if (Rev) { return new P2(Math.Sin(a), -Math.Cos(a)); }
+        return new P2(-Math.Sin(a), Math.Cos(a));
+    }
+}
+
+// 几何内核：原语提取、求交、垂足、切点。
+public class Kernel {
+    public const double Eps = 1e-9;
+
+    // 图元的原语。文字与标注不参与修剪/延伸/求交。
+    public static List<Prim> PrimsOf(Entity e) {
+        List<Prim> outp = new List<Prim>();
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            outp.Add(Prim.Seg(l.A, l.B));
+        } else if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            outp.Add(Prim.Arc(c.C, c.R, 0.0, 360.0));
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            outp.Add(Prim.Arc(a.C, a.R, a.A0, a.Sweep()));
+        } else if (e is InsertEnt) {
+            // 块里的几何也可以作为捕捉与修剪边界
+            List<Entity> w = ((InsertEnt)e).World();
+            for (int i = 0; i < w.Count && outp.Count < 5000; i = i + 1) {
+                List<Prim> sub = Kernel.PrimsOf(w[i]);
+                for (int k = 0; k < sub.Count; k = k + 1) { outp.Add(sub[k]); }
+            }
+        } else if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            for (int i = 0; i + 1 < p.Pts.Count; i = i + 1) { outp.Add(Kernel.BulgePrim(p.Pts[i], p.Pts[i + 1], p.BulgeAt(i))); }
+            if (p.Closed && (p.Pts.Count > 2 || (p.Pts.Count == 2 && p.HasArcs()))) {
+                outp.Add(Kernel.BulgePrim(p.Pts[p.Pts.Count - 1], p.Pts[0], p.BulgeAt(p.Pts.Count - 1)));
+            }
+        } else if (e is XlineEnt) {
+            XlineEnt xl = (XlineEnt)e;
+            outp.Add(Prim.Ray(xl.P, xl.Dir, !xl.IsRay));
+        } else if (e is EllipseEnt) {
+            List<P2> pts = ((EllipseEnt)e).SamplePoints(0.0);
+            for (int i = 0; i + 1 < pts.Count; i = i + 1) {
+                if (pts[i].DistTo(pts[i + 1]) > 1e-12) { outp.Add(Prim.Seg(pts[i], pts[i + 1])); }
+            }
+        } else if (e is SplineEnt) {
+            List<P2> pts = ((SplineEnt)e).SamplePoints(0.0);
+            for (int i = 0; i + 1 < pts.Count; i = i + 1) {
+                if (pts[i].DistTo(pts[i + 1]) > 1e-12) { outp.Add(Prim.Seg(pts[i], pts[i + 1])); }
+            }
+        }
+        return outp;
+    }
+
+    // 凸度段 → 原语。b>0 逆时针弧，b<0 顺时针弧（Rev），0 直线。
+    public static Prim BulgePrim(P2 a, P2 b, double bulge) {
+        double c = a.DistTo(b);
+        if (Math.Abs(bulge) < 1e-12 || c < 1e-12) { return Prim.Seg(a, b); }
+        double s = c / 2.0;
+        double h = s * (1.0 - bulge * bulge) / (2.0 * bulge);
+        double nx = -(b.Y - a.Y) / c;
+        double ny = (b.X - a.X) / c;
+        P2 ctr = new P2((a.X + b.X) / 2.0 + nx * h, (a.Y + b.Y) / 2.0 + ny * h);
+        double r = a.DistTo(ctr);
+        double sweep = Geo.Deg(4.0 * Math.Atan(Math.Abs(bulge)));
+        if (bulge > 0.0) {
+            return Prim.Arc(ctr, r, Geo.Deg(Math.Atan2(a.Y - ctr.Y, a.X - ctr.X)), sweep);
+        }
+        Prim p = Prim.Arc(ctr, r, Geo.Deg(Math.Atan2(b.Y - ctr.Y, b.X - ctr.X)), sweep);
+        p.Rev = true;
+        return p;
+    }
+
+    // 原语的精确包围盒：端点 + 落在弧内的象限点。
+    public static void AddBounds(Prim q, BBox b) {
+        b.AddPoint(q.Start());
+        b.AddPoint(q.End());
+        if (!q.IsArc) { return; }
+        for (int k = 0; k < 4; k = k + 1) {
+            double a = (double)k * 90.0;
+            if (q.IsFullCircle() || Geo.AngleInArc(a, q.A0, q.A0 + q.Sweep)) {
+                double r = Geo.Rad(a);
+                b.AddXY(q.C.X + q.R * Math.Cos(r), q.C.Y + q.R * Math.Sin(r));
+            }
+        }
+    }
+
+    // 圆弧原语上从参数 ta 到 tb 这一段对应的凸度（沿参数方向）。
+    public static double SubBulge(Prim q, double ta, double tb) {
+        if (!q.IsArc) { return 0.0; }
+        double quarter = Geo.Rad(q.Sweep) * (tb - ta) / 4.0;
+        double b = Math.Tan(quarter);
+        return q.Rev ? -b : b;
+    }
+
+    // 原语离散成点追加到 outp（includeStart=false 时跳过起点，便于首尾相接）。
+    public static void Tessellate(Prim q, double tol, List<P2> outp, bool includeStart) {
+        if (!q.IsArc) {
+            if (includeStart) { outp.Add(q.A); }
+            outp.Add(q.B);
+            return;
+        }
+        int n = 0;
+        if (tol > 0.0 && q.R > tol) {
+            double step = 2.0 * Math.Acos(1.0 - tol / q.R);
+            n = (int)Math.Ceiling(Geo.Rad(q.Sweep) / step);
+        } else {
+            n = (int)Math.Ceiling(q.Sweep / 4.0);
+        }
+        int minN = (int)Math.Ceiling(q.Sweep / 30.0);
+        if (n < minN) { n = minN; }
+        if (n < 2) { n = 2; }
+        if (n > 720) { n = 720; }
+        for (int i = includeStart ? 0 : 1; i <= n; i = i + 1) { outp.Add(q.PointAt((double)i / (double)n)); }
+    }
+
+    // 两原语的交点。extP/extQ=true 时把该原语当作无限直线 / 整圆。
+    public static void Intersect(Prim p, Prim q, bool extP, bool extQ, List<P2> outp) {
+        List<P2> raw = new List<P2>();
+        if (!p.IsArc && !q.IsArc) {
+            Kernel.LineLine(p.A, p.B, q.A, q.B, raw);
+        } else if (!p.IsArc && q.IsArc) {
+            Kernel.LineCircle(p.A, p.B, q.C, q.R, raw);
+        } else if (p.IsArc && !q.IsArc) {
+            Kernel.LineCircle(q.A, q.B, p.C, p.R, raw);
+        } else {
+            Kernel.CircleCircle(p.C, p.R, q.C, q.R, raw);
+        }
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            P2 x = raw[i];
+            if (!extP && !Kernel.OnPrim(p, x)) { continue; }
+            if (!extQ && !Kernel.OnPrim(q, x)) { continue; }
+            outp.Add(x);
+        }
+    }
+
+    // A polyline vertex belongs to both incident segments. Only offer an
+    // intersection when at least one segment meets the other in its interior.
+    public static bool InsideSegment(Prim p, P2 x) {
+        if (!p.IsArc) { return x.DistTo(p.A) > 1e-6 && x.DistTo(p.B) > 1e-6 && p.ParamOf(x) > 0.0 && p.ParamOf(x) < 1.0; }
+        double t = p.ParamOf(x);
+        return t > 0.0 && t < 1.0 && x.DistTo(p.Start()) > 1e-6 && x.DistTo(p.End()) > 1e-6;
+    }
+
+    public static bool OnPrim(Prim p, P2 x) {
+        if (p.InfMode == 2) { return true; }
+        if (p.InfMode == 1) { return p.ParamOf(x) >= -1e-7; }
+        double len = Math.Max(p.Length(), 1e-12);
+        double tol = 1e-7 * (1.0 + len) / len;
+        double t = p.ParamOf(x);
+        if (!p.IsArc) { return t >= -1e-9 - tol && t <= 1.0 + 1e-9 + tol; }
+        return p.Contains(t, 1e-9 + tol);
+    }
+
+    static void LineLine(P2 a, P2 b, P2 c, P2 d, List<P2> outp) {
+        double rx = b.X - a.X;
+        double ry = b.Y - a.Y;
+        double sx = d.X - c.X;
+        double sy = d.Y - c.Y;
+        double den = rx * sy - ry * sx;
+        double scale = Math.Sqrt((rx * rx + ry * ry) * (sx * sx + sy * sy));
+        if (Math.Abs(den) <= 1e-12 * Math.Max(scale, 1e-300)) { return; }
+        double t = ((c.X - a.X) * sy - (c.Y - a.Y) * sx) / den;
+        outp.Add(new P2(a.X + rx * t, a.Y + ry * t));
+    }
+
+    static void LineCircle(P2 a, P2 b, P2 c, double r, List<P2> outp) {
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double len2 = dx * dx + dy * dy;
+        if (len2 < 1e-24) { return; }
+        // 圆心在直线上的投影
+        double t = ((c.X - a.X) * dx + (c.Y - a.Y) * dy) / len2;
+        double px = a.X + dx * t;
+        double py = a.Y + dy * t;
+        double h2 = r * r - ((px - c.X) * (px - c.X) + (py - c.Y) * (py - c.Y));
+        if (h2 < -1e-9 * r * r) { return; }
+        double len = Math.Sqrt(len2);
+        if (h2 <= 1e-12 * r * r) {
+            outp.Add(new P2(px, py));
+            return;
+        }
+        double h = Math.Sqrt(h2) / len;
+        outp.Add(new P2(px - dx * h, py - dy * h));
+        outp.Add(new P2(px + dx * h, py + dy * h));
+    }
+
+    static void CircleCircle(P2 c1, double r1, P2 c2, double r2, List<P2> outp) {
+        double d = c1.DistTo(c2);
+        if (d < 1e-12) { return; }
+        if (d > r1 + r2 + 1e-9 * (r1 + r2)) { return; }
+        if (d < Math.Abs(r1 - r2) - 1e-9 * (r1 + r2)) { return; }
+        double a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+        double h2 = r1 * r1 - a * a;
+        double ux = (c2.X - c1.X) / d;
+        double uy = (c2.Y - c1.Y) / d;
+        double mx = c1.X + ux * a;
+        double my = c1.Y + uy * a;
+        if (h2 <= 1e-12 * r1 * r1) {
+            outp.Add(new P2(mx, my));
+            return;
+        }
+        double h = Math.Sqrt(h2);
+        outp.Add(new P2(mx - uy * h, my + ux * h));
+        outp.Add(new P2(mx + uy * h, my - ux * h));
+    }
+
+    // 从 p 向原语作垂线的垂足（必须落在原语上），没有返回 null。
+    public static P2 Perpendicular(Prim q, P2 p) {
+        if (!q.IsArc) {
+            double t = q.ParamOf(p);
+            if (q.InfMode == 0 && (t < -Kernel.Eps || t > 1.0 + Kernel.Eps)) { return null; }
+            if (q.InfMode == 1 && t < -Kernel.Eps) { return null; }
+            return q.PointAt(t);
+        }
+        double d = p.DistTo(q.C);
+        if (d < 1e-12) { return null; }
+        // 圆上沿 p 方向的两点（近端和远端）都满足垂直，取近端
+        P2 x = new P2(q.C.X + (p.X - q.C.X) / d * q.R, q.C.Y + (p.Y - q.C.Y) / d * q.R);
+        if (Kernel.OnPrim(q, x)) { return x; }
+        P2 y = new P2(q.C.X - (p.X - q.C.X) / d * q.R, q.C.Y - (p.Y - q.C.Y) / d * q.R);
+        if (Kernel.OnPrim(q, y)) { return y; }
+        return null;
+    }
+
+    // 从圆外一点 p 到圆弧的切点（0～2 个）。
+    public static void Tangents(Prim q, P2 p, List<P2> outp) {
+        if (!q.IsArc) { return; }
+        double d = p.DistTo(q.C);
+        if (d <= q.R + 1e-12) { return; }
+        double base0 = Math.Atan2(p.Y - q.C.Y, p.X - q.C.X);
+        double off = Math.Acos(q.R / d);
+        for (int s = -1; s <= 1; s = s + 2) {
+            double a = base0 + (double)s * off;
+            P2 x = new P2(q.C.X + q.R * Math.Cos(a), q.C.Y + q.R * Math.Sin(a));
+            if (Kernel.OnPrim(q, x)) { outp.Add(x); }
+        }
+    }
+}

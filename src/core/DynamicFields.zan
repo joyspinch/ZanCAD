@@ -1,0 +1,110 @@
+using System;
+
+// Pre-evaluate only when the text changes. Empty fields follow the pointer in
+// the current UCS. This reader accepts numeric arithmetic, never commands.
+public class DynamicFields {
+    public const int XY = 0;
+    public const int Polar = 1;
+    public const int Delta = 2;
+    public const int MaxLength = 48;
+    public string First = "";
+    public string Second = "";
+    public bool FirstOk = true;
+    public bool SecondOk = true;
+    public double A;
+    public double B;
+    public int Mode;
+    P2 repeatVector;
+    // Use the exact world vector until either field is edited. Display rounding
+    // must not accumulate as drift along a chain of repeated oblique segments.
+    public bool Repeat(Editor ed, int quarterTurn) {
+        if (ed == null || !ed.CanRepeatSegment() || quarterTurn < -1 || quarterTurn > 1) { return false; }
+        int n = ed.Pts.Count;
+        P2 p = ed.Pts[n-2]; P2 q = ed.Pts[n-1];
+        double length = p.DistTo(q);
+        if (!(length >= 0.000001 && length <= 1e12)) { return false; }
+        double dx = q.X-p.X; double dy = q.Y-p.Y;
+        repeatVector = quarterTurn == 0 ? new P2(dx,dy) : new P2(-quarterTurn*dy,quarterTurn*dx);
+        Mode = DynamicFields.Polar;
+        A = length; B = ed.Doc.WorldToUcsAngle(Geo.Deg(Math.Atan2(repeatVector.Y,repeatVector.X)));
+        First = Geo.Num(A); Second = Geo.Num(B); FirstOk = true; SecondOk = true;
+        return true;
+    }
+    // Preserve the unrounded length, letting the free angle follow snapping.
+    public bool RepeatLength(Editor ed) {
+        if (!Repeat(ed,0)) { return false; }
+        Set(1,"");
+        return true;
+    }
+    // Normalize only numeric input. Commands and ordinary text keep their IME characters.
+    public static int NumericKey(int code) {
+        if (code == 215) { return 42; }
+        if (code == 247) { return 47; }
+        if (code == 8722) { return 45; }
+        if (code >= 65281 && code <= 65374) {
+            int k = code-65248;
+            if ((k >= 48 && k <= 57) || (k >= 40 && k <= 47) || k == 35 || k == 60 || k == 64) { return k; }
+        }
+        return code;
+    }
+    public int InvalidField() { return !FirstOk ? 0 : (!SecondOk ? 1 : -1); }
+    public string FieldError() {
+        int field = InvalidField();
+        if (field < 0) { return ""; }
+        string name = field == 0 ? "X" : "Y";
+        if (Mode == DynamicFields.Delta) { name = "Δ"+name; }
+        if (Mode == DynamicFields.Polar) { name = I18n.T(field == 0 ? "Length" : "Angle"); }
+        string text = field == 0 ? First : Second;
+        if (text.Length > DynamicFields.MaxLength) { return I18n.F("{0} exceeds 48 characters.",name); }
+        return I18n.F("Check {0}  ·  Ctrl+A to replace",name);
+    }
+    public bool Empty() { return First == "" && Second == ""; }
+    public bool Valid() { return FirstOk && SecondOk; }
+    public static bool Number(string text, out double value) {
+        value = 0.0;
+        if (text == "") { return true; }
+        if (text.Length > DynamicFields.MaxLength) { return false; }
+        bool dot = false; bool digits = false;
+        for (int i = 0; i < text.Length; i = i+1) {
+            int ch = text[i];
+            if (ch >= '0' && ch <= '9') { digits = true; continue; }
+            if (ch == '.' && !dot) { dot = true; continue; }
+            if (ch != '+' && ch != '-' && ch != '*' && ch != '/' && ch != '(' && ch != ')') { return false; }
+            if (dot && !digits) { return false; }
+            dot = false; digits = false;
+        }
+        if (dot && !digits) { return false; }
+        return ExprEval.TryEval(text,null,out value) && Math.Abs(value) <= 1e12;
+    }
+    public void Set(int field, string text) {
+        repeatVector = null;
+        string s = text == null ? "" : text.Trim();
+        double value = 0.0; bool ok = DynamicFields.Number(s,out value);
+        if (field == 0) { First = s; FirstOk = ok; A = value; }
+        else { Second = s; SecondOk = ok; B = value; }
+    }
+    public P2 Resolve(Editor ed, P2 origin, P2 cursor) {
+        if (!Valid() || ed == null || (Mode != DynamicFields.XY && origin == null)) { return null; }
+        if (Empty()) { return cursor; }
+        double a = A; double b = B;
+        if (Mode == DynamicFields.Polar) {
+            if (repeatVector != null) { return origin.Add(repeatVector.X,repeatVector.Y); }
+            if (First == "") { a = cursor == null ? 0.0 : origin.DistTo(cursor); }
+            if (Second == "") {
+                b = cursor == null ? 0.0 : ed.Doc.WorldToUcsAngle(Geo.Deg(Math.Atan2(cursor.Y-origin.Y,cursor.X-origin.X)));
+            }
+            return ed.ResolveDynPolar(origin,a,b);
+        }
+        if (First == "" || Second == "") {
+            P2 u = cursor == null ? new P2(0,0) : ed.Doc.WorldToUcs(cursor);
+            P2 start = Mode == DynamicFields.Delta ? ed.Doc.WorldToUcs(origin) : new P2(0,0);
+            if (First == "") { a = u.X-start.X; }
+            if (Second == "") { b = u.Y-start.Y; }
+        }
+        if (Mode == DynamicFields.Delta) {
+            P2 v = ed.Doc.UcsDeltaToWorld(a,b);
+            return origin.Add(v.X,v.Y);
+        }
+        return ed.ResolveDynXY(a,b);
+    }
+}

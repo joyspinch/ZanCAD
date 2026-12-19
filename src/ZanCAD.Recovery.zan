@@ -1,0 +1,100 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Gui;
+
+partial class ZanCAD {
+    int nextRecoveryId = 1;
+    bool recoveryClosed;
+    List<CadDocSlot> recoveryQueue = new List<CadDocSlot>();
+    RecoverySnapshot capturing;
+    bool writingRecovery;
+    RecoverySnapshot publishing;
+
+    void RefreshHeartbeat() {
+        if (recovery == null || recoveryClosed) { return; }
+        List<Document> docs = new List<Document>();
+        List<int> ids = new List<int>();
+        for (int i = 0; i < docSlots.Count; i = i + 1) {
+            CadDocSlot slot = docSlots[i];
+            if (!slot.Doc.Dirty) {
+                SafeFile.DeleteQuiet(recovery.AutosaveSlotPath(slot.RecoveryId));
+                slot.SavedRevision = -1; slot.SavedScene = -1;
+            }
+            docs.Add(slot.Doc); ids.Add(slot.RecoveryId);
+        }
+        recovery.HeartbeatStable(docs, ids);
+    }
+    // Wake the frame hook with a small status-bar damage region. A capture slice
+    // does not change the drawing, so it need not invalidate the entire canvas.
+    void ScheduleRecovery() {
+        if (writingRecovery || recoveryQueue.Count == 0 || recoveryClosed) { return; }
+        Control status = Ctl("CoordLabel");
+        if (status != null) { status.Invalidate(); } else { view.Invalidate(); }
+    }
+    void QueueRecovery() {
+        if (recoveryClosed || recovery == null) { return; }
+        for (int i = 0; i < docSlots.Count; i = i + 1) {
+            CadDocSlot slot = docSlots[i];
+            if (slot.Doc.Dirty && recoveryQueue.IndexOf(slot) < 0 && (slot.Ed.Revision != slot.SavedRevision
+                || slot.Doc.SceneVersion != slot.SavedScene || !File.Exists(recovery.AutosaveSlotPath(slot.RecoveryId)))) {
+                recoveryQueue.Add(slot);
+            }
+        }
+        ScheduleRecovery();
+    }
+    void PumpRecovery() {
+        if (recoveryClosed || writingRecovery || recoveryQueue.Count == 0) { return; }
+        CadDocSlot slot = recoveryQueue[0];
+        if (!slot.Doc.Dirty || docSlots.IndexOf(slot) < 0) {
+            recoveryQueue.RemoveAt(0); capturing = null; ScheduleRecovery(); return;
+        }
+        try {
+            if (capturing == null) {
+                capturing = new RecoverySnapshot(slot.Doc, slot.Ed.Revision, slot.RecoveryId, recovery.AutosaveSlotPath(slot.RecoveryId));
+            }
+            int state = capturing.Capture(slot.Doc, slot.Ed.Revision, 2500);
+            if (state < 0 || slot.RecoveryId != capturing.Slot) {
+                capturing = null; recoveryQueue.RemoveAt(0); recoveryQueue.Add(slot);
+            } else if (state > 0) {
+                RecoveryPayload payload = capturing.Freeze();
+                if (payload == null) { capturing = null; ScheduleRecovery(); return; }
+                publishing = capturing; capturing = null; writingRecovery = true;
+                WriteRecovery(payload, publishing.Temp);
+            }
+        } catch (Exception) {
+            capturing = null; writingRecovery = false; recoveryQueue.RemoveAt(0);
+            ed.Say(I18n.T("Autosave failed"));
+        }
+        ScheduleRecovery();
+    }
+    void WriteRecovery(RecoveryPayload payload, string temp) {
+        Task.Run(delegate () {
+            string error = payload.WriteVerified();
+            if (!Zan.Gui.Dispatcher.Post(() => { FinishRecovery(error); })) { SafeFile.DeleteQuiet(temp); }
+        });
+    }
+    void FinishRecovery(string error) {
+        RecoverySnapshot frozen = publishing;
+        publishing = null;
+        writingRecovery = false;
+        if (recoveryClosed || recoveryQueue.Count == 0) { SafeFile.DeleteQuiet(frozen.Temp); return; }
+        CadDocSlot slot = recoveryQueue[0]; recoveryQueue.RemoveAt(0);
+        bool live = docSlots.IndexOf(slot) >= 0 && slot.Doc.Dirty;
+        bool changed = live && (slot.RecoveryId != frozen.Slot || !frozen.Matches(slot.Doc, slot.Ed.Revision));
+        if (live && slot.RecoveryId == frozen.Slot && slot.Doc.FilePath == frozen.Original) {
+            if (error == "") {
+                try {
+                    SafeFile.Replace(frozen.Temp, recovery.AutosaveSlotPath(frozen.Slot));
+                    slot.SavedRevision = frozen.Revision; slot.SavedScene = frozen.Scene;
+                    if (!changed && ed == slot.Ed) { view.ShowToast(I18n.T("Recovery copy saved")); }
+                } catch (Exception) { error = "Cannot write file"; }
+            }
+            if (error != "") { ed.Say(I18n.T("Autosave failed") + " · " + I18n.T(error)); }
+        }
+        // Preserve the verified fallback while the latest revision waits behind other tabs.
+        if (changed) { recoveryQueue.Add(slot); }
+        SafeFile.DeleteQuiet(frozen.Temp);
+        RefreshHeartbeat(); ScheduleRecovery();
+    }
+}

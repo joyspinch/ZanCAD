@@ -1,0 +1,23 @@
+redraw full
+dump tree initial.json
+clickid AssistButton
+wait 150
+clickid InspectButton
+wait 150
+dump tree inspect.json
+clickid IssueNext
+wait 150
+dump tree gap.json
+clickid IssueBridge
+wait 150
+dump tree preview.json
+clickid PlanApply
+wait 150
+dump tree applied.json
+clickid InspectButton
+wait 150
+dump tree inspected.json
+clickid UndoButton
+wait 150
+dump tree undone.json
+quit

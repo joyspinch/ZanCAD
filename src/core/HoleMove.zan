@@ -1,0 +1,224 @@
+using System;
+
+// Only local, measured findings can bind a single-hole edit. The UI receives
+// a clone, while the commit derives a fresh candidate from the live drawing.
+public class HoleMove {
+    CircleEnt source;
+    CircleEnt before;
+    CircleEnt after;
+    DesignReview review;
+    int index;
+    bool second;
+    double limit;
+    int id;
+    int choice = -1;
+    int count;
+    int prior;
+    int remaining;
+    double actual;
+    public int Choice() { return choice; }
+    public int Count() { return count; }
+    public bool Second() { return second; }
+    public string Comparison() {
+        if (choice < 0) { return ""; }
+        return I18n.T("Option") + " " + Convert.ToString(choice+1) + "/" + Convert.ToString(count)
+            + (choice == 0 ? "  ·  " + I18n.T("Shortest found") : "")
+            + "  ·  " + I18n.T("Travel") + " " + Geo.FmtPrec(before.C.DistTo(after.C),6)
+            + "  ·  " + I18n.T("Layer findings") + " " + Convert.ToString(prior) + " → " + Convert.ToString(remaining);
+    }
+    public CircleEnt Result() { return (CircleEnt)after.Clone(); }
+    public BBox SourceBounds() { return before.Bounds(); }
+    public string Label() {
+        return I18n.T("Move hole") + " #" + Convert.ToString(id) + "  ·  ΔX " + Geo.FmtPrec(after.C.X-before.C.X,9)
+            + "  ·  ΔY " + Geo.FmtPrec(after.C.Y-before.C.Y,9) + "  ·  " + I18n.T("Clearance after move") + " " + Geo.FmtPrec(actual,9);
+    }
+    static bool Matches(CircleEnt a, Entity b) {
+        if (!(b is CircleEnt)) { return false; }
+        CircleEnt c = (CircleEnt)b;
+        return a.Id == c.Id && a.Layer == c.Layer && a.C.X == c.C.X && a.C.Y == c.C.Y && a.R == c.R && CopyRemoval.MatchingStyle(a,c);
+    }
+    public bool Current(Document doc, Entity preview) {
+        return source != null && review.Scene == doc.SceneVersion && review.SelectionVersion == doc.SelectionVersion
+            && review.MinimumWeb == limit && source.Id == id && doc.FindById(id) == source
+            && HoleMove.Matches(before,source) && HoleMove.Matches(after,preview);
+    }
+    public static HoleMove Propose(Document doc, DesignReview report, int at, bool other, out string reason, int option = -1, HolePositions probe = null) {
+        return HoleMove.Compute(doc,report,at,other,out reason,option,probe,null,null);
+    }
+    // Batch checks reuse measurements for a single synchronous validation pass.
+    static HoleMove Compute(Document doc, DesignReview report, int at, bool other, out string reason, int option, HolePositions probe, DesignReview live, DesignReview layer) {
+        if (probe != null) { probe.Available = false; }
+        reason = "Drawing changed. Run the preview again.";
+        if (report == null || report.Round == null || report.Scene != doc.SceneVersion || report.SelectionVersion != doc.SelectionVersion
+            || at < 0 || at >= report.Issues.Count) { return null; }
+        DesignIssue issue = report.Issues[at];
+        if (!issue.SignedWeb || !(issue.First is CircleEnt) || (other && !(issue.Second is CircleEnt))) { return null; }
+        CircleEnt hole = (CircleEnt)(other ? issue.Second : issue.First);
+        if (doc.FindById(hole.Id) != hole || !doc.IsWorldUcs() || hole.Layer != doc.CurrentLayer || !doc.IsEditable(hole) || doc.FindLayer(hole.Layer) == null) {
+            reason = "Requires WCS and an editable active layer."; return null;
+        }
+        if (doc.Constraints.Count != 0) { reason = "Review only. This drawing has constraints."; return null; }
+        List<int> ids = new List<int>(); ids.Add(hole.Id);
+        if (doc.PlateFor(hole.Id) != null || doc.HasPlateReferences(ids)) { reason = "Review only. This hole is referenced."; return null; }
+        if (hole.FieldExpr != "" || FieldEvaluator.HasDynamicFields(doc)) { reason = "Review only. This drawing has dynamic fields."; return null; }
+        // Re-measure the source issue. Never use a caller-supplied displacement.
+        string why = "";
+        if (live == null) { live = RoundWeb.Inspect(doc,report.MinimumWeb,out why); }
+        if (live == null || at >= live.Issues.Count || live.SelectedOnly != report.SelectedOnly) { return null; }
+        DesignIssue hit = live.Issues[at];
+        if (hit.First != issue.First || hit.Second != issue.Second || hit.Clearance != issue.Clearance || hit.Required != issue.Required
+            || hit.Kind != issue.Kind || hit.A.DistTo(issue.A) != 0.0 || hit.B.DistTo(issue.B) != 0.0) { return null; }
+        bool pair = hit.Second is CircleEnt;
+        P2 origin = hit.B;
+        if (pair) { origin = ((CircleEnt)(other ? hit.First : hit.Second)).C; }
+        double length = hole.C.DistTo(origin);
+        CircleEnt candidate = (CircleEnt)hole.Clone();
+        int total = 0; int removed = 0; int options = 0;
+        if (option >= 0) {
+            DesignReview original = layer == null ? RoundWeb.Inspect(doc,report.MinimumWeb,out why,hole,candidate) : layer.Round.Trial(hole,candidate,hit.Required);
+            if (original == null) { reason = why; return null; }
+            HolePositions search = new HolePositions(); search.Find(original.Round,hole,hit.Required,hit.Required-hit.Clearance);
+            options = search.Centers.Count;
+            if (option >= options) { reason = "No such nearby position. Try another hole or move manually."; return null; }
+            candidate.C = search.Centers[option].Copy();
+            if (layer == null) { layer = live.SelectedOnly ? RoundWeb.Inspect(doc,hit.Required,out why,null,null,true) : live; }
+            if (layer == null) { reason = why; return null; }
+            total = layer.Round.Conflicts + layer.Round.Shortfalls;
+            removed = original.Round.Conflicts + original.Round.Shortfalls;
+        } else {
+            if (!(length > RoundWeb.Tolerance)) {
+                if (probe != null) { probe.Available = true; }
+                reason = "No unique direction. Move the center manually."; return null;
+            }
+            double scale = (hit.Required-hit.Clearance)/length;
+            if (!pair && hit.Kind == "Center outside outline") { scale = -scale; }
+            candidate.C = hole.C.Add((hole.C.X-origin.X)*scale,(hole.C.Y-origin.Y)*scale);
+        }
+        if (!(Math.Abs(candidate.C.X) <= 1e9 && Math.Abs(candidate.C.Y) <= 1e9 && candidate.C.DistTo(hole.C) > RoundWeb.Tolerance)) {
+            reason = "Move exceeds coordinate limits."; return null;
+        }
+        DesignReview trial = layer == null ? RoundWeb.Inspect(doc,report.MinimumWeb,out why,hole,candidate) : layer.Round.Trial(hole,candidate,hit.Required);
+        if (trial == null) { reason = why; return null; }
+        if (trial.Issues.Count != 0) {
+            if (probe != null && option < 0) { probe.Available = true; }
+            reason = I18n.T("Move blocked by clearance at") + " #" + Convert.ToString(trial.Issues[0].Second.Id)
+                + "  ·  " + trial.Issues[0].DistanceLabel() + " < " + Geo.FmtPrec(report.MinimumWeb,9); return null;
+        }
+        HoleMove move = new HoleMove(); move.source = hole; move.before = (CircleEnt)hole.Clone(); move.after = candidate;
+        move.id = hole.Id; move.review = report; move.index = at; move.second = other; move.limit = report.MinimumWeb;
+        move.choice = option; move.count = options; move.prior = total; move.remaining = total-removed;
+        move.actual = Math.Min(trial.HoleWeb,trial.EdgeWeb);
+        reason = ""; return move;
+    }
+    public static List<HoleMove> Candidates(Document doc, DesignReview report, out string reason) {
+        reason = "Drawing changed. Run the preview again.";
+        if (report == null || report.Round == null || report.Scene != doc.SceneVersion || report.SelectionVersion != doc.SelectionVersion) { return null; }
+        if (report.Round.Layer != doc.CurrentLayer || !doc.IsWorldUcs()) { reason = "Requires WCS and an editable active layer."; return null; }
+        DesignReview live = RoundWeb.Inspect(doc,report.MinimumWeb,out reason);
+        if (live == null) { return null; }
+        DesignReview layer = live.SelectedOnly ? RoundWeb.Inspect(doc,report.MinimumWeb,out reason,null,null,true) : live;
+        if (layer == null) { return null; }
+        List<HoleMove> found = new List<HoleMove>();
+        for (int i = 0; i < live.Issues.Count && i < HoleMove.MaxBatch; i = i+1) {
+            DesignIssue hit = live.Issues[i];
+            for (int side = 0; side < 2; side = side+1) {
+                if (side == 1 && !(hit.Second is CircleEnt)) { continue; }
+                CircleEnt hole = (CircleEnt)(side == 0 ? hit.First : hit.Second);
+                DesignReview original = layer.Round.Trial(hole,hole,report.MinimumWeb);
+                if (original == null) { continue; }
+                // A concentric or nested feature may be intentional. Never
+                // recommend moving it, even via a different finding.
+                bool nested = false;
+                for (int j = 0; j < original.Round.Neighbors.Count; j = j+1) {
+                    CircleEnt c = original.Round.Neighbors[j];
+                    if (hole.C.DistTo(c.C) <= Math.Abs(c.R-hole.R)+RoundWeb.Tolerance) { nested = true; break; }
+                }
+                if (nested) { continue; }
+                HolePositions probe = new HolePositions(); string why = "";
+                HoleMove direct = HoleMove.Compute(doc,report,i,side == 1,out why,-1,probe,live,layer);
+                if (direct != null) {
+                    direct.Gain = original.Round.Conflicts+original.Round.Shortfalls;
+                    found.Add(direct);
+                } else if (probe.Available) {
+                    for (int k = 0; k < 2; k = k+1) {
+                        HoleMove option = HoleMove.Compute(doc,report,i,side == 1,out why,k,null,live,layer);
+                        if (option == null) { break; }
+                        option.Gain = original.Round.Conflicts+original.Round.Shortfalls;
+                        found.Add(option);
+                        if (option.Count() <= k+1) { break; }
+                    }
+                } else if (why != "") { reason = why; }
+            }
+        }
+        if (found.Count == 0) {
+            if (reason == "") { reason = "No safe suggestion. Check nested holes and protected geometry."; }
+            return null;
+        }
+        reason = ""; return found;
+    }
+    public int Gain;
+    // Two moves can fix one shared pair. Count that pair only once.
+    public int Shared(HoleMove other) {
+        if (id == other.id || index == other.index || after.C.DistTo(other.after.C)-after.R-other.after.R+RoundWeb.Tolerance < limit) { return -1; }
+        return before.C.DistTo(other.before.C)-before.R-other.before.R+RoundWeb.Tolerance < limit ? 1 : 0;
+    }
+    public int Finding() { return index; }
+    public P2 Origin() { return before.C.Copy(); }
+    public double Travel() { return before.C.DistTo(after.C); }
+    bool SameMove(HoleMove live) {
+        return live != null && live.source == source && HoleMove.Matches(after,live.after)
+            && live.prior == prior && live.remaining == remaining && live.actual == actual && live.count == count;
+    }
+    void WriteCenter(Document doc) {
+        doc.NoteModify(source); source.C = after.C.Copy();
+    }
+    public bool CommitChecked(Document doc, Entity preview) {
+        if (!Current(doc,preview)) { return false; }
+        string reason = "";
+        if (!SameMove(HoleMove.Propose(doc,review,index,second,out reason,choice))) { return false; }
+        doc.Checkpoint(); WriteCenter(doc); doc.Commit(); return true;
+    }
+    public const int MaxBatch = 16;
+    // Each proposal must still work by itself. Then compare destinations to
+    // each other and remeasure the full layer, including undisplayed findings.
+    public static bool CheckGroup(Document doc, List<HoleMove> moves, List<Entity> preview, out int start, out int end, out string reason) {
+        start = 0; end = 0; reason = "Drawing changed. Run the preview again.";
+        if (moves.Count == 0 || moves.Count > HoleMove.MaxBatch || moves.Count != preview.Count || moves[0] == null) { return false; }
+        DesignReview report = moves[0].review;
+        if (report == null) { return false; }
+        string why = "";
+        DesignReview live = RoundWeb.Inspect(doc,report.MinimumWeb,out why);
+        if (live == null) { return false; }
+        DesignReview layer = live.SelectedOnly ? RoundWeb.Inspect(doc,report.MinimumWeb,out why,null,null,true) : live;
+        if (layer == null) { return false; }
+        for (int i = 0; i < moves.Count; i = i+1) {
+            HoleMove m = moves[i];
+            if (m == null || m.review != report || !m.Current(doc,preview[i])) { return false; }
+            HoleMove fresh = HoleMove.Compute(doc,report,m.index,m.second,out why,m.choice,null,live,layer);
+            if (!m.SameMove(fresh)) { return false; }
+            for (int j = 0; j < i; j = j+1) {
+                HoleMove prev = moves[j];
+                if (m.index == prev.index || m.id == prev.id) { reason = "Choose one move per finding and per hole."; return false; }
+                double gap = m.after.C.DistTo(prev.after.C)-m.after.R-prev.after.R;
+                if (gap+RoundWeb.Tolerance < report.MinimumWeb) {
+                    reason = I18n.T("Moves conflict") + " #" + Convert.ToString(prev.id) + " / #" + Convert.ToString(m.id)
+                        + "  ·  " + I18n.T("Hole clearance") + " " + Geo.FmtPrec(gap,9) + " < " + Geo.FmtPrec(report.MinimumWeb,9);
+                    return false;
+                }
+            }
+        }
+        DesignReview result = RoundWeb.Inspect(doc,report.MinimumWeb,out why,null,null,true,preview);
+        if (result == null) { return false; }
+        start = layer.Round.Conflicts+layer.Round.Shortfalls;
+        end = result.Round.Conflicts+result.Round.Shortfalls;
+        if (end >= start) { return false; }
+        reason = ""; return true;
+    }
+    public static bool CommitGroup(Document doc, List<HoleMove> moves, List<Entity> preview, int start, int end) {
+        int a = 0; int b = 0; string reason = "";
+        if (!HoleMove.CheckGroup(doc,moves,preview,out a,out b,out reason) || a != start || b != end) { return false; }
+        doc.Checkpoint();
+        for (int i = 0; i < moves.Count; i = i+1) { moves[i].WriteCenter(doc); }
+        doc.Commit(); return true;
+    }
+}

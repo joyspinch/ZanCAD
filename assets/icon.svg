@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>ZanCAD</title>
+  <defs><linearGradient id="navy" x2="0" y2="1">
+    <stop stop-color="#153963"/><stop offset="1" stop-color="#06142F"/>
+  </linearGradient></defs>
+  <rect x="3" y="3" width="122" height="122" rx="27" fill="url(#navy)"/>
+  <polygon fill="#346087" points="31,13 32,13 32,115 31,115"/>
+  <polygon fill="#346087" points="13,31 115,31 115,32 13,32"/>
+  <polygon fill="#346087" points="96,13 97,13 97,115 96,115"/>
+  <polygon fill="#346087" points="13,96 115,96 115,97 13,97"/>
+  <polygon fill="#78E5FF" points="23,86 78,42 105,42 50,86"/>
+  <polygon fill="#2F9EEE" points="78,42 105,42 87,56 65.5,52"/>
+  <polygon fill="#F4FBFF" points="33,24 105,24 105,42 23,42"/>
+  <polygon fill="#19CFE9" points="23,86 50,86 72,104 23,104"/>
+  <polygon fill="#4AF4ED" points="50,86 79,86 79,104 72,104"/>
+  <polygon fill="#FFBC46" points="85,84 107,84 107,106 85,106"/>
+  <polygon fill="#0B213F" points="91,90 101,90 101,100 91,100"/>
+</svg>

@@ -1,0 +1,18 @@
+redraw full
+dump tree initial.json
+clickid UndoButton
+wait 200
+dump tree undone.json
+clickid RedoButton
+wait 200
+dump tree redone.json
+clickid View3DToggle
+wait 400
+dump tree mode3d.json
+clickid View3DToggle
+wait 400
+dump tree mode2d.json
+clickid NewButton
+wait 200
+dump tree new.json
+quit

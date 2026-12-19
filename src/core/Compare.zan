@@ -1,0 +1,443 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// 图纸对比结果条目（只读叠色覆盖层，不破坏原图纸对象）。
+public class CompareItem {
+    public const int Same = 0;
+    public const int OnlyBase = 1;    // 旧图有、新图删（红）
+    public const int OnlyTarget = 2;  // 新图新增（绿）
+    public const int Modified = 3;    // 位置或属性微变（黄）
+
+    public int Status = 0;
+    public Entity Ent;
+
+    public CompareItem(int status, Entity e) {
+        Status = status;
+        Ent = e;
+    }
+
+    public int OverlayColor() {
+        if (Status == CompareItem.OnlyBase) { return Palette.Argb(255, 82, 82); }
+        if (Status == CompareItem.OnlyTarget) { return Palette.Argb(76, 217, 100); }
+        if (Status == CompareItem.Modified) { return Palette.Argb(255, 193, 7); }
+        return Palette.Argb(110, 118, 129);
+    }
+}
+
+public class CompareReport {
+    public string BasePath = "";
+    public double Tolerance = 1e-3;
+    public int Unchanged = 0;
+    public int Added = 0;
+    public int Removed = 0;
+    public int Modified = 0;
+    public List<CompareItem> Items;
+    public string Error = "";
+
+    public CompareReport() {
+        Items = new List<CompareItem>();
+    }
+
+    public int TotalDiffs() { return Added + Removed + Modified; }
+
+    public string Summary() {
+        if (Error != "") { return "Compare failed: " + Error; }
+        return "Compare: +" + Convert.ToString(Added) + " added, -" + Convert.ToString(Removed)
+            + " removed, ~" + Convert.ToString(Modified) + " modified, =" + Convert.ToString(Unchanged) + " unchanged";
+    }
+
+    public JsonValue ToJson() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("base", BasePath);
+        o.PutDouble("tol", Tolerance);
+        o.PutInt("added", Added);
+        o.PutInt("removed", Removed);
+        o.PutInt("modified", Modified);
+        o.PutInt("unchanged", Unchanged);
+        o.PutInt("totalDiffs", TotalDiffs());
+        return o;
+    }
+}
+
+class CmpEntry {
+    public Entity Ent;
+    public BBox Box;
+    public string Kind;
+    public bool Matched = false;
+}
+
+// DWG/DXF/ZCAD 几何与属性级视觉对比引擎。
+public class DrawingCompare {
+    public static CompareReport RunFiles(Document currentDoc, string basePath, double tol, string dwgConverter) {
+        CompareReport rep = new CompareReport();
+        rep.BasePath = basePath;
+        rep.Tolerance = tol > 1e-9 ? tol : 1e-3;
+        if (basePath == null || basePath == "" || !File.Exists(basePath)) {
+            rep.Error = "File not found: " + basePath;
+            return rep;
+        }
+        Document baseDoc = new Document();
+        string openPath = basePath;
+        string workDir = "";
+        if (basePath.ToLower().EndsWith(".dwg")) {
+            string conv = DwgBridge.Find(dwgConverter);
+            if (conv == "") {
+                rep.Error = "ODA File Converter not found for .dwg comparison";
+                return rep;
+            }
+            workDir = Path.Combine(Path.GetTempPath(), "zancad_cmp_" + Convert.ToString(Stopwatch.GetMicroseconds()));
+            openPath = DwgBridge.ConvertSync(conv, basePath, workDir, 60000);
+            if (openPath == "") {
+                rep.Error = "DWG conversion failed: " + DwgBridge.LastDetail;
+                if (Directory.Exists(workDir)) { Directory.DeleteRecursive(workDir); }
+                return rep;
+            }
+        }
+        string err = baseDoc.Open(openPath);
+        if (workDir != "" && Directory.Exists(workDir)) { Directory.DeleteRecursive(workDir); }
+        if (err != "") {
+            rep.Error = err;
+            return rep;
+        }
+        return DrawingCompare.RunDocs(baseDoc, currentDoc, basePath, rep.Tolerance);
+    }
+
+    public static CompareReport RunDocs(Document baseDoc, Document curDoc, string baseLabel, double tol) {
+        CompareReport rep = new CompareReport();
+        rep.BasePath = baseLabel;
+        rep.Tolerance = tol > 1e-9 ? tol : 1e-3;
+        if (baseDoc == null || curDoc == null) {
+            rep.Error = "Null document";
+            return rep;
+        }
+
+        List<CmpEntry> baseList = new List<CmpEntry>();
+        for (int i = 0; i < baseDoc.Entities.Count; i = i + 1) {
+            Entity e = baseDoc.Entities[i];
+            CmpEntry ce = new CmpEntry();
+            ce.Ent = e;
+            ce.Box = e.Bounds().Inflate(rep.Tolerance);
+            ce.Kind = e.Kind();
+            baseList.Add(ce);
+        }
+        List<CmpEntry> curList = new List<CmpEntry>();
+        for (int i = 0; i < curDoc.Entities.Count; i = i + 1) {
+            Entity e = curDoc.Entities[i];
+            CmpEntry ce = new CmpEntry();
+            ce.Ent = e;
+            ce.Box = e.Bounds().Inflate(rep.Tolerance);
+            ce.Kind = e.Kind();
+            curList.Add(ce);
+        }
+
+        // 1. 精确匹配（Sweep-and-Prune 活跃窗口，从 O(N*M) 降至 O((N+M) log(N+M))）
+        List<int> baseOrd = new List<int>();
+        for (int bi = 0; bi < baseList.Count; bi = bi + 1) {
+            if (!baseList[bi].Box.Empty) { baseOrd.Add(bi); }
+        }
+        List<int> curOrd = new List<int>();
+        for (int ci = 0; ci < curList.Count; ci = ci + 1) {
+            if (!curList[ci].Box.Empty) { curOrd.Add(ci); }
+        }
+        bool byX = DrawingCompare.ChooseSweepAxisX(baseList, baseOrd, curList, curOrd);
+        DrawingCompare.QuickSortEntries(baseOrd, baseList, byX, 0, baseOrd.Count - 1);
+        DrawingCompare.QuickSortEntries(curOrd, curList, byX, 0, curOrd.Count - 1);
+
+        List<int> active = new List<int>();
+        int bPtr = 0;
+        for (int a = 0; a < curOrd.Count; a = a + 1) {
+            int ci = curOrd[a];
+            CmpEntry cur = curList[ci];
+            double curMin = byX ? cur.Box.MinX : cur.Box.MinY;
+            double curMax = byX ? cur.Box.MaxX : cur.Box.MaxY;
+            while (bPtr < baseOrd.Count) {
+                int bj = baseOrd[bPtr];
+                BBox bb = baseList[bj].Box;
+                double bMin = byX ? bb.MinX : bb.MinY;
+                if (bMin > curMax) { break; }
+                if (!baseList[bj].Matched) { active.Add(bj); }
+                bPtr = bPtr + 1;
+            }
+            for (int k = active.Count - 1; k >= 0; k = k - 1) {
+                int bj = active[k];
+                BBox bb = baseList[bj].Box;
+                double bMax = byX ? bb.MaxX : bb.MaxY;
+                if (baseList[bj].Matched || bMax < curMin) {
+                    int last = active.Count - 1;
+                    active[k] = active[last];
+                    active.RemoveAt(last);
+                }
+            }
+            int matchIdx = -1;
+            for (int k = 0; k < active.Count; k = k + 1) {
+                int bj = active[k];
+                CmpEntry bs = baseList[bj];
+                if (bs.Matched || bs.Kind != cur.Kind || !bs.Box.Overlaps(cur.Box)) { continue; }
+                if (DrawingCompare.SameGeometry(bs.Ent, cur.Ent, rep.Tolerance) && bs.Ent.Layer == cur.Ent.Layer) {
+                    if (matchIdx < 0 || bj < matchIdx) { matchIdx = bj; }
+                }
+            }
+            if (matchIdx >= 0) {
+                baseList[matchIdx].Matched = true;
+                cur.Matched = true;
+                rep.Unchanged = rep.Unchanged + 1;
+                rep.Items.Add(new CompareItem(CompareItem.Same, cur.Ent.Clone()));
+            }
+        }
+
+        // 2. 属性微变（几何相同但图层/颜色不同）或近邻位置微调的同类型图元 -> Modified
+        double modTol = Math.Max(rep.Tolerance * 100.0, 2.0);
+        active.Clear();
+        bPtr = 0;
+        for (int a = 0; a < curOrd.Count; a = a + 1) {
+            int ci = curOrd[a];
+            CmpEntry cur = curList[ci];
+            if (cur.Matched) { continue; }
+            BBox cExt = cur.Ent.Bounds().Inflate(modTol);
+            double curMin = byX ? cExt.MinX : cExt.MinY;
+            double curMax = byX ? cExt.MaxX : cExt.MaxY;
+            while (bPtr < baseOrd.Count) {
+                int bj = baseOrd[bPtr];
+                BBox bb = baseList[bj].Box;
+                double bMin = byX ? bb.MinX : bb.MinY;
+                if (bMin > curMax) { break; }
+                if (!baseList[bj].Matched) { active.Add(bj); }
+                bPtr = bPtr + 1;
+            }
+            for (int k = active.Count - 1; k >= 0; k = k - 1) {
+                int bj = active[k];
+                BBox bb = baseList[bj].Box;
+                double bMax = byX ? bb.MaxX : bb.MaxY;
+                if (baseList[bj].Matched || bMax < curMin) {
+                    int last = active.Count - 1;
+                    active[k] = active[last];
+                    active.RemoveAt(last);
+                }
+            }
+            int bestIdx = -1;
+            double bestDist = 1e300;
+            for (int k = 0; k < active.Count; k = k + 1) {
+                int bj = active[k];
+                CmpEntry bs = baseList[bj];
+                if (bs.Matched || bs.Kind != cur.Kind || !bs.Box.Overlaps(cExt)) { continue; }
+                if (DrawingCompare.SameGeometry(bs.Ent, cur.Ent, rep.Tolerance)) {
+                    if (bestDist > 0.0 || bj < bestIdx || bestIdx < 0) {
+                        bestIdx = bj;
+                        bestDist = 0.0;
+                    }
+                    continue;
+                }
+                double d = DrawingCompare.CenterDist(bs.Ent, cur.Ent);
+                if (d <= modTol && (d < bestDist || (d == bestDist && (bestIdx < 0 || bj < bestIdx)))) {
+                    bestDist = d;
+                    bestIdx = bj;
+                }
+            }
+            if (bestIdx >= 0) {
+                baseList[bestIdx].Matched = true;
+                cur.Matched = true;
+                rep.Modified = rep.Modified + 1;
+                rep.Items.Add(new CompareItem(CompareItem.Modified, cur.Ent.Clone()));
+            }
+        }
+
+        // 3. 剩余未匹配项：仅在当前图 = Added（绿），仅在基准图 = Removed（红）
+        for (int ci = 0; ci < curList.Count; ci = ci + 1) {
+            if (!curList[ci].Matched) {
+                rep.Added = rep.Added + 1;
+                rep.Items.Add(new CompareItem(CompareItem.OnlyTarget, curList[ci].Ent.Clone()));
+            }
+        }
+        for (int bi = 0; bi < baseList.Count; bi = bi + 1) {
+            if (!baseList[bi].Matched) {
+                rep.Removed = rep.Removed + 1;
+                rep.Items.Add(new CompareItem(CompareItem.OnlyBase, baseList[bi].Ent.Clone()));
+            }
+        }
+        return rep;
+    }
+
+    // 生成独立的红/绿/黄对比图层文档（便于导出 DXF/PDF 审图）。
+    public static Document BuildDiffDocument(CompareReport rep) {
+        Document outDoc = new Document();
+        outDoc.EnsureLayer("CMP_UNCHANGED", Palette.Argb(110, 118, 129));
+        outDoc.EnsureLayer("CMP_ADDED", Palette.Argb(76, 217, 100));
+        outDoc.EnsureLayer("CMP_REMOVED", Palette.Argb(255, 82, 82));
+        outDoc.EnsureLayer("CMP_MODIFIED", Palette.Argb(255, 193, 7));
+        if (rep == null) { return outDoc; }
+        for (int i = 0; i < rep.Items.Count; i = i + 1) {
+            CompareItem it = rep.Items[i];
+            Entity e = it.Ent.Clone();
+            e.Color = 0;
+            if (it.Status == CompareItem.OnlyTarget) { e.Layer = "CMP_ADDED"; }
+            else if (it.Status == CompareItem.OnlyBase) { e.Layer = "CMP_REMOVED"; }
+            else if (it.Status == CompareItem.Modified) { e.Layer = "CMP_MODIFIED"; }
+            else { e.Layer = "CMP_UNCHANGED"; }
+            outDoc.Add(e);
+        }
+        return outDoc;
+    }
+
+    static double CenterDist(Entity a, Entity b) {
+        BBox ba = a.Bounds();
+        BBox bb = b.Bounds();
+        double ax = (ba.MinX + ba.MaxX) * 0.5;
+        double ay = (ba.MinY + ba.MaxY) * 0.5;
+        double bx = (bb.MinX + bb.MaxX) * 0.5;
+        double by = (bb.MinY + bb.MaxY) * 0.5;
+        return Math.Sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by));
+    }
+
+    static bool SamePt(P2 a, P2 b, double tol) {
+        return Math.Abs(a.X - b.X) <= tol && Math.Abs(a.Y - b.Y) <= tol;
+    }
+
+    static bool SameGeometry(Entity a, Entity b, double tol) {
+        if (a is LineEnt && b is LineEnt) {
+            LineEnt la = (LineEnt)a;
+            LineEnt lb = (LineEnt)b;
+            return (DrawingCompare.SamePt(la.A, lb.A, tol) && DrawingCompare.SamePt(la.B, lb.B, tol))
+                || (DrawingCompare.SamePt(la.A, lb.B, tol) && DrawingCompare.SamePt(la.B, lb.A, tol));
+        }
+        if (a is CircleEnt && b is CircleEnt) {
+            CircleEnt ca = (CircleEnt)a;
+            CircleEnt cb = (CircleEnt)b;
+            return DrawingCompare.SamePt(ca.C, cb.C, tol) && Math.Abs(ca.R - cb.R) <= tol;
+        }
+        if (a is ArcEnt && b is ArcEnt) {
+            ArcEnt aa = (ArcEnt)a;
+            ArcEnt ab = (ArcEnt)b;
+            return DrawingCompare.SamePt(aa.C, ab.C, tol) && Math.Abs(aa.R - ab.R) <= tol
+                && Math.Abs(Geo.NormDeg(aa.A0) - Geo.NormDeg(ab.A0)) <= 1e-2
+                && Math.Abs(aa.Sweep() - ab.Sweep()) <= 1e-2;
+        }
+        if (a is EllipseEnt && b is EllipseEnt) {
+            EllipseEnt ea = (EllipseEnt)a;
+            EllipseEnt eb = (EllipseEnt)b;
+            if (!DrawingCompare.SamePt(ea.C, eb.C, tol) || !DrawingCompare.SamePt(ea.Major, eb.Major, tol)
+                || Math.Abs(ea.Ratio - eb.Ratio) > Math.Max(tol, 1e-4)) { return false; }
+            if (ea.IsFull() && eb.IsFull()) { return true; }
+            return Math.Abs(ea.StartParam - eb.StartParam) <= 1e-3 && Math.Abs(ea.EndParam - eb.EndParam) <= 1e-3;
+        }
+        if (a is PolyEnt && b is PolyEnt) {
+            PolyEnt pa = (PolyEnt)a;
+            PolyEnt pb = (PolyEnt)b;
+            if (pa.Closed != pb.Closed || pa.Pts.Count != pb.Pts.Count) { return false; }
+            int n = pa.Pts.Count;
+            bool fwd = true;
+            for (int i = 0; i < n; i = i + 1) {
+                if (!DrawingCompare.SamePt(pa.Pts[i], pb.Pts[i], tol) || Math.Abs(pa.BulgeAt(i) - pb.BulgeAt(i)) > 1e-3) { fwd = false; break; }
+            }
+            if (fwd) { return true; }
+            if (!pa.Closed) {
+                for (int i = 0; i < n; i = i + 1) {
+                    if (!DrawingCompare.SamePt(pa.Pts[i], pb.Pts[n - 1 - i], tol)) { return false; }
+                    if (i + 1 < n && Math.Abs(pa.BulgeAt(i) + pb.BulgeAt(n - 2 - i)) > 1e-3) { return false; }
+                }
+                return true;
+            }
+            return false;
+        }
+        if (a is SplineEnt && b is SplineEnt) {
+            SplineEnt sa = (SplineEnt)a;
+            SplineEnt sb = (SplineEnt)b;
+            if (sa.Closed != sb.Closed || sa.Degree != sb.Degree || sa.Pts.Count != sb.Pts.Count) { return false; }
+            int n = sa.Pts.Count;
+            bool fwd = true;
+            for (int i = 0; i < n; i = i + 1) {
+                if (!DrawingCompare.SamePt(sa.Pts[i], sb.Pts[i], tol)) { fwd = false; break; }
+            }
+            if (fwd) { return true; }
+            if (!sa.Closed) {
+                for (int i = 0; i < n; i = i + 1) {
+                    if (!DrawingCompare.SamePt(sa.Pts[i], sb.Pts[n - 1 - i], tol)) { return false; }
+                }
+                return true;
+            }
+            return false;
+        }
+        if (a is TextEnt && b is TextEnt) {
+            TextEnt ta = (TextEnt)a;
+            TextEnt tb = (TextEnt)b;
+            return ta.Text == tb.Text && DrawingCompare.SamePt(ta.P, tb.P, tol) && Math.Abs(ta.H - tb.H) <= tol;
+        }
+        if (a is MTextEnt && b is MTextEnt) {
+            MTextEnt ma = (MTextEnt)a;
+            MTextEnt mb = (MTextEnt)b;
+            return ma.Text == mb.Text && DrawingCompare.SamePt(ma.P, mb.P, tol) && Math.Abs(ma.H - mb.H) <= tol;
+        }
+        if (a is InsertEnt && b is InsertEnt) {
+            InsertEnt ia = (InsertEnt)a;
+            InsertEnt ib = (InsertEnt)b;
+            string na = ia.Def != null ? ia.Def.Name : "";
+            string nb = ib.Def != null ? ib.Def.Name : "";
+            return na == nb && DrawingCompare.SamePt(ia.P, ib.P, tol)
+                && Math.Abs(ia.MA - ib.MA) <= tol && Math.Abs(ia.MB - ib.MB) <= tol
+                && Math.Abs(ia.MC - ib.MC) <= tol && Math.Abs(ia.MD - ib.MD) <= tol
+                && ia.VisState == ib.VisState;
+        }
+        BBox ba = a.Bounds();
+        BBox bb = b.Bounds();
+        return Math.Abs(ba.MinX - bb.MinX) <= tol && Math.Abs(ba.MinY - bb.MinY) <= tol
+            && Math.Abs(ba.MaxX - bb.MaxX) <= tol && Math.Abs(ba.MaxY - bb.MaxY) <= tol;
+    }
+
+    static bool ChooseSweepAxisX(List<CmpEntry> baseList, List<int> baseOrd, List<CmpEntry> curList, List<int> curOrd) {
+        int cnt = baseOrd.Count + curOrd.Count;
+        if (cnt < 2) { return true; }
+        double minX = 1e300; double maxX = -1e300;
+        double minY = 1e300; double maxY = -1e300;
+        double sumW = 0.0; double sumH = 0.0;
+        for (int k = 0; k < baseOrd.Count; k = k + 1) {
+            BBox b = baseList[baseOrd[k]].Box;
+            if (b.MinX < minX) { minX = b.MinX; }
+            if (b.MaxX > maxX) { maxX = b.MaxX; }
+            if (b.MinY < minY) { minY = b.MinY; }
+            if (b.MaxY > maxY) { maxY = b.MaxY; }
+            sumW = sumW + (b.MaxX - b.MinX);
+            sumH = sumH + (b.MaxY - b.MinY);
+        }
+        for (int k = 0; k < curOrd.Count; k = k + 1) {
+            BBox b = curList[curOrd[k]].Box;
+            if (b.MinX < minX) { minX = b.MinX; }
+            if (b.MaxX > maxX) { maxX = b.MaxX; }
+            if (b.MinY < minY) { minY = b.MinY; }
+            if (b.MaxY > maxY) { maxY = b.MaxY; }
+            sumW = sumW + (b.MaxX - b.MinX);
+            sumH = sumH + (b.MaxY - b.MinY);
+        }
+        double n = (double)cnt;
+        double avgW = sumW / n;
+        double avgH = sumH / n;
+        double ratioX = (maxX - minX) / (avgW + 1e-6);
+        double ratioY = (maxY - minY) / (avgH + 1e-6);
+        return ratioX >= ratioY;
+    }
+
+    static void QuickSortEntries(List<int> ord, List<CmpEntry> list, bool byX, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        BBox pb = list[ord[lo + (hi - lo) / 2]].Box;
+        double pivot = byX ? pb.MinX : pb.MinY;
+        while (i <= j) {
+            while (true) {
+                BBox bi = list[ord[i]].Box;
+                double vi = byX ? bi.MinX : bi.MinY;
+                if (vi < pivot) { i = i + 1; } else { break; }
+            }
+            while (true) {
+                BBox bj = list[ord[j]].Box;
+                double vj = byX ? bj.MinX : bj.MinY;
+                if (vj > pivot) { j = j - 1; } else { break; }
+            }
+            if (i <= j) {
+                int tmp = ord[i]; ord[i] = ord[j]; ord[j] = tmp;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { DrawingCompare.QuickSortEntries(ord, list, byX, lo, j); }
+        if (i < hi) { DrawingCompare.QuickSortEntries(ord, list, byX, i, hi); }
+    }
+}

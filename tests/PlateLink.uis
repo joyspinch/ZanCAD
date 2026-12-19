@@ -1,0 +1,37 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 200
+clickid EditSelection
+wait 200
+dump tree unlinked.json
+clickid PlateBinding
+wait 200
+dump tree linked.json
+clickid AssistPrompt
+type w=h h=w
+char 13
+wait 200
+dump tree rejected.json
+clickid AssistPrompt
+keydown 65 1
+keyup 65 1
+type h=w*0.6 margin=diameter*2
+char 13
+wait 200
+dump tree preview.json
+clickid PlanApply
+wait 200
+dump tree applied.json
+clickid UndoButton
+wait 200
+clickid RedoButton
+wait 200
+clickid AssistClose
+wait 200
+clickid CmdInput
+type autosavenow
+char 13
+wait 1300
+quit

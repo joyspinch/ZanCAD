@@ -1,0 +1,50 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 210
+clickid EditSelection
+wait 210
+clickid PlateParameters
+wait 210
+clickid LibraryToggle
+wait 210
+dump tree opened.json
+clickid LibrarySearch
+keydown 65 1
+keyup 65 1
+type ure-b
+wait 210
+dump tree filtered.json
+clickid LibraryDelete
+wait 210
+dump tree ask.json
+clickid LibraryDelete
+wait 210
+dump tree removed.json
+clickid LibrarySearch
+keydown 65 1
+keyup 65 1
+type Fixture
+wait 210
+dump tree single.json
+clickid LibraryPrevious
+wait 210
+dump tree prior.json
+clickid LibraryLoad
+wait 210
+dump tree newest.json
+clickid PlanApply
+wait 210
+dump tree applied.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid AssistClose
+wait 210
+clickid SaveButton
+wait 900
+quit

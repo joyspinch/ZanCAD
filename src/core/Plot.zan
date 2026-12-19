@@ -1,0 +1,1316 @@
+using System;
+using Zan.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.IO;
+using Zan.IO.Compression;
+using Zan.Json;
+using System.Text;
+
+// CTB 颜色打印样式表中的单条 ACI 映射。
+public class CtbEntry {
+    public int Aci;
+    public bool UseObjectColor = true;
+    public int PlotColor = 0;          // UseObjectColor=false 时的 ARGB
+    public double LineweightMm = -1.0; // < 0 = 使用对象线宽；>= 0 覆盖线宽(mm)
+    public int Screening = 100;        // 1..100 淡显百分比
+
+    public CtbEntry(int aci) {
+        Aci = aci;
+    }
+
+    public CtbEntry Copy() {
+        CtbEntry c = new CtbEntry(Aci);
+        c.UseObjectColor = UseObjectColor;
+        c.PlotColor = PlotColor;
+        c.LineweightMm = LineweightMm;
+        c.Screening = Screening;
+        return c;
+    }
+}
+
+// 颜色相关打印样式表（CTB）：按 ACI 1..255 映射打印颜色、线宽与淡显。
+public class CtbTable {
+    public string Name;
+    public string Description = "";
+    List<CtbEntry> entries;
+
+    public CtbTable(string name) {
+        Name = name == null || name.Trim() == "" ? "custom.ctb" : name.Trim();
+        entries = new List<CtbEntry>();
+        for (int i = 0; i <= 255; i = i + 1) { entries.Add(new CtbEntry(i)); }
+    }
+
+    public CtbTable Copy() {
+        CtbTable t = new CtbTable(Name);
+        t.Description = Description;
+        for (int i = 0; i <= 255; i = i + 1) { t.entries[i] = entries[i].Copy(); }
+        return t;
+    }
+
+    public CtbEntry Get(int aci) {
+        if (aci < 1 || aci > 255) { return entries[7]; }
+        return entries[aci];
+    }
+
+    public void Set(int aci, bool useObjColor, int plotColor, double lwMm, int screening) {
+        if (aci < 1 || aci > 255) { return; }
+        CtbEntry e = entries[aci];
+        e.UseObjectColor = useObjColor;
+        e.PlotColor = plotColor;
+        e.LineweightMm = lwMm;
+        e.Screening = screening < 1 ? 1 : (screening > 100 ? 100 : screening);
+    }
+
+    public int ApplyColor(int objColor) {
+        int aci = Palette.ToAci(objColor);
+        CtbEntry e = Get(aci);
+        int c = e.UseObjectColor ? objColor : e.PlotColor;
+        int r = Palette.R(c);
+        int g = Palette.G(c);
+        int b = Palette.B(c);
+        if (e.UseObjectColor && r > 235 && g > 235 && b > 235) {
+            r = 0; g = 0; b = 0;
+        }
+        if (e.Screening < 100) {
+            int s = e.Screening < 1 ? 1 : e.Screening;
+            r = 255 - (255 - r) * s / 100;
+            g = 255 - (255 - g) * s / 100;
+            b = 255 - (255 - b) * s / 100;
+        }
+        return Palette.Argb(r, g, b);
+    }
+
+    public double ApplyWidth(int objColor, double objWidthMm) {
+        int aci = Palette.ToAci(objColor);
+        CtbEntry e = Get(aci);
+        if (e.LineweightMm >= 0.0) { return e.LineweightMm < 0.05 ? 0.05 : e.LineweightMm; }
+        return objWidthMm;
+    }
+
+    public static CtbTable Preset(string name) {
+        string low = name.Trim().ToLower();
+        if (low == "monochrome.ctb" || low == "mono") {
+            CtbTable t = new CtbTable("monochrome.ctb");
+            t.Description = "All colors printed in black";
+            for (int aci = 1; aci <= 255; aci = aci + 1) {
+                t.Set(aci, false, Palette.Argb(0, 0, 0), -1.0, 100);
+            }
+            return t;
+        }
+        if (low == "grayscale.ctb" || low == "gray") {
+            CtbTable t = new CtbTable("grayscale.ctb");
+            t.Description = "Colors converted to grayscale";
+            for (int aci = 1; aci <= 255; aci = aci + 1) {
+                int c = Palette.FromAci(aci);
+                int r = Palette.R(c);
+                int g = Palette.G(c);
+                int b = Palette.B(c);
+                int y = (r * 299 + g * 587 + b * 114) / 1000;
+                if (r > 235 && g > 235 && b > 235) { y = 0; }
+                else if (y > 200) { y = 200; }
+                t.Set(aci, false, Palette.Argb(y, y, y), -1.0, 100);
+            }
+            return t;
+        }
+        CtbTable def = new CtbTable(name == "" ? "acad.ctb" : name);
+        def.Description = "Use object colors and lineweights";
+        return def;
+    }
+
+    public string ToText() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# ZanCAD CTB Plot Style Table\n");
+        sb.Append("name=" + Name + "\n");
+        if (Description != "") { sb.Append("description=" + Description + "\n"); }
+        for (int aci = 1; aci <= 255; aci = aci + 1) {
+            CtbEntry e = entries[aci];
+            if (e.UseObjectColor && e.LineweightMm < 0.0 && e.Screening == 100) { continue; }
+            sb.Append("[ACI " + Convert.ToString(aci) + "]\n");
+            sb.Append("color=" + (e.UseObjectColor ? "object" : Palette.Hex(e.PlotColor)) + "\n");
+            sb.Append("lineweight=" + (e.LineweightMm < 0.0 ? "object" : Geo.FmtPrec(e.LineweightMm, 3)) + "\n");
+            sb.Append("screening=" + Convert.ToString(e.Screening) + "\n");
+        }
+        return sb.ToString();
+    }
+
+    static double StandardCtbLineweight(int idx) {
+        double[] std = new double[] {
+            0.00, 0.05, 0.09, 0.13, 0.15, 0.18, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50,
+            0.53, 0.60, 0.70, 0.80, 0.90, 1.00, 1.06, 1.20, 1.40, 1.58, 2.00, 2.11
+        };
+        if (idx >= 0 && idx < std.Length) { return std[idx]; }
+        return -1.0;
+    }
+
+    // 解析 INI 风格 [ACI n] 或 AutoCAD ASCII CTB (aci_table { 0 { ... } } + custom_lineweight_table)。
+    public static CtbTable Parse(string name, string text) {
+        CtbTable t = new CtbTable(name);
+        if (text == null || text == "") { return t; }
+        List<string> lines = text.Replace("\r", "").Split("\n");
+        Dictionary<int, double> customLw = new Dictionary<int, double>();
+        int curAci = -1;
+        bool inAciTable = false;
+        bool inCustomLw = false;
+        int braceDepth = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#") || line.StartsWith(";")) { continue; }
+            if (line.StartsWith("name=")) {
+                string nm = line.Substring(5).Trim();
+                if (nm != "") { t.Name = nm; }
+                continue;
+            }
+            if (line.StartsWith("description=")) {
+                string dv = line.Substring(12).Trim();
+                if (dv.StartsWith("\"") && dv.EndsWith("\"") && dv.Length >= 2) { dv = dv.Substring(1, dv.Length - 2); }
+                t.Description = dv;
+                continue;
+            }
+            if (line.StartsWith("[ACI ") && line.EndsWith("]")) {
+                string numS = line.Substring(5, line.Length - 6).Trim();
+                int idx = 0;
+                if (int.TryParse(numS, out idx) && idx >= 1 && idx <= 255) { curAci = idx; }
+                continue;
+            }
+            if (line.StartsWith("custom_lineweight_table")) { inCustomLw = true; continue; }
+            if (inCustomLw) {
+                if (line == "}") { inCustomLw = false; continue; }
+                int eqLw = line.IndexOf("=");
+                if (eqLw > 0) {
+                    int li = -1; double lv = -1.0;
+                    if (int.TryParse(line.Substring(0, eqLw).Trim(), out li) && double.TryParse(line.Substring(eqLw + 1).Trim(), out lv) && li >= 0) {
+                        customLw[li] = lv;
+                    }
+                }
+                continue;
+            }
+            if (line.StartsWith("aci_table")) { inAciTable = true; braceDepth = 1; continue; }
+            if (inAciTable) {
+                if (line.EndsWith("{")) {
+                    if (braceDepth == 1) {
+                        string kS = line.Substring(0, line.Length - 1).Trim();
+                        int k0 = -1;
+                        if (int.TryParse(kS, out k0) && k0 >= 0 && k0 <= 254) { curAci = k0 + 1; }
+                    }
+                    braceDepth = braceDepth + 1;
+                    continue;
+                }
+                if (line == "}") {
+                    braceDepth = braceDepth - 1;
+                    if (braceDepth <= 1) { curAci = -1; }
+                    if (braceDepth <= 0) { inAciTable = false; }
+                    continue;
+                }
+            }
+            int eq = line.IndexOf("=");
+            if (eq > 0 && curAci >= 1 && curAci <= 255) {
+                string key = line.Substring(0, eq).Trim().ToLower();
+                string val = line.Substring(eq + 1).Trim();
+                if (val.StartsWith("\"") && val.EndsWith("\"") && val.Length >= 2) {
+                    val = val.Substring(1, val.Length - 2);
+                }
+                CtbEntry e = t.entries[curAci];
+                if (key == "color") {
+                    if (val.ToLower() == "object" || val == "-1") { e.UseObjectColor = true; e.PlotColor = 0; }
+                    else {
+                        int col = 0;
+                        long acadCol = 0;
+                        if (Palette.TryParseColor(val, out col)) { e.UseObjectColor = false; e.PlotColor = col; }
+                        else if (long.TryParse(val, out acadCol)) {
+                            if (acadCol == -1) { e.UseObjectColor = true; e.PlotColor = 0; }
+                            else {
+                                long u = acadCol & 0xFFFFFFFFL;
+                                int method = (int)((u >> 24) & 0xFF);
+                                if (method == 0xC2 || method == 0xC0) {
+                                    int cr = (int)((u >> 16) & 0xFF);
+                                    int cg = (int)((u >> 8) & 0xFF);
+                                    int cb = (int)(u & 0xFF);
+                                    e.UseObjectColor = false;
+                                    e.PlotColor = Palette.Argb(cr, cg, cb);
+                                } else if (method == 0xC3) {
+                                    int aciIdx = (int)(u & 0xFF);
+                                    e.UseObjectColor = false;
+                                    e.PlotColor = Palette.FromAci(aciIdx < 1 || aciIdx > 255 ? 7 : aciIdx);
+                                } else {
+                                    int cr = (int)(u & 0xFF);
+                                    int cg = (int)((u >> 8) & 0xFF);
+                                    int cb = (int)((u >> 16) & 0xFF);
+                                    e.UseObjectColor = false;
+                                    e.PlotColor = Palette.Argb(cr, cg, cb);
+                                }
+                            }
+                        }
+                    }
+                } else if (key == "lineweight") {
+                    int lwIdx = -1;
+                    double lw = -1.0;
+                    if (val.ToLower() == "object" || val == "0") { e.LineweightMm = -1.0; }
+                    else if (!val.Contains(".") && int.TryParse(val, out lwIdx) && lwIdx >= 1) {
+                        int tabIdx = lwIdx - 1;
+                        if (customLw.ContainsKey(tabIdx)) { e.LineweightMm = customLw[tabIdx]; }
+                        else { e.LineweightMm = CtbTable.StandardCtbLineweight(tabIdx); }
+                    }
+                    else if (double.TryParse(val, out lw) && lw > 0.0) { e.LineweightMm = lw; }
+                } else if (key == "screening") {
+                    int scr = 100;
+                    if (int.TryParse(val, out scr)) { e.Screening = scr < 1 ? 1 : (scr > 100 ? 100 : scr); }
+                }
+            }
+        }
+        return t;
+    }
+
+    // 解析原生 AutoCAD 二进制（zlib 压缩）或文本 .ctb 字节流。
+    public static CtbTable ParseBytes(string name, byte[] raw) {
+        if (raw == null || raw.Length == 0) { return new CtbTable(name); }
+        int headLen = Math.Min(96, raw.Length);
+        string head = Encoding.GetString(raw, 0, headLen);
+        if (head.Contains("PIAFILEVERSION") && !head.Contains("nocompress")) {
+            // 跳过 ASCII 头 + pmzlibcodec 标记，定位 zlib 流头 (0x78 ...)
+            int zOff = -1;
+            int searchLim = Math.Min(128, raw.Length - 2);
+            for (int i = 16; i < searchLim; i = i + 1) {
+                if (raw[i] == 0x78 && ((int)raw[i] * 256 + (int)raw[i + 1]) % 31 == 0) {
+                    zOff = i;
+                    break;
+                }
+            }
+            if (zOff > 0 && zOff + 2 < raw.Length) {
+                byte[] dec = Deflate.Inflate(raw, zOff + 2, raw.Length - zOff - 2, 4 * 1024 * 1024);
+                if (dec != null && dec.Length > 0) {
+                    return CtbTable.Parse(name, Encoding.GetString(dec, 0, dec.Length));
+                }
+            }
+        }
+        return CtbTable.Parse(name, Encoding.GetString(raw, 0, raw.Length));
+    }
+
+    public static CtbTable LoadFile(string path) {
+        if (path == null || !File.Exists(path)) { return null; }
+        byte[] raw = File.ReadAllBytes(path);
+        return CtbTable.ParseBytes(Path.GetFileName(path), raw);
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name);
+        o.PutStr("desc", Description);
+        JsonValue arr = JsonValue.NewArray();
+        for (int aci = 1; aci <= 255; aci = aci + 1) {
+            CtbEntry e = entries[aci];
+            if (e.UseObjectColor && e.LineweightMm < 0.0 && e.Screening == 100) { continue; }
+            JsonValue eo = JsonValue.NewObject();
+            eo.PutInt("aci", aci);
+            eo.PutBool("useObj", e.UseObjectColor);
+            eo.PutInt("col", e.PlotColor);
+            eo.PutDouble("lw", e.LineweightMm);
+            eo.PutInt("scr", e.Screening);
+            arr.Append(eo);
+        }
+        o.Put("entries", arr);
+    }
+
+    public static CtbTable Read(JsonValue o) {
+        CtbTable t = new CtbTable(o.Str("name", "custom.ctb"));
+        t.Description = o.Str("desc", "");
+        JsonValue arr = o.Get("entries");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue eo = arr.At(i);
+                if (eo == null || !eo.IsObject()) { continue; }
+                int aci = eo.Int("aci", 0);
+                if (aci >= 1 && aci <= 255) {
+                    t.Set(aci, eo.Bool("useObj", true), (int)eo.Long("col", 0), eo.Double("lw", -1.0), eo.Int("scr", 100));
+                }
+            }
+        }
+        return t;
+    }
+}
+
+// 图纸空间视口（PaperSpace Viewport）：把模型空间的局部范围按独立比例与冻结图层投影到图纸矩形框内。
+public class PlotViewport {
+    public double X;
+    public double Y;
+    public double W;
+    public double H;
+    public P2 ViewCenter;
+    public double Scale;       // 图纸 mm / 模型单位；<= 0 表示自动充满
+    public double TwistDeg = 0.0; // 视口视图旋转角（度，对应 DXF VIEWPORT 组码 51）
+    public bool Locked = false;
+    public string Label = "";
+    public List<string> FrozenLayers;
+    public List<P2> ClipPoly;  // 多边形/圆形裁剪视口边界（图纸 mm，>= 3 点生效）
+
+    public PlotViewport(double x, double y, double w, double h, P2 center, double scale) {
+        X = x;
+        Y = y;
+        W = w > 1.0 ? w : 10.0;
+        H = h > 1.0 ? h : 10.0;
+        ViewCenter = center != null ? center.Copy() : new P2(0.0, 0.0);
+        Scale = scale;
+        TwistDeg = 0.0;
+        FrozenLayers = new List<string>();
+        ClipPoly = new List<P2>();
+    }
+
+    public bool HasClip() { return ClipPoly != null && ClipPoly.Count >= 3; }
+
+    public void SetCircleClip(P2 center, double radius, int segs) {
+        ClipPoly = new List<P2>();
+        if (radius <= 0.5) { return; }
+        int n = segs < 12 ? 32 : segs;
+        for (int i = 0; i < n; i = i + 1) {
+            double a = 2.0 * Math.PI * (double)i / (double)n;
+            ClipPoly.Add(new P2(center.X + radius * Math.Cos(a), center.Y + radius * Math.Sin(a)));
+        }
+        X = center.X - radius;
+        Y = center.Y - radius;
+        W = radius * 2.0;
+        H = radius * 2.0;
+    }
+
+    public PlotViewport Copy() {
+        PlotViewport v = new PlotViewport(X, Y, W, H, ViewCenter, Scale);
+        v.TwistDeg = TwistDeg;
+        v.Locked = Locked;
+        v.Label = Label;
+        for (int i = 0; i < FrozenLayers.Count; i = i + 1) { v.FrozenLayers.Add(FrozenLayers[i]); }
+        if (ClipPoly != null) {
+            for (int i = 0; i < ClipPoly.Count; i = i + 1) { v.ClipPoly.Add(ClipPoly[i].Copy()); }
+        }
+        return v;
+    }
+
+    public bool IsLayerVisible(string layer) {
+        for (int i = 0; i < FrozenLayers.Count; i = i + 1) {
+            if (FrozenLayers[i] == layer) { return false; }
+        }
+        return true;
+    }
+
+    public void FreezeLayer(string layer) {
+        if (layer == null || layer == "" || !IsLayerVisible(layer)) { return; }
+        FrozenLayers.Add(layer);
+    }
+
+    public void ThawLayer(string layer) {
+        for (int i = FrozenLayers.Count - 1; i >= 0; i = i - 1) {
+            if (FrozenLayers[i] == layer) { FrozenLayers.RemoveAt(i); }
+        }
+    }
+
+    public string ScaleLabel() {
+        if (Scale <= 0.0) { return "Fit"; }
+        if (Scale >= 1.0) { return Geo.FmtPrec(Scale, 3) + ":1"; }
+        return "1:" + Geo.FmtPrec(1.0 / Scale, 3);
+    }
+
+    public PlotFrame ToFrame(Document doc, PlotSettings ps) {
+        PlotFrame f = new PlotFrame();
+        f.PaperW = ps.PaperW();
+        f.PaperH = ps.PaperH();
+        f.Border = BBox.FromCorners(X, Y, X + W, Y + H);
+        f.DrawArea = f.Border.Copy();
+        f.TitleArea = new BBox();
+        BBox ext = doc.Extents();
+        if (ext.Empty) { ext = BBox.FromCorners(0.0, 0.0, 100.0, 100.0); }
+        double s = Scale;
+        P2 ctr = ViewCenter;
+        if (s <= 0.0) {
+            double mw = Math.Max(ext.Width(), 1e-9);
+            double mh = Math.Max(ext.Height(), 1e-9);
+            s = Math.Min(W / mw, H / mh);
+            ctr = new P2((ext.MinX + ext.MaxX) / 2.0, (ext.MinY + ext.MaxY) / 2.0);
+        }
+        f.ModelArea = BBox.FromCorners(ctr.X - W / (2.0 * s), ctr.Y - H / (2.0 * s), ctr.X + W / (2.0 * s), ctr.Y + H / (2.0 * s));
+        f.S = s;
+        f.Ox = (X + W / 2.0) - ctr.X * s;
+        f.Oy = (Y + H / 2.0) - ctr.Y * s;
+        f.Ok = s > 0.0;
+        return f;
+    }
+
+    public void Write(JsonValue o) {
+        o.PutDouble("x", X); o.PutDouble("y", Y); o.PutDouble("w", W); o.PutDouble("h", H);
+        o.Put("c", Entity.PointJson(ViewCenter));
+        o.PutDouble("s", Scale);
+        if (Math.Abs(TwistDeg) > 1e-6) { o.PutDouble("twist", TwistDeg); }
+        o.PutBool("locked", Locked);
+        if (Label != "") { o.PutStr("lbl", Label); }
+        if (FrozenLayers.Count > 0) {
+            JsonValue fl = JsonValue.NewArray();
+            for (int i = 0; i < FrozenLayers.Count; i = i + 1) { fl.AppendStr(FrozenLayers[i]); }
+            o.Put("frozen", fl);
+        }
+        if (HasClip()) {
+            JsonValue cp = JsonValue.NewArray();
+            for (int i = 0; i < ClipPoly.Count; i = i + 1) { cp.Append(Entity.PointJson(ClipPoly[i])); }
+            o.Put("clip", cp);
+        }
+    }
+
+    public static PlotViewport Read(JsonValue o) {
+        PlotViewport v = new PlotViewport(
+            o.Double("x", 15.0), o.Double("y", 45.0),
+            o.Double("w", 180.0), o.Double("h", 120.0),
+            Entity.ReadPoint(o, "c"), o.Double("s", 0.0)
+        );
+        v.TwistDeg = o.Double("twist", 0.0);
+        v.Locked = o.Bool("locked", false);
+        v.Label = o.Str("lbl", "");
+        JsonValue fl = o.Get("frozen");
+        if (fl != null && fl.IsArray()) {
+            for (int i = 0; i < fl.Count(); i = i + 1) {
+                string ln = fl.At(i).AsString("");
+                if (ln != "") { v.FrozenLayers.Add(ln); }
+            }
+        }
+        JsonValue cp = o.Get("clip");
+        if (cp != null && cp.IsArray()) {
+            for (int i = 0; i < cp.Count(); i = i + 1) {
+                JsonValue pt = cp.At(i);
+                if (pt != null && pt.IsArray() && pt.Count() >= 2) {
+                    v.ClipPoly.Add(new P2(pt.At(0).AsDouble(0.0), pt.At(1).AsDouble(0.0)));
+                }
+            }
+        }
+        return v;
+    }
+}
+
+// 图纸尺寸（毫米，纵向）。
+public class PaperSize {
+    public static List<string> Names() {
+        List<string> n = new List<string>();
+        n.Add("A4"); n.Add("A3"); n.Add("A2"); n.Add("A1"); n.Add("A0");
+        n.Add("Letter"); n.Add("Legal"); n.Add("Tabloid");
+        return n;
+    }
+
+    public static double W(string name) {
+        if (name == "A3") { return 297.0; }
+        if (name == "A2") { return 420.0; }
+        if (name == "A1") { return 594.0; }
+        if (name == "A0") { return 841.0; }
+        if (name == "Letter") { return 215.9; }
+        if (name == "Legal") { return 215.9; }
+        if (name == "Tabloid") { return 279.4; }
+        return 210.0;
+    }
+
+    public static double H(string name) {
+        if (name == "A3") { return 420.0; }
+        if (name == "A2") { return 594.0; }
+        if (name == "A1") { return 841.0; }
+        if (name == "A0") { return 1189.0; }
+        if (name == "Letter") { return 279.4; }
+        if (name == "Legal") { return 355.6; }
+        if (name == "Tabloid") { return 431.8; }
+        return 297.0;
+    }
+
+    public static string Canonical(string name) {
+        List<string> n = PaperSize.Names();
+        for (int i = 0; i < n.Count; i = i + 1) {
+            if (n[i].ToLower() == name.ToLower()) { return n[i]; }
+        }
+        return "";
+    }
+}
+
+// 一张图纸（布局）的打印设置。比例 = 图纸毫米 / 图形单位（1:100 → 0.01）；Fit=true 时自动充满。
+public class PlotSettings {
+    public string Name = "Sheet1";
+    public string Paper = "A3";
+    public bool Landscape = true;
+    public bool Fit = true;
+    public double ScalePaper = 1.0;    // 比例分子（图纸 mm）
+    public double ScaleModel = 1.0;    // 比例分母（图形单位）
+    public bool UseWindow = false;     // false = 图形范围
+    public BBox Window = new BBox();
+    public string Style = "color";     // color / mono / gray
+    public string CtbName = "";        // "" = 使用 Style; 否则按 CtbTable 映射
+    public bool Lineweights = true;
+    public bool TitleBlock = true;
+    public double Margin = 10.0;
+    public string Title = "";
+    public string DrawnBy = "";
+    public string Sheet = "1/1";
+    public List<PlotViewport> Viewports;
+    public List<Entity> PaperEntities; // 图纸空间原生图元（纸张毫米坐标：图框、标题栏、说明文字、表格等）
+
+    public PlotSettings() {
+        Viewports = new List<PlotViewport>();
+        PaperEntities = new List<Entity>();
+    }
+
+    public PlotSettings Copy() {
+        PlotSettings p = new PlotSettings();
+        p.Name = Name; p.Paper = Paper; p.Landscape = Landscape; p.Fit = Fit;
+        p.ScalePaper = ScalePaper; p.ScaleModel = ScaleModel; p.UseWindow = UseWindow; p.Window = Window.Copy();
+        p.Style = Style; p.CtbName = CtbName; p.Lineweights = Lineweights; p.TitleBlock = TitleBlock; p.Margin = Margin;
+        p.Title = Title; p.DrawnBy = DrawnBy; p.Sheet = Sheet;
+        for (int i = 0; i < Viewports.Count; i = i + 1) { p.Viewports.Add(Viewports[i].Copy()); }
+        for (int i = 0; i < PaperEntities.Count; i = i + 1) { p.PaperEntities.Add(PaperEntities[i].Clone()); }
+        return p;
+    }
+
+    public double PaperW() { return Landscape ? PaperSize.H(Paper) : PaperSize.W(Paper); }
+    public double PaperH() { return Landscape ? PaperSize.W(Paper) : PaperSize.H(Paper); }
+
+    // "1:100"、"2:1"、"fit"。成功返回 true。
+    public bool SetScaleText(string s) {
+        string t = s.Trim().ToLower();
+        if (t == "fit" || t == "") { Fit = true; return true; }
+        int colon = t.IndexOf(":");
+        if (colon <= 0) { return false; }
+        double a = 0.0;
+        double b = 0.0;
+        if (!double.TryParse(t.Substring(0, colon), out a) || !double.TryParse(t.Substring(colon + 1), out b)) { return false; }
+        if (a <= 0.0 || b <= 0.0) { return false; }
+        Fit = false;
+        ScalePaper = a;
+        ScaleModel = b;
+        return true;
+    }
+
+    public string ScaleText() {
+        if (Fit) { return "Fit"; }
+        return Geo.Fmt(ScalePaper) + ":" + Geo.Fmt(ScaleModel);
+    }
+
+    public void Write(JsonValue o) {
+        o.PutStr("name", Name); o.PutStr("paper", Paper); o.PutBool("landscape", Landscape); o.PutBool("fit", Fit);
+        o.PutDouble("sp", ScalePaper); o.PutDouble("sm", ScaleModel); o.PutBool("window", UseWindow);
+        if (!Window.Empty) {
+            JsonValue w = JsonValue.NewArray();
+            w.AppendDouble(Window.MinX); w.AppendDouble(Window.MinY); w.AppendDouble(Window.MaxX); w.AppendDouble(Window.MaxY);
+            o.Put("win", w);
+        }
+        o.PutStr("style", Style);
+        if (CtbName != "") { o.PutStr("ctb", CtbName); }
+        o.PutBool("lw", Lineweights); o.PutBool("tb", TitleBlock); o.PutDouble("margin", Margin);
+        o.PutStr("title", Title); o.PutStr("drawnBy", DrawnBy); o.PutStr("sheet", Sheet);
+        if (Viewports.Count > 0) {
+            JsonValue vps = JsonValue.NewArray();
+            for (int i = 0; i < Viewports.Count; i = i + 1) {
+                JsonValue vo = JsonValue.NewObject();
+                Viewports[i].Write(vo);
+                vps.Append(vo);
+            }
+            o.Put("viewports", vps);
+        }
+        if (PaperEntities.Count > 0) {
+            JsonValue pes = JsonValue.NewArray();
+            for (int i = 0; i < PaperEntities.Count; i = i + 1) {
+                JsonValue eo = JsonValue.NewObject();
+                PaperEntities[i].WriteJson(eo);
+                pes.Append(eo);
+            }
+            o.Put("paperEntities", pes);
+        }
+    }
+
+    public static PlotSettings Read(JsonValue o) {
+        return PlotSettings.ReadWithDoc(o, null);
+    }
+
+    public static PlotSettings ReadWithDoc(JsonValue o, Document doc) {
+        PlotSettings p = new PlotSettings();
+        p.Name = o.Str("name", "Sheet1");
+        p.Paper = PaperSize.Canonical(o.Str("paper", "A3"));
+        if (p.Paper == "") { p.Paper = "A3"; }
+        p.Landscape = o.Bool("landscape", true);
+        p.Fit = o.Bool("fit", true);
+        p.ScalePaper = o.Double("sp", 1.0);
+        p.ScaleModel = o.Double("sm", 1.0);
+        p.UseWindow = o.Bool("window", false);
+        JsonValue w = o.Get("win");
+        if (w != null && w.IsArray() && w.Count() == 4) {
+            JsonValue a = w.At(0); JsonValue b = w.At(1); JsonValue c = w.At(2); JsonValue d = w.At(3);
+            if (a != null && b != null && c != null && d != null) {
+                p.Window = BBox.FromCorners(a.AsDouble(0.0), b.AsDouble(0.0), c.AsDouble(0.0), d.AsDouble(0.0));
+            }
+        }
+        p.Style = o.Str("style", "color");
+        p.CtbName = o.Str("ctb", "");
+        p.Lineweights = o.Bool("lw", true);
+        p.TitleBlock = o.Bool("tb", true);
+        p.Margin = o.Double("margin", 10.0);
+        p.Title = o.Str("title", "");
+        p.DrawnBy = o.Str("drawnBy", "");
+        p.Sheet = o.Str("sheet", "1/1");
+        JsonValue vps = o.Get("viewports");
+        if (vps != null && vps.IsArray()) {
+            for (int i = 0; i < vps.Count(); i = i + 1) {
+                JsonValue vo = vps.At(i);
+                if (vo != null && vo.IsObject()) { p.Viewports.Add(PlotViewport.Read(vo)); }
+            }
+        }
+        JsonValue pes = o.Get("paperEntities");
+        if (pes != null && pes.IsArray()) {
+            for (int i = 0; i < pes.Count(); i = i + 1) {
+                JsonValue eo = pes.At(i);
+                if (eo != null && eo.IsObject()) {
+                    Entity pe = EntityIO.FromJson(eo, doc);
+                    if (pe != null) { p.PaperEntities.Add(pe); }
+                }
+            }
+        }
+        return p;
+    }
+}
+
+// 打印版面：图框、标题栏区域、图形区，以及模型 → 图纸的变换（等比 + 平移）。
+public class PlotFrame {
+    public double PaperW;
+    public double PaperH;
+    public BBox Border;      // 图框（图纸 mm）
+    public BBox DrawArea;    // 图形可用区（图纸 mm）
+    public BBox TitleArea;   // 标题栏（图纸 mm），没有时 Empty
+    public BBox ModelArea;   // 打印的模型范围
+    public double S;         // 图纸 mm / 图形单位
+    public double Ox;        // 图纸坐标 = 模型坐标 × S + O
+    public double Oy;
+    public bool Ok;
+    public const double TitleH = 30.0;
+    public const double TitleW = 170.0;
+
+    public static PlotFrame Compute(Document doc, PlotSettings ps) {
+        PlotFrame f = new PlotFrame();
+        f.PaperW = ps.PaperW();
+        f.PaperH = ps.PaperH();
+        double m = ps.Margin;
+        f.Border = BBox.FromCorners(m, m, f.PaperW - m, f.PaperH - m);
+        f.TitleArea = new BBox();
+        f.DrawArea = BBox.FromCorners(m + 2.0, m + 2.0, f.PaperW - m - 2.0, f.PaperH - m - 2.0);
+        if (ps.TitleBlock) {
+            double tw = Math.Min(PlotFrame.TitleW, f.Border.Width());
+            f.TitleArea = BBox.FromCorners(f.Border.MaxX - tw, f.Border.MinY, f.Border.MaxX, f.Border.MinY + PlotFrame.TitleH);
+            f.DrawArea = BBox.FromCorners(m + 2.0, m + PlotFrame.TitleH + 2.0, f.PaperW - m - 2.0, f.PaperH - m - 2.0);
+        }
+        f.ModelArea = ps.UseWindow && !ps.Window.Empty ? ps.Window.Copy() : doc.Extents();
+        if (f.ModelArea.Empty) { f.ModelArea = BBox.FromCorners(0.0, 0.0, 100.0, 100.0); }
+        double mw = Math.Max(f.ModelArea.Width(), 1e-9);
+        double mh = Math.Max(f.ModelArea.Height(), 1e-9);
+        if (ps.Fit) {
+            f.S = Math.Min(f.DrawArea.Width() / mw, f.DrawArea.Height() / mh);
+        } else {
+            f.S = ps.ScalePaper / ps.ScaleModel;
+        }
+        double cx = (f.ModelArea.MinX + f.ModelArea.MaxX) / 2.0;
+        double cy = (f.ModelArea.MinY + f.ModelArea.MaxY) / 2.0;
+        double px = (f.DrawArea.MinX + f.DrawArea.MaxX) / 2.0;
+        double py = (f.DrawArea.MinY + f.DrawArea.MaxY) / 2.0;
+        f.Ox = px - cx * f.S;
+        f.Oy = py - cy * f.S;
+        f.Ok = f.S > 0.0;
+        return f;
+    }
+
+    public double PX(double x) { return x * S + Ox; }
+    public double PY(double y) { return y * S + Oy; }
+    // 图纸 → 模型（预览时把图框画回模型空间）
+    public double MX(double px) { return (px - Ox) / S; }
+    public double MY(double py) { return (py - Oy) / S; }
+
+    // 打印比例的文字（"1:100" 这种，适配时显示实际比例）。
+    public string ScaleLabel() {
+        if (S >= 1.0) { return Geo.FmtPrec(S, 3) + ":1"; }
+        return "1:" + Geo.FmtPrec(1.0 / S, 3);
+    }
+}
+
+// 把图纸输出到 PdfOut。
+public class Plotter {
+    Document doc;
+    PlotSettings ps;
+    PlotFrame frame;
+    PdfOut pdf;
+    CtbTable activeCtb;
+    PlotViewport activeVp = null;
+    double tolModel;
+
+    public static string ExportPdf(Document doc, List<PlotSettings> sheets, string path, string cjk, string fileTitle) {
+        PdfOut pdf = new PdfOut();
+        pdf.CjkFont = cjk;
+        pdf.Title = fileTitle;
+        Plotter.PrepareFonts(doc, pdf);
+        for (int i = 0; i < sheets.Count; i = i + 1) {
+            Plotter p = new Plotter();
+            p.Plot(doc, sheets[i], pdf, fileTitle);
+        }
+        return pdf.Save(path);
+    }
+
+    public static void PrepareFonts(Document doc, PdfOut pdf) {
+        if (doc == null || pdf == null) { return; }
+        for (int i = 0; i < doc.TextStyles.Count; i = i + 1) {
+            TextStyle ts = doc.TextStyles[i];
+            if (ts.Font == "" || ts.IsShx()) { continue; }
+            string p = TtfFont.FindSystemTtf(ts.Font);
+            if (p != "") { pdf.RegisterTtf(ts.Name, p); }
+        }
+        // 若未配置字体但图形含中文/非 ASCII 文本，自动尝试探测系统 CJK TTF 作为默认嵌入回落
+        if (pdf.EmbeddedFontCount() == 0 && Plotter.DocHasNonAsciiText(doc)) {
+            string[] fallbacks = new string[] { "simhei", "simkai", "arial", "DejaVuSans", "LiberationSans-Regular" };
+            for (int fi = 0; fi < fallbacks.Length; fi = fi + 1) {
+                string fp = TtfFont.FindSystemTtf(fallbacks[fi]);
+                if (fp != "" && pdf.RegisterTtf("__auto__", fp)) {
+                    pdf.DefaultTtfAlias = "__auto__";
+                    break;
+                }
+            }
+        }
+    }
+
+    static bool HasNonAscii(string s) {
+        if (s == null) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if ((int)s[i] > 127) { return true; }
+        }
+        return false;
+    }
+
+    static bool DocHasNonAsciiText(Document doc) {
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (e is TextEnt && Plotter.HasNonAscii(((TextEnt)e).Text)) { return true; }
+            if (e is MTextEnt && Plotter.HasNonAscii(((MTextEnt)e).Text)) { return true; }
+            if (e is LeaderEnt && Plotter.HasNonAscii(((LeaderEnt)e).Text)) { return true; }
+            if (e is DimBase && Plotter.HasNonAscii(((DimBase)e).Label())) { return true; }
+            if (e is TableEnt) {
+                TableEnt tb = (TableEnt)e;
+                for (int ci = 0; ci < tb.Cells.Count; ci = ci + 1) {
+                    if (Plotter.HasNonAscii(tb.Cells[ci].Text)) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    public void Plot(Document d, PlotSettings s, PdfOut out1, string fileTitle) {
+        doc = d;
+        ps = s;
+        pdf = out1;
+        activeCtb = ps.CtbName != "" ? doc.FindCtb(ps.CtbName) : null;
+        frame = PlotFrame.Compute(d, s);
+        pdf.BeginPage(frame.PaperW, frame.PaperH);
+        if (ps.Viewports != null && ps.Viewports.Count > 0) {
+            PlotFrame sheetFrame = frame;
+            int black = Palette.Argb(0, 0, 0);
+            for (int vi = 0; vi < ps.Viewports.Count; vi = vi + 1) {
+                PlotViewport vp = ps.Viewports[vi];
+                frame = vp.ToFrame(d, s);
+                tolModel = 0.05 / Math.Max(frame.S, 1e-12);
+                bool polyClip = vp.HasClip();
+                if (polyClip) {
+                    List<double> cxy = new List<double>();
+                    for (int ci = 0; ci < vp.ClipPoly.Count; ci = ci + 1) {
+                        cxy.Add(vp.ClipPoly[ci].X); cxy.Add(vp.ClipPoly[ci].Y);
+                    }
+                    pdf.PushClipPoly(cxy);
+                } else {
+                    pdf.PushClip(vp.X, vp.Y, vp.W, vp.H);
+                }
+                bool hasTwist = Math.Abs(vp.TwistDeg) > 1e-6;
+                if (hasTwist) {
+                    pdf.PushRotate(vp.X + vp.W * 0.5, vp.Y + vp.H * 0.5, vp.TwistDeg);
+                }
+                double diag = hasTwist ? Math.Sqrt(vp.W * vp.W + vp.H * vp.H) * 0.5 : 0.0;
+                BBox q = hasTwist
+                    ? BBox.FromCorners(frame.MX(vp.X + vp.W * 0.5 - diag), frame.MY(vp.Y + vp.H * 0.5 - diag),
+                                       frame.MX(vp.X + vp.W * 0.5 + diag), frame.MY(vp.Y + vp.H * 0.5 + diag))
+                    : BBox.FromCorners(frame.MX(vp.X), frame.MY(vp.Y), frame.MX(vp.X + vp.W), frame.MY(vp.Y + vp.H));
+                PlotBox(q, vp);
+                if (hasTwist) { pdf.PopClip(); }
+                pdf.PopClip();
+                pdf.SetStroke(black, 0.25, null);
+                if (polyClip) {
+                    List<double> bxy = new List<double>();
+                    for (int ci = 0; ci <= vp.ClipPoly.Count; ci = ci + 1) {
+                        P2 pt = vp.ClipPoly[ci % vp.ClipPoly.Count];
+                        bxy.Add(pt.X); bxy.Add(pt.Y);
+                    }
+                    pdf.Polyline(bxy);
+                } else {
+                    pdf.Rect(vp.X, vp.Y, vp.W, vp.H);
+                }
+            }
+            frame = sheetFrame;
+        } else {
+            tolModel = 0.05 / Math.Max(frame.S, 1e-12);   // 图纸上 0.05mm 的弦高
+            pdf.PushClip(frame.DrawArea.MinX, frame.DrawArea.MinY, frame.DrawArea.Width(), frame.DrawArea.Height());
+            BBox q = BBox.FromCorners(frame.MX(frame.DrawArea.MinX), frame.MY(frame.DrawArea.MinY), frame.MX(frame.DrawArea.MaxX), frame.MY(frame.DrawArea.MaxY));
+            PlotBox(q, null);
+            pdf.PopClip();
+        }
+        DrawFrame(fileTitle);
+        // 绘制图纸空间实体（1:1 纸张毫米坐标，如布局标题栏、说明注释、明细表等）
+        if (ps.PaperEntities != null && ps.PaperEntities.Count > 0) {
+            PlotFrame savedFrame = frame;
+            PlotFrame paperFrame = new PlotFrame();
+            paperFrame.PaperW = savedFrame.PaperW;
+            paperFrame.PaperH = savedFrame.PaperH;
+            paperFrame.S = 1.0;
+            paperFrame.Ox = 0.0;
+            paperFrame.Oy = 0.0;
+            paperFrame.Ok = true;
+            frame = paperFrame;
+            tolModel = 0.05;
+            BBox pageBox = BBox.FromCorners(0.0, 0.0, paperFrame.PaperW, paperFrame.PaperH);
+            for (int pi = 0; pi < ps.PaperEntities.Count; pi = pi + 1) {
+                Entity pe = ps.PaperEntities[pi];
+                if (!doc.IsVisible(pe) || !doc.IsPlottable(pe)) { continue; }
+                DrawEntity(pe, null, pageBox, 0);
+            }
+            frame = savedFrame;
+        }
+        pdf.EndPage();
+    }
+
+    void PlotBox(BBox q, PlotViewport vp) {
+        activeVp = vp;
+        List<Entity> ents = doc.Query(q);
+        // 保持图纸里的绘制顺序（查询结果顺序不确定）
+        Dictionary<int, bool> want = new Dictionary<int, bool>();
+        for (int i = 0; i < ents.Count; i = i + 1) { want.Add(ents[i].Id, true); }
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (!want.ContainsKey(e.Id) || !doc.IsPlottable(e)) { continue; }
+            if (vp != null && !vp.IsLayerVisible(e.Layer)) { continue; }
+            DrawEntity(e, null, q, 0);
+        }
+        activeVp = null;
+    }
+
+    // 打印样式下的颜色：优先 CTB 映射；否则彩色时白色（ACI 7）打成黑色；单色全黑；灰度按亮度。
+    int PlotColorRgb(int c) {
+        if (activeCtb != null) { return activeCtb.ApplyColor(c); }
+        if (ps.Style == "mono") { return Palette.Argb(0, 0, 0); }
+        int r = Palette.R(c);
+        int g = Palette.G(c);
+        int b = Palette.B(c);
+        if (r > 235 && g > 235 && b > 235) { return Palette.Argb(0, 0, 0); }
+        if (ps.Style == "gray") {
+            int y = (r * 299 + g * 587 + b * 114) / 1000;
+            if (y > 200) { y = 200; }
+            return Palette.Argb(y, y, y);
+        }
+        return c;
+    }
+
+    int PlotColor(ResolvedStyle st) {
+        return PlotColorRgb(st.Color);
+    }
+
+    double WidthMm(ResolvedStyle st) {
+        double objW = !ps.Lineweights ? 0.18 : (double)st.LineWeight / 100.0;
+        if (objW < 0.1) { objW = 0.1; }
+        if (activeCtb != null) { return activeCtb.ApplyWidth(st.Color, objW); }
+        return objW;
+    }
+
+    List<double> DashMm(ResolvedStyle st) {
+        List<double> pat = doc.LineTypePattern(st.LineType);
+        List<double> outp = new List<double>();
+        for (int i = 0; i < pat.Count; i = i + 1) { outp.Add(pat[i] * doc.LtScale * frame.S); }
+        // 图纸上一个周期不足 0.5mm 时按实线打印
+        double len = 0.0;
+        for (int i = 0; i < outp.Count; i = i + 1) { len = len + Math.Abs(outp[i]); }
+        if (len < 0.5) { outp.Clear(); }
+        return outp;
+    }
+
+    void DrawStyledText(string text, P2 origin, double h, double rotDeg, string styleName, int col) {
+        DrawStyledTextEx(text, origin, h, rotDeg, 1.0, 0.0, 0, styleName, col);
+    }
+
+    void DrawStyledTextEx(string text, P2 origin, double h, double rotDeg, double widthFactor, double oblique, int genFlags, string styleName, int col) {
+        DrawStyledTextFull(text, origin, h, rotDeg, widthFactor, oblique, genFlags, false, styleName, col);
+    }
+
+    void DrawStyledTextFull(string text, P2 origin, double h, double rotDeg, double widthFactor, double oblique, int genFlags, bool bold, string styleName, int col) {
+        if (text == null || text == "") { return; }
+        TextStyle ts = doc.FindTextStyle(styleName);
+        bool isVert = ts != null && ts.Vertical;
+        double baseWf = ts != null && ts.WidthFactor > 1e-4 ? ts.WidthFactor : 1.0;
+        double entWf = widthFactor > 1e-4 ? widthFactor : 1.0;
+        double wf = baseWf * entWf;
+        double ob = (ts != null ? ts.Oblique : 0.0) + oblique;
+        bool forceShx = isVert || genFlags != 0 || bold || Math.Abs(wf - 1.0) > 0.03 || Math.Abs(ob) > 0.5;
+        bool useShx = (ts != null && ts.IsShx() && pdf.FindTtf(styleName) == null) || forceShx;
+        if (useShx) {
+            ShxFont sf = ts != null ? ts.ResolveShx() : null;
+            if (sf == null && forceShx) { sf = ShxFont.BuiltInSimplex(); }
+            if (sf != null && sf.CanStroke(text)) {
+                List<double> segs = new List<double>();
+                if (isVert) {
+                    sf.StrokeTextVerticalFlatEx(text, origin.X, origin.Y, h, wf, ob, rotDeg, genFlags, segs);
+                } else {
+                    sf.StrokeTextFlatEx(text, origin.X, origin.Y, h, wf, ob, rotDeg, genFlags, segs);
+                }
+                if (segs.Count >= 4) {
+                    double sw = Math.Max(0.10, Math.Min(0.35, h * frame.S * 0.08));
+                    if (bold) { sw = Math.Min(0.65, sw * 1.8); }
+                    pdf.SetStroke(col, sw, null);
+                    for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                        pdf.Line(frame.PX(segs[k]), frame.PY(segs[k + 1]), frame.PX(segs[k + 2]), frame.PY(segs[k + 3]));
+                    }
+                    return;
+                }
+            }
+        }
+        pdf.TextWithStyle(frame.PX(origin.X), frame.PY(origin.Y), h * frame.S, rotDeg, text, col, styleName);
+    }
+
+    void DrawImageEntity(ImageEnt im, ResolvedStyle st, int col) {
+        im.EnsureMetrics();
+        if (im.PixelW > 0 && im.PixelH > 0 && im.FilePath != "" && File.Exists(im.FilePath)) {
+            int nPx = im.PixelW * im.PixelH;
+            nint buf = NativeMemory.Alloc(nPx * 4);
+            if (buf != 0) {
+                try {
+                    int copied = ImageCodec.CopyArgb(im.FilePath, buf, nPx);
+                    if (copied > 0) {
+                        Span<int> src = new Span<int>(buf, nPx);
+                        byte[] rgb = new byte[nPx * 3];
+                        int fade = Math.Max(0, Math.Min(90, im.Fade));
+                        int keep = 100 - fade;
+                        for (int pi = 0; pi < nPx; pi = pi + 1) {
+                            int argb = src[pi];
+                            int a = (argb >> 24) & 255;
+                            int r = (argb >> 16) & 255;
+                            int g = (argb >> 8) & 255;
+                            int b = argb & 255;
+                            int eff = a * keep / 100;
+                            if (eff < 255) {
+                                r = (r * eff + 255 * (255 - eff)) / 255;
+                                g = (g * eff + 255 * (255 - eff)) / 255;
+                                b = (b * eff + 255 * (255 - eff)) / 255;
+                            }
+                            int o = pi * 3;
+                            rgb[o] = (byte)r;
+                            rgb[o + 1] = (byte)g;
+                            rgb[o + 2] = (byte)b;
+                        }
+                        bool clipOn = im.HasClip();
+                        if (clipOn) {
+                            List<P2> bnd = im.BoundaryWorld();
+                            List<double> cxy = new List<double>();
+                            for (int k = 0; k < bnd.Count; k = k + 1) { cxy.Add(frame.PX(bnd[k].X)); cxy.Add(frame.PY(bnd[k].Y)); }
+                            pdf.PushClipPoly(cxy);
+                        }
+                        pdf.Image(frame.PX(im.P.X), frame.PY(im.P.Y), im.W * frame.S, im.H * frame.S, im.Rot, rgb, im.PixelW, im.PixelH);
+                        if (clipOn) { pdf.PopClip(); }
+                    }
+                } finally {
+                    NativeMemory.Free(buf);
+                }
+            }
+        }
+        if (im.ShowFrame) {
+            pdf.SetStroke(col, WidthMm(st), DashMm(st));
+            List<P2> cs = im.BoundaryWorld();
+            if (cs.Count >= 3) {
+                List<double> xy = new List<double>();
+                for (int k = 0; k < cs.Count; k = k + 1) { xy.Add(frame.PX(cs[k].X)); xy.Add(frame.PY(cs[k].Y)); }
+                xy.Add(frame.PX(cs[0].X)); xy.Add(frame.PY(cs[0].Y));
+                pdf.Polyline(xy);
+            }
+        }
+    }
+
+    void DrawEntity(Entity e, ResolvedStyle parent, BBox clipBox, int depth) {
+        ResolvedStyle st = doc.ResolveStyle(e, parent);
+        if (e is InsertEnt) {
+            if (depth > 12) { return; }
+            List<Entity> w = ((InsertEnt)e).World();
+            for (int i = 0; i < w.Count; i = i + 1) {
+                Entity part = w[i];
+                bool inherit = part.Layer == "0";
+                if (!inherit && (!doc.IsVisible(part) || !doc.IsPlottable(part))) { continue; }
+                if (!inherit && activeVp != null && !activeVp.IsLayerVisible(part.Layer)) { continue; }
+                DrawEntity(part, st, clipBox, depth + 1);
+            }
+            return;
+        }
+        int col = PlotColor(st);
+        if (e is XlineEnt) {
+            double[] seg = ((XlineEnt)e).ClipInBox(clipBox);
+            if (seg == null) { return; }
+            pdf.SetStroke(col, WidthMm(st), DashMm(st));
+            pdf.Line(frame.PX(seg[0]), frame.PY(seg[1]), frame.PX(seg[2]), frame.PY(seg[3]));
+            return;
+        }
+        if (e is TextEnt) {
+            TextEnt t = (TextEnt)e;
+            double effH = t.Annotative ? (t.H / Math.Max(frame.S, 1e-6)) : t.H;
+            List<string> lines = t.Lines();
+            for (int k = 0; k < lines.Count; k = k + 1) {
+                P2 orig = t.Annotative ? new P2(t.P.X + Math.Sin(Geo.Rad(t.Rot)) * effH * 1.4 * (double)k, t.P.Y - Math.Cos(Geo.Rad(t.Rot)) * effH * 1.4 * (double)k) : t.LineOrigin(k);
+                DrawStyledTextEx(lines[k], orig, effH, t.Rot, t.WidthFactor, t.Oblique, t.GenFlags, t.StyleName, col);
+            }
+            return;
+        }
+        if (e is MTextEnt) {
+            MTextEnt mt = (MTextEnt)e;
+            if (mt.HasBgMask()) {
+                List<P2> mcs = mt.BgMaskCorners();
+                List<double> lp = new List<double>();
+                for (int k = 0; k < mcs.Count; k = k + 1) {
+                    lp.Add(frame.PX(mcs[k].X));
+                    lp.Add(frame.PY(mcs[k].Y));
+                }
+                List<List<double>> mloops = new List<List<double>>();
+                mloops.Add(lp);
+                int maskCol = (mt.BgMask & 2) != 0 || mt.BgColor == 0 ? Palette.Argb(255, 255, 255) : PlotColorRgb(mt.BgColor);
+                pdf.SetFill(maskCol);
+                pdf.FillLoops(mloops);
+            }
+            TextStyle ts = doc.FindTextStyle(mt.StyleName);
+            if (DxfText.HasRichFormatting(mt.Text)) {
+                List<MTextLayoutItem> items = DxfText.LayoutRichMText(mt, ts);
+                int gfl = mt.FlipY ? 4 : 0;
+                for (int i = 0; i < items.Count; i = i + 1) {
+                    MTextLayoutItem it = items[i];
+                    int rc = it.Color != 0 ? PlotColorRgb(it.Color) : col;
+                    if (it.IsLine) {
+                        P2 pa = mt.LocalToWorld(it.X, it.Y);
+                        P2 pb = mt.LocalToWorld(it.X2, it.Y2);
+                        double lw = Math.Max(0.10, Math.Min(0.35, it.H * frame.S * 0.06));
+                        pdf.SetStroke(rc, lw, null);
+                        pdf.Line(frame.PX(pa.X), frame.PY(pa.Y), frame.PX(pb.X), frame.PY(pb.Y));
+                    } else {
+                        P2 orig = mt.FlipY ? mt.LocalToWorld(it.X, it.Y + it.H) : mt.LocalToWorld(it.X, it.Y);
+                        double runWf = it.WidthFactor > 1e-4 ? it.WidthFactor : 1.0;
+                        double runOb = it.Italic ? (it.Oblique - 15.0) : it.Oblique;
+                        DrawStyledTextFull(it.Text, orig, it.H, mt.Rot, runWf, runOb, gfl, it.Bold, mt.StyleName, rc);
+                    }
+                }
+                return;
+            }
+            List<string> lines = mt.WrappedLines();
+            double bw = mt.BlockWidth();
+            double bh = mt.BlockHeight();
+            double effMtH = mt.Annotative ? (mt.H / Math.Max(frame.S, 1e-6)) : mt.H;
+            int gflPlain = mt.FlipY ? 4 : 0;
+            double radPlain = Geo.Rad(mt.Rot);
+            double fdx = mt.FlipY ? effMtH * Math.Sin(radPlain) : 0.0;
+            double fdy = mt.FlipY ? -effMtH * Math.Cos(radPlain) : 0.0;
+            for (int k = 0; k < lines.Count; k = k + 1) {
+                P2 lo = mt.LineOrigin(k, lines, bw, bh);
+                DrawStyledTextEx(lines[k], new P2(lo.X + fdx, lo.Y + fdy), effMtH, mt.Rot, 1.0, 0.0, gflPlain, mt.StyleName, col);
+            }
+            return;
+        }
+        if (e is AttDefEnt) {
+            AttDefEnt ad = (AttDefEnt)e;
+            if (!ad.IsInvisible()) {
+                TextEnt t = ad.AsTextEnt(null);
+                DrawStyledTextEx(t.Text, t.P, t.H, t.Rot, t.WidthFactor, t.Oblique, t.GenFlags, t.StyleName, col);
+            }
+            return;
+        }
+        if (e is ImageEnt) {
+            DrawImageEntity((ImageEnt)e, st, col);
+            return;
+        }
+        if (e is PointEnt) {
+            PointEnt pt = (PointEnt)e;
+            double halfModel = doc.PdSize > 0.0 ? doc.PdSize * 0.5 : 1.5 / Math.Max(frame.S, 1e-6);
+            List<double> segs = new List<double>();
+            bool drawDot = false; bool drawCircle = false; bool drawSquare = false;
+            PointEnt.BuildSymbol(pt.P, doc.PdMode, halfModel, segs, out drawDot, out drawCircle, out drawSquare);
+            double px = frame.PX(pt.P.X);
+            double py = frame.PY(pt.P.Y);
+            if (drawDot) {
+                pdf.SetFill(col);
+                List<List<double>> loops = new List<List<double>>();
+                List<double> lp = new List<double>();
+                double dr = 0.25;
+                lp.Add(px - dr); lp.Add(py - dr);
+                lp.Add(px + dr); lp.Add(py - dr);
+                lp.Add(px + dr); lp.Add(py + dr);
+                lp.Add(px - dr); lp.Add(py + dr);
+                loops.Add(lp);
+                pdf.FillLoops(loops);
+            }
+            pdf.SetStroke(col, WidthMm(st), null);
+            if (drawCircle) {
+                double pr = halfModel * frame.S;
+                List<double> cxy = new List<double>();
+                for (int k = 0; k <= 24; k = k + 1) {
+                    double ang = (double)k * 6.283185307179586 / 24.0;
+                    cxy.Add(px + pr * Math.Cos(ang));
+                    cxy.Add(py + pr * Math.Sin(ang));
+                }
+                pdf.Polyline(cxy);
+            }
+            for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                pdf.Line(frame.PX(segs[k]), frame.PY(segs[k + 1]), frame.PX(segs[k + 2]), frame.PY(segs[k + 3]));
+            }
+            return;
+        }
+        if (e is PolyEnt && (((PolyEnt)e).HasVariableWidth() || ((PolyEnt)e).GlobalWidth > 1e-6)) {
+            PolyEnt pl = (PolyEnt)e;
+            List<List<P2>> ribbons = pl.WidthRibbonLoops(0.05);
+            if (ribbons.Count > 0) {
+                pdf.SetFill(col);
+                for (int i = 0; i < ribbons.Count; i = i + 1) {
+                    List<double> xy = new List<double>();
+                    for (int k = 0; k < ribbons[i].Count; k = k + 1) { xy.Add(frame.PX(ribbons[i][k].X)); xy.Add(frame.PY(ribbons[i][k].Y)); }
+                    List<List<double>> floops = new List<List<double>>();
+                    floops.Add(xy);
+                    pdf.FillLoops(floops);
+                }
+            }
+            pdf.SetStroke(col, WidthMm(st), DashMm(st));
+            int pn = pl.Pts.Count;
+            int segN = pl.Closed ? pn : pn - 1;
+            for (int i = 0; i < segN; i = i + 1) {
+                if (pl.StartWidthAt(i) > 1e-9 || pl.EndWidthAt(i) > 1e-9) { continue; }
+                P2 pa = pl.Pts[i];
+                P2 pb = pl.Pts[(i + 1) % pn];
+                double bg = pl.BulgeAt(i);
+                if (Math.Abs(bg) <= 1e-12) {
+                    pdf.Line(frame.PX(pa.X), frame.PY(pa.Y), frame.PX(pb.X), frame.PY(pb.Y));
+                } else {
+                    List<P2> arcPts = new List<P2>();
+                    Kernel.Tessellate(Kernel.BulgePrim(pa, pb, bg), 0.05, arcPts, true);
+                    if (arcPts.Count >= 2) {
+                        List<double> xy = new List<double>();
+                        for (int k = 0; k < arcPts.Count; k = k + 1) { xy.Add(frame.PX(arcPts[k].X)); xy.Add(frame.PY(arcPts[k].Y)); }
+                        pdf.Polyline(xy);
+                    }
+                }
+            }
+            return;
+        }
+        if (e is HatchEnt) {
+            HatchEnt h = (HatchEnt)e;
+            if (h.IsSolid()) {
+                pdf.SetFill(col);
+                List<List<P2>> eff = h.EffectiveLoops();
+                List<List<double>> loops = new List<List<double>>();
+                for (int i = 0; i < eff.Count; i = i + 1) {
+                    List<double> xy = new List<double>();
+                    for (int k = 0; k < eff[i].Count; k = k + 1) { xy.Add(frame.PX(eff[i][k].X)); xy.Add(frame.PY(eff[i][k].Y)); }
+                    loops.Add(xy);
+                }
+                pdf.FillLoops(loops);
+            } else {
+                pdf.SetStroke(col, 0.13, null);
+                List<double> segs = h.PatternSegments();
+                for (int k = 0; k + 3 < segs.Count; k = k + 4) {
+                    pdf.Line(frame.PX(segs[k]), frame.PY(segs[k + 1]), frame.PX(segs[k + 2]), frame.PY(segs[k + 3]));
+                }
+            }
+            return;
+        }
+        if (e is WipeoutEnt) {
+            WipeoutEnt wo = (WipeoutEnt)e;
+            if (wo.Pts.Count >= 3) {
+                List<List<double>> loops = new List<List<double>>();
+                List<double> lp = new List<double>();
+                for (int k = 0; k < wo.Pts.Count; k = k + 1) {
+                    lp.Add(frame.PX(wo.Pts[k].X));
+                    lp.Add(frame.PY(wo.Pts[k].Y));
+                }
+                loops.Add(lp);
+                pdf.SetFill(Palette.Argb(255, 255, 255));
+                pdf.FillLoops(loops);
+                if (wo.ShowFrame) {
+                    pdf.SetStroke(col, WidthMm(st), DashMm(st));
+                    lp.Add(frame.PX(wo.Pts[0].X));
+                    lp.Add(frame.PY(wo.Pts[0].Y));
+                    pdf.Polyline(lp);
+                }
+            }
+            return;
+        }
+        pdf.SetStroke(col, WidthMm(st), DashMm(st));
+        List<List<P2>> polys = new List<List<P2>>();
+        e.Outline(polys, tolModel);
+        for (int i = 0; i < polys.Count; i = i + 1) {
+            List<P2> pl = polys[i];
+            List<double> xy = new List<double>();
+            for (int k = 0; k < pl.Count; k = k + 1) { xy.Add(frame.PX(pl[k].X)); xy.Add(frame.PY(pl[k].Y)); }
+            pdf.Polyline(xy);
+        }
+        if (e is DimBase) {
+            TextEnt lt = ((DimBase)e).LabelText();
+            DrawStyledText(lt.Text, lt.P, lt.H, lt.Rot, lt.StyleName, col);
+        } else if (e is LeaderEnt) {
+            List<TextEnt> lts = ((LeaderEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                DrawStyledText(lts[i].Text, lts[i].P, lts[i].H, lts[i].Rot, lts[i].StyleName, col);
+            }
+        } else if (e is ToleranceEnt) {
+            List<TextEnt> lts = ((ToleranceEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                TextEnt lt = lts[i];
+                DrawStyledText(lt.Text, lt.P, lt.H, lt.Rot, lt.StyleName, col);
+            }
+        } else if (e is TableEnt) {
+            List<TextEnt> lts = ((TableEnt)e).LabelTexts();
+            for (int i = 0; i < lts.Count; i = i + 1) {
+                TextEnt lt = lts[i];
+                DrawStyledText(lt.Text, lt.P, lt.H, lt.Rot, lt.StyleName, col);
+            }
+        }
+    }
+
+    // 图框 + 标题栏。标题栏字段名用当前界面语言。
+    void DrawFrame(string fileTitle) {
+        int black = Palette.Argb(0, 0, 0);
+        pdf.SetStroke(black, 0.5, null);
+        pdf.Rect(frame.Border.MinX, frame.Border.MinY, frame.Border.Width(), frame.Border.Height());
+        if (!ps.TitleBlock) { return; }
+        BBox t = frame.TitleArea;
+        pdf.Rect(t.MinX, t.MinY, t.Width(), t.Height());
+        pdf.SetStroke(black, 0.25, null);
+        // 两行三列：标题占上面一整行；下面一行：比例 / 日期 / 图号；最右：绘制人
+        double rowH = t.Height() / 2.0;
+        pdf.Line(t.MinX, t.MinY + rowH, t.MaxX, t.MinY + rowH);
+        double c1 = t.MinX + t.Width() * 0.25;
+        double c2 = t.MinX + t.Width() * 0.5;
+        double c3 = t.MinX + t.Width() * 0.75;
+        pdf.Line(c1, t.MinY, c1, t.MinY + rowH);
+        pdf.Line(c2, t.MinY, c2, t.MinY + rowH);
+        pdf.Line(c3, t.MinY, c3, t.MinY + rowH);
+        string title = ps.Title != "" ? ps.Title : fileTitle;
+        double lab = 2.0;
+        double val = 3.5;
+        pdf.Text(t.MinX + 2.0, t.MaxY - lab - 1.5, lab, 0.0, I18n.T("Title"), black);
+        pdf.Text(t.MinX + 2.0, t.MinY + rowH + 3.0, 6.0, 0.0, Plotter.Fit(title, t.Width() - 4.0, 6.0), black);
+        // "Scale" 在命令里是"缩放"，标题栏里是"比例"：用 @plot 后缀区分
+        string scaleLabel = I18n.T("Scale@plot");
+        if (scaleLabel.Contains("@")) { scaleLabel = "Scale"; }
+        string[] labels = new string[] { scaleLabel, I18n.T("Date"), I18n.T("Sheet"), I18n.T("Drawn by") };
+        string[] values = new string[] { frame.ScaleLabel(), Plotter.Today(), ps.Sheet, ps.DrawnBy };
+        double[] xs = new double[] { t.MinX, c1, c2, c3 };
+        for (int i = 0; i < 4; i = i + 1) {
+            pdf.Text(xs[i] + 2.0, t.MinY + rowH - lab - 1.5, lab, 0.0, labels[i], black);
+            pdf.Text(xs[i] + 2.0, t.MinY + 2.5, val, 0.0, Plotter.Fit(values[i], t.Width() * 0.25 - 4.0, val), black);
+        }
+    }
+
+    // 太长的文字截断到宽度内（加省略号）。
+    static string Fit(string s, double maxW, double h) {
+        if (PdfOut.TextWidthMm(s, h) <= maxW) { return s; }
+        List<int> cps = PdfOut.CodePoints(s);
+        string outp = "";
+        for (int i = 0; i < cps.Count; i = i + 1) {
+            string next = outp + DxfText.FromCodePoint(cps[i]);
+            if (PdfOut.TextWidthMm(next + "...", h) > maxW) { break; }
+            outp = next;
+        }
+        return outp + "...";
+    }
+
+    public static string Today() {
+        DateTime d = DateTime.Now();
+        return d.ToString().Substring(0, 10);
+    }
+}

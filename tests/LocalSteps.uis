@@ -1,0 +1,58 @@
+redraw full
+wait 1800
+redraw full
+clickid AssistButton
+wait 210
+clickid AssistPrompt
+wait 210
+type rect 120 80; slot 4 5
+clickid LocalPlan
+wait 210
+dump tree invalid.json
+clickid AssistPrompt
+wait 210
+keydown 65 1
+keyup 65 1
+type rect 120 80; circle 6 20 40; circle 6 100 40; circle 6 60 40
+clickid LocalPlan
+wait 210
+dump tree full.json
+clickid StepPrev
+wait 210
+clickid StepOnly
+wait 210
+dump tree single.json
+clickid StepToggle
+wait 210
+dump tree empty.json
+keydown 27 0
+keyup 27 0
+wait 240
+dump tree escaped.json
+clickid LocalPlan
+wait 210
+clickid StepPrev
+wait 210
+clickid StepOnly
+wait 210
+clickid StepAll
+wait 210
+clickid StepToggle
+wait 210
+dump tree chosen.json
+clickid PlanApply
+wait 210
+dump tree applied.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid AssistClose
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 900
+quit

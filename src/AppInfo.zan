@@ -1,0 +1,54 @@
+using System;
+using Zan.Gui;
+
+// 版本与构建信息（发布时更新 Version）。
+public class AppInfo {
+    public const string Name = "ZanCAD";
+    public const string Version = "1.0.0-beta.1";
+    public const string Copyright = "© 2026 ZanCAD Contributors (MIT License)";
+    public const long ReleaseDate = 1795564800;   // 2026-11-25
+    // 更新发布地址（对象存储 / CDN 上 stable.json、beta.json 所在目录）。域名确定前为空：
+    // 为空时不做任何自动检查；测试或内网镜像可用 UPDATE URL <地址> 覆盖。
+    public const string UpdateBase = "";
+
+    public static string Platform() {
+        #if WINDOWS
+        return "Windows";
+        #elif LINUX
+        return "Linux";
+        #else
+        return "macOS";
+        #endif
+    }
+
+    // Zan 运行时崩溃日志目录（与运行时 rt_crash 的规则一致）。
+    public static string CrashLogDir(string home) {
+        #if WINDOWS
+        string la = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        return (la != null && la != "" ? la : home) + "\\Zan\\logs";
+        #elif LINUX
+        string cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (cache != null && cache != "") { return cache + "/zan/logs"; }
+        return home + "/.cache/zan/logs";
+        #else
+        return home + "/Library/Caches/Zan/logs";
+        #endif
+    }
+}
+
+// 后台节拍：每隔 ms 毫秒把 OnTick 投递到 UI 线程（窗口空闲时也会触发，用于心跳与自动保存）。
+public class Ticker {
+    public static Action OnTick;
+
+    public static async void Loop(int ms) {
+        while (true) {
+            await Task.Delay(ms);
+            Zan.Gui.Dispatcher.Post(Ticker.Fire);
+        }
+    }
+
+    static void Fire() {
+        Action a = Ticker.OnTick;
+        if (a != null) { a(); }
+    }
+}

@@ -1,0 +1,53 @@
+using System;
+using Zan.Json;
+
+// Every step is a checked, standalone creation. Selection edits never enter this path.
+public class DesignSteps {
+    public List<DesignPlan> Plans = new List<DesignPlan>();
+    public List<bool> Included = new List<bool>();
+    public static DesignSteps Read(Document doc, string text, bool model, out string error) {
+        error = I18n.T("Use 2 to 8 independent shapes with valid dimensions.");
+        if (text == null || text.Length > (model ? 8192 : 1024)) { return null; }
+        List<string> items = new List<string>();
+        if (model) {
+            JsonValue o = null;
+            try { o = JsonValue.Parse(text); } catch (Exception) { return null; }
+            if (o == null || !o.IsObject() || o.Count() != 1 || !o.Has("steps")) { return null; }
+            JsonValue arr = o.Get("steps");
+            if (arr == null || !arr.IsArray() || arr.Count() < 2 || arr.Count() > 8) { return null; }
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue item = arr.At(i);
+                items.Add(item == null ? "" : item.ToJson());
+            }
+        } else {
+            string raw = text.Trim().Replace("；",";");
+            if (raw.StartsWith(";") || raw.EndsWith(";") || raw.Contains(";;")) { return null; }
+            items = raw.Split(';');
+        }
+        if (items.Count < 2 || items.Count > 8) { return null; }
+        DesignSteps steps = new DesignSteps();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            string reason = ""; DesignPlan plan = null;
+            if (model) { plan = DesignPlan.ParseChecked(doc,items[i],out reason); }
+            else { plan = DesignPlan.LocalChecked(doc,items[i],out reason); }
+            if (plan == null) { error = I18n.T("Step") + " " + Convert.ToString(i+1) + "  ·  " + I18n.T(reason); return null; }
+            steps.Plans.Add(plan); steps.Included.Add(true);
+        }
+        error = ""; return steps;
+    }
+    public bool Current(Document doc) { return Plans.Count > 0 && Plans[0].Current(doc); }
+    public DesignPlan Compose(Document doc) {
+        DesignPlan result = new DesignPlan(doc); int count = 0;
+        for (int i = 0; i < Plans.Count; i = i + 1) {
+            DesignPlan plan = Plans[i];
+            if (!plan.Current(doc) || plan.Edit != null) { return null; }
+            if (!Included[i]) { continue; }
+            count = count+1; result.Bounds.AddBox(plan.Bounds);
+            for (int j = 0; j < plan.Preview.Count; j = j + 1) { result.Preview.Add(plan.Preview[j]); result.SourceSteps.Add(i+1); }
+        }
+        if (count == 0) { return null; }
+        result.Summary = I18n.T("Included steps") + " " + Convert.ToString(count) + "/" + Convert.ToString(Plans.Count)
+            + "  ·  " + I18n.T("Objects") + " " + Convert.ToString(result.Preview.Count);
+        return result;
+    }
+}

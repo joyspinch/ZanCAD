@@ -1,0 +1,134 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+partial class ZanCAD {
+    int adviceMode = -1;
+    bool originalHoles;
+    bool explaining;
+    List<DesignPlan> suggested = new List<DesignPlan>();
+    void ClearAdvice() {
+        adviceMode = -1; originalHoles = false; explaining = false; suggested.Clear();
+    }
+    void DrawingHealth() {
+        if (assistantBusy || editSelection != null || pendingPlan != null || roundMode) { return; }
+        Input gap = Get<Input>("GapLimit"); Input web = Get<Input>("RoundLimit");
+        double tolerance = 0; double minimum = 0;
+        if (gap != null) { double.TryParse(gap.GetText(),out tolerance); }
+        if (web != null) { double.TryParse(web.GetText(),out minimum); }
+        DesignReview baseReport = DesignReview.Inspect(doc,tolerance);
+        if (baseReport == null) { AssistantMessage(I18n.T("Gap limit must be between 0.000001 and 1000.")); return; }
+        int copies = 0;
+        for (int i = 0; i < baseReport.Issues.Count; i = i+1) {
+            if (baseReport.Issues[i].Duplicate()) { copies = copies+1; }
+        }
+        DesignReview contacts = Manufacturing.InspectContacts(doc);
+        string why = ""; DesignReview holes = RoundWeb.Inspect(doc,minimum,out why);
+        string detail = I18n.T(baseReport.SelectedOnly ? "Selection" : "Visible 2D") + "  ·  " + Convert.ToString(baseReport.Count)
+            + "  ·  " + I18n.T("Gap limit") + " " + Geo.FmtPrec(tolerance,6)
+            + "\n" + I18n.T("Duplicates") + " " + Convert.ToString(copies) + "  ·  " + I18n.T("Gaps") + " " + Convert.ToString(baseReport.Gaps)
+            + "  ·  " + I18n.T("Other geometry") + " " + Convert.ToString(baseReport.Issues.Count-copies-baseReport.Gaps) + (baseReport.ContoursLimited ? "+" : "")
+            + "\n" + I18n.T("Contact pairs") + " " + Convert.ToString(contacts.Issues.Count) + (contacts.Incomplete ? "+" : "")
+            + "\n" + I18n.T("Hole spacing") + "  ·  " + I18n.T("Minimum web") + " " + Geo.FmtPrec(minimum,6)
+            + "\n" + (holes == null ? I18n.T(why) : I18n.T(holes.SelectedOnly ? "Selection" : "Layer") + " " + holes.Round.Layer
+                + "  ·  " + I18n.T("Circles") + " " + Convert.ToString(holes.Circles)
+                + "\n" + I18n.T("Conflicts") + " " + Convert.ToString(holes.Round.Conflicts)
+                + "  ·  " + I18n.T("Below minimum") + " " + Convert.ToString(holes.Round.Shortfalls))
+            + "\n" + I18n.T("Checks may overlap. A plus sign marks partial results.");
+        List<string> labels = new List<string>(); List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Hole spacing")); acts.Add(() => { OnAssist("roundcheck"); });
+        labels.Add(I18n.T("Inspect")); acts.Add(() => { OnAssist("review"); });
+        labels.Add(I18n.T("Check contacts")); acts.Add(() => { OnAssist("contacts"); });
+        labels.Add(I18n.T("Close")); acts.Add(() => { FocusCanvas(); });
+        ShowDialog(I18n.T("Drawing health"),detail,labels,acts);
+    }
+    string AdviceTitle(int mode) {
+        if (mode == HoleAdvisor.Single) { return I18n.T("Shortest single move"); }
+        return I18n.T(mode == HoleAdvisor.Fewest ? "Fewer holes" : "Less travel");
+    }
+    void AdviceControls(bool group, bool issues) {
+        bool autoGroup = group && adviceMode >= 0;
+        Ctl("HealthCheck").SetProp("style",!roundMode && !assistantBusy && editSelection == null && pendingPlan == null && review == null ? "display:flex;" : "display:none;");
+        Ctl("MoveSuggest").SetProp("style",roundMode && issues && holeChoices.Count == 0 ? "display:flex;" : "display:none;");
+        Ctl("MoveStrategy").SetProp("style",autoGroup && !originalHoles ? "display:flex;" : "display:none;");
+        Ctl("MoveAdopt").SetProp("style",autoGroup && !originalHoles ? "display:flex;" : "display:none;");
+        Ctl("MoveCompare").SetProp("style",group ? "display:flex;" : "display:none;");
+        Ctl("MoveWhy").SetProp("style",group && !originalHoles && !explaining ? "display:flex;" : "display:none;");
+        SetText("MoveCompare",I18n.T(originalHoles ? "Show moves" : "Show original"));
+        if (autoGroup) { SetText("MoveStrategy",I18n.T("Try") + " · " + AdviceTitle((adviceMode+1)%3)); }
+    }
+    void SuggestHoles(int mode) {
+        if (holeChoices.Count > 0 || (pendingPlan != null && adviceMode < 0)) { return; }
+        string reason = ""; List<DesignPlan> chosen = new List<DesignPlan>();
+        DesignPlan result = HoleAdvisor.Recommend(doc,review,mode,out chosen,out reason);
+        if (result == null) { AssistantMessage(I18n.T(reason)); return; }
+        suggested = chosen; adviceMode = mode; reviewIndex = suggested[0].MoveFinding();
+        blockedHole = 0; pendingPlan = result; planRevision = ed.Revision;
+        originalHoles = false; explaining = false; ShowHoleGroup(result,true);
+    }
+    void GroupTools(string action) {
+        if (pendingPlan == null || !pendingPlan.IsHoleGroup()) { return; }
+        if (action == "movecompare") {
+            originalHoles = !originalHoles;
+            if (originalHoles) {
+                view.AssistantOverlay = new List<Entity>(); AssistantMessage(I18n.T("Original drawing. Show moves to confirm."));
+                SetText("RoundStats",review.Round.Minima(review)); Ctl("RoundStats").SetProp("tip",review.Summary());
+                AssistantControls(); FocusCanvas(); view.Invalidate();
+            } else { ShowHoleGroup(pendingPlan,false); }
+            return;
+        }
+        if (originalHoles) { return; }
+        if (action == "movewhy") { ExplainHoles(pendingPlan); return; }
+        if (adviceMode < 0) { return; }
+        if (action == "movestrategy") { SuggestHoles((adviceMode+1)%3); return; }
+        if (action == "moveadopt") {
+            for (int i = 0; i < suggested.Count; i = i+1) { holeChoices.Add(suggested[i]); }
+            listOpen = true; ReturnToHole();
+        }
+    }
+    void ExplainHoles(DesignPlan group) {
+        if (explaining) { return; }
+        List<DesignPlan> items = adviceMode < 0 ? holeChoices : suggested;
+        int nearby = 0;
+        for (int i = 0; i < items.Count; i = i+1) {
+            if (items[i].MoveChoice() >= 0) { nearby = nearby+1; }
+        }
+        string explanation = group.Summary + "\n" + group.CompactSummary + "\n"
+            + I18n.T("Minimum web") + " " + Geo.FmtPrec(review.MinimumWeb,9)
+            + "  ·  " + I18n.T("Direct moves") + " " + Convert.ToString(items.Count-nearby)
+            + "  ·  " + I18n.T("Nearby moves") + " " + Convert.ToString(nearby) + "\n";
+        if (nearby > 0) { explanation = explanation + I18n.T("Nearby positions avoid blocked direct moves.") + "\n"; }
+        if (adviceMode >= 0) {
+            explanation = explanation + I18n.T("First 16 findings only. Nested circles excluded.") + "\n"
+                + I18n.T(adviceMode == HoleAdvisor.Single ? "One short move, even if other findings remain." : (adviceMode == HoleAdvisor.Fewest ? "Resolve more findings, then move fewer holes." : "Resolve more findings, then minimize travel.")) + "\n";
+        }
+        explanation = explanation + I18n.T("Visible circles and one optional outline checked. Verify other layers and fit.");
+        string url = Environment.GetEnvironmentVariable("ZANCAD_AI_URL");
+        string model = Environment.GetEnvironmentVariable("ZANCAD_AI_MODEL");
+        List<string> labels = new List<string>(); List<Action> acts = new List<Action>();
+        if (ModelConfigured(url,model)) {
+            string prompt = "Before=" + Convert.ToString(group.FindingsBefore()) + ", after=" + Convert.ToString(group.FindingsAfter()) + ", moved=" + Convert.ToString(group.Preview.Count);
+            explanation = explanation + "\n" + I18n.T("AI receives only these counts") + "\n" + prompt + "\n" + url + "  ·  " + model;
+            labels.Add(I18n.T("AI explanation")); acts.Add(() => { StartExplanation(group,url,model,prompt); });
+        }
+        labels.Add(I18n.T("Close")); acts.Add(() => { FocusCanvas(); });
+        ShowDialog(I18n.T("Review moves"),explanation,labels,acts);
+    }
+    bool ModelConfigured(string url, string model) {
+        return url != null && model != null && model != "" && (url.StartsWith("https://") || url.StartsWith("http://127.0.0.1:") || url.StartsWith("http://localhost:"));
+    }
+    void StartExplanation(DesignPlan group, string url, string model, string prompt) {
+        if (group != pendingPlan || !group.Current(doc) || planRevision != ed.Revision || explaining) { return; }
+        explaining = true; assistantRequest = assistantRequest+1;
+        AssistantMessage(I18n.T("Waiting for explanation…")); AssistantControls(); FocusCanvas();
+        RequestDesign(url,model,prompt,assistantRequest,doc.SceneVersion,ed.Revision,false,group);
+    }
+    void ReceiveExplanation(string text, int token, DesignPlan group) {
+        if (!assistantOpen || allowClose || token != assistantRequest || group != pendingPlan) { return; }
+        explaining = false; AssistantControls();
+        if (!group.Current(doc) || planRevision != ed.Revision || originalHoles) { return; }
+        string note = text == null ? "" : text.Trim().Replace("\n"," ").Replace("\r"," ");
+        if (note.Length > 200) { note = note.Substring(0,200) + "…"; }
+        AssistantMessage(note == "" ? I18n.T("Model unavailable. Check connection or use local preview.") : I18n.T("AI explanation") + "  ·  " + note);
+    }
+}

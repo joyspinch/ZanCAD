@@ -1,0 +1,319 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.AppUpdate;
+
+/* 自动更新（窗体部分）。数据模型在 core/Update.zan，发布工具在 tools/update。
+ *
+ * 流程：启动时（每天最多一次）静默检查频道索引 → 有新版本时弹窗（更新 / 稍后提醒 / 跳过此版本）
+ * → 用户点"更新"才下载 → 校验签名与哈希，解到与安装根同级的暂存目录 → 询问"立即重启"或"退出时安装"
+ * → 退出（经过未保存提示）后由 zancad-update 助手替换安装根并按需重新启动。
+ * 任何一步失败都只提示一句，不影响正常使用；暂存失败不会动到现有安装。
+ */
+partial class ZanCAD {
+    ReleaseInfo offeredRelease;
+    string stagedDir = "";
+    string stagedVersion = "";
+    bool installOnExit;
+    bool relaunchAfterInstall;
+    bool updateBusy;
+
+    string UpdateBase() {
+        string b = settings.UpdateBase != "" ? settings.UpdateBase : AppInfo.UpdateBase;
+        if (b != "" && !b.EndsWith("/")) { b = b + "/"; }
+        return b;
+    }
+
+    string InstallRoot() { return InstallLayout.RootFor(Environment.ExeDir()); }
+
+    string HelperName() {
+        #if WINDOWS
+        return "zancad-update.exe";
+        #else
+        return "zancad-update";
+        #endif
+    }
+
+    string MainExeRel() {
+        #if WINDOWS
+        return "ZanCAD.exe";
+        #elif LINUX
+        return "ZanCAD";
+        #else
+        return "Contents/MacOS/ZanCAD";
+        #endif
+    }
+
+    // 能否就地更新：助手在、安装根的上级目录可写（暂存目录要放在同一磁盘上）。
+    // 从只读的 dmg 里运行、装在无写权限的系统目录等情况只提示去网页下载。
+    bool CanSelfUpdate() {
+        string root = InstallRoot();
+        string parent = InstallLayout.ParentOf(root);
+        if (parent == "" || !File.Exists(Environment.ExeDir() + "/" + HelperName())) { return false; }
+        string probe = parent + "/.zancad-write-test-" + Convert.ToString(Environment.ProcessId);
+        try {
+            Directory.CreateDirectory(probe);
+            bool ok = Directory.Exists(probe);
+            Directory.DeleteRecursive(probe);
+            return ok;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    string UpdateDir() { return ZanCAD.Home() + "/.zancad/update"; }
+
+    // 启动时调用：清理上次留下的助手副本和旧下载；到点了就静默检查。
+    void StartupUpdates() {
+        try {
+            string run = UpdateDir() + "/run";
+            if (Directory.Exists(run)) { Directory.DeleteRecursive(run); }
+        } catch (Exception) { }
+        string root = InstallRoot();
+        string parent = InstallLayout.ParentOf(root);
+        string name = InstallLayout.NameOf(root);
+        // 上次装好后留下的空暂存（助手已改名用掉）不存在；残留的暂存目录（比如安装被取消）删掉
+        try {
+            List<string> dirs = Directory.GetDirectoryPaths(parent);
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                string dn = InstallLayout.NameOf(dirs[i]);
+                if (dn.StartsWith("." + name + ".update-")) { Directory.DeleteRecursive(dirs[i]); }
+            }
+        } catch (Exception) { }
+        if (UpdateBase() == "") { return; }
+        if (InstallLayout.CheckDue(settings.UpdatesEnabled, settings.UpdateLastCheck, Recovery.Now())) { CheckUpdatesAsync(false); }
+    }
+
+    async void CheckUpdatesAsync(bool manual) {
+        if (updateBusy) { return; }
+        string b = UpdateBase();
+        if (b == "") {
+            if (manual) { ed.Say(I18n.T("Updates are not set up for this copy of ZanCAD yet.")); }
+            return;
+        }
+        updateBusy = true;
+        string channel = settings.UpdateChannel;
+        string text = await NetUtil.Get(b + channel + ".json");
+        string err = NetUtil.LastError;
+        Zan.Gui.Dispatcher.Post(() => { OnIndexFetched(text, err, channel, manual); });
+    }
+
+    string UpdateErrorText(string r) {
+        if (r == "http_404") { return I18n.T("nothing has been published there yet"); }
+        if (r == "network" || r == "bad_url" || r.StartsWith("http_")) { return I18n.T("the server could not be reached"); }
+        return r;
+    }
+
+    void OnIndexFetched(string text, string err, string channel, bool manual) {
+        updateBusy = false;
+        settings.UpdateLastCheck = Recovery.Now();
+        settings.Save();
+        if (text == "") {
+            if (manual) { ed.Say(I18n.F("Could not check for updates: {0}", UpdateErrorText(err))); }
+            return;
+        }
+        ReleaseInfo r = ReleaseInfo.FromIndex(text, TrustedRsaKeys.FromHex(UpdateKeys.Trusted), channel, InstallLayout.PlatformId());
+        if (r == null) {
+            if (manual) { ed.Say(I18n.T("The update information is not genuine and was ignored.")); }
+            return;
+        }
+        if (SemVer.Compare(r.Version, AppInfo.Version) <= 0) {
+            if (manual) { ed.Say(I18n.F("ZanCAD is up to date ({0}).", AppInfo.Version)); }
+            return;
+        }
+        if (!manual && settings.UpdateSkip == r.Version) { return; }
+        if (stagedVersion == r.Version) { OfferInstall(); return; }
+        OfferUpdate(r);
+    }
+
+    void OfferUpdate(ReleaseInfo r) {
+        offeredRelease = r;
+        string notes = r.NotesFor(I18n.Current());
+        string msg = I18n.F2("ZanCAD {0} is available. You have {1}.", r.Version, AppInfo.Version);
+        if (notes != "") { msg = msg + "\n\n" + notes; }
+        bool can = r.HasPackage() && CanSelfUpdate();
+        if (!can) {
+            msg = msg + "\n\n" + (r.Page != "" ? I18n.F("Download it from {0}", r.Page) : I18n.T("Download the new version from your supplier."));
+        }
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        if (can) {
+            labels.Add(I18n.T("Update"));
+            acts.Add(() => { DownloadUpdateAsync(r); });
+            labels.Add(I18n.T("Remind me later"));
+            acts.Add(() => { });
+        } else {
+            labels.Add(I18n.T("OK"));
+            acts.Add(() => { });
+        }
+        labels.Add(I18n.T("Skip this version"));
+        acts.Add(() => { settings.UpdateSkip = r.Version; settings.Save(); });
+        ShowDialogEx(I18n.T("Update available"), msg, labels, acts, 1);
+    }
+
+    async void DownloadUpdateAsync(ReleaseInfo r) {
+        if (updateBusy) { return; }
+        updateBusy = true;
+        Zan.Gui.Dispatcher.Post(() => { ed.Say(I18n.F("Downloading ZanCAD {0}...", r.Version)); });
+        string dir = UpdateDir() + "/" + r.Version;
+        string err = "";
+        try { Directory.CreateDirectoryRecursive(dir); } catch (Exception) { err = "write_failed"; }
+        string b = UpdateBase();
+        string manPath = dir + "/manifest.json";
+        string zipPath = dir + "/release.zip";
+        if (err == "") {
+            string man = await NetUtil.Get(ReleaseInfo.Resolve(b, r.ManifestUrl));
+            if (man == "") { err = NetUtil.LastError; }
+            else { File.WriteAllText(manPath, man); }
+        }
+        if (err == "") {
+            bool ok = await NetUtil.Download(ReleaseInfo.Resolve(b, r.PackageUrl), zipPath, r.Size + 1024);
+            if (!ok) { err = NetUtil.LastError; }
+        }
+        string e2 = err;
+        Zan.Gui.Dispatcher.Post(() => { OnUpdateDownloaded(r, manPath, zipPath, e2); });
+    }
+
+    void OnUpdateDownloaded(ReleaseInfo r, string manPath, string zipPath, string err) {
+        updateBusy = false;
+        if (err != "") { ed.Say(I18n.F("The update could not be downloaded: {0}", UpdateErrorText(err))); return; }
+        string why = StageUpdate(r, manPath, zipPath);
+        if (why != "") { ed.Say(I18n.F("The update could not be prepared: {0}", why)); return; }
+        try { Directory.DeleteRecursive(InstallLayout.ParentOf(zipPath)); } catch (Exception) { }
+        OfferInstall();
+    }
+
+    // 校验并解到暂存目录。返回 ""=成功，否则为原因。
+    string StageUpdate(ReleaseInfo r, string manPath, string zipPath) {
+        if (!AppUpdater.SetTrustedSigners(UpdateKeys.Trusted)) { return "no trusted update key"; }
+        UpdateManifest m = UpdateManifest.LoadFromFile(manPath);
+        if (m == null || !AppUpdater.VerifyManifestSignature(m, null)) { return I18n.T("the update is not genuine"); }
+        if (m.version != r.Version || m.packageSha256.ToLower() != r.Sha256 || m.packageSize != r.Size) {
+            return I18n.T("the update is not genuine");
+        }
+        string root = InstallRoot();
+        string staging = InstallLayout.ParentOf(root) + "/." + InstallLayout.NameOf(root) + ".update-" + r.Version;
+        try {
+            if (Directory.Exists(staging)) { Directory.DeleteRecursive(staging); }
+            Directory.CreateDirectory(staging);
+        } catch (Exception) {
+            return I18n.T("no permission to write next to the installation");
+        }
+        // Zan.AppUpdate 逐文件校验路径、大小和 SHA-256 后再写入（解到空目录，不触碰现有安装）
+        if (!AppUpdater.ApplyPackage(zipPath, m, staging, false, null)) {
+            Directory.DeleteRecursive(staging);
+            return I18n.T("the update is not genuine");
+        }
+        // 安装器自己的事务状态不属于程序本体（macOS 包里多出文件还会破坏代码签名）
+        List<string> extra = new List<string>();
+        extra.Add("_appupdate");
+        extra.Add("_appupdate.lock");
+        extra.Add("_backup");
+        for (int i = 0; i < extra.Count; i = i + 1) {
+            string pth = staging + "/" + extra[i];
+            if (Directory.Exists(pth)) { Directory.DeleteRecursive(pth); }
+            else if (File.Exists(pth)) { File.Delete(pth); }
+        }
+        string helperRel = MainExeRel().Contains("/") ? "Contents/MacOS/" + HelperName() : HelperName();
+        if (!File.Exists(staging + "/" + MainExeRel()) || !File.Exists(staging + "/" + helperRel)) {
+            Directory.DeleteRecursive(staging);
+            return I18n.T("the update package is incomplete");
+        }
+        stagedDir = staging;
+        stagedVersion = r.Version;
+        return "";
+    }
+
+    void OfferInstall() {
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Restart now"));
+        acts.Add(() => {
+            installOnExit = true;
+            relaunchAfterInstall = true;
+            ui.GetApp().RequestClose();
+        });
+        labels.Add(I18n.T("Install when I quit"));
+        acts.Add(() => {
+            installOnExit = true;
+            relaunchAfterInstall = false;
+            ed.Say(I18n.F("ZanCAD {0} will be installed when you quit.", stagedVersion));
+        });
+        ShowDialogEx(I18n.T("Update ready"), I18n.F("ZanCAD {0} is ready to install. ZanCAD needs to restart to finish.", stagedVersion), labels, acts, 1);
+    }
+
+    // 窗口确实要关闭时调用（未保存提示之后）：把助手复制到安装目录之外并启动它。
+    void LaunchUpdateHelper() {
+        if (!installOnExit || stagedDir == "" || !Directory.Exists(stagedDir)) { return; }
+        string run = UpdateDir() + "/run";
+        string copy = run + "/" + Convert.ToString(Recovery.Now()) + "-" + HelperName();
+        try {
+            Directory.CreateDirectoryRecursive(run);
+            File.Copy(Environment.ExeDir() + "/" + HelperName(), copy);
+        } catch (Exception) {
+            return;
+        }
+        #if !WINDOWS
+        List<string> ch = new List<string>();
+        ch.Add("755");
+        ch.Add(copy);
+        Process.RunSafe("/bin/chmod", ch, 5000);
+        #endif
+        List<string> a = new List<string>();
+        a.Add("apply");
+        a.Add("--pid");
+        a.Add(Convert.ToString(Environment.ProcessId));
+        a.Add("--root");
+        a.Add(InstallRoot());
+        a.Add("--staging");
+        a.Add(stagedDir);
+        a.Add("--log");
+        a.Add(UpdateDir() + "/last.log");
+        if (relaunchAfterInstall) { a.Add("--relaunch"); }
+        Process.StartDetachedSafe(copy, a);
+        installOnExit = false;
+    }
+
+    void UpdateCommand(string arg) {
+        string a = arg.Trim();
+        string sub = a;
+        string rest = "";
+        int sp = a.IndexOf(" ");
+        if (sp > 0) { sub = a.Substring(0, sp); rest = a.Substring(sp + 1).Trim(); }
+        sub = sub.ToLower();
+        if (sub == "" || sub == "check") {
+            ed.Say(I18n.T("Checking for updates..."));
+            CheckUpdatesAsync(true);
+            return;
+        }
+        if (sub == "channel") {
+            string c = rest.ToLower();
+            if (c != "stable" && c != "beta") { ed.Say(I18n.F("Update channel: {0}", settings.UpdateChannel)); return; }
+            settings.UpdateChannel = c;
+            settings.UpdateSkip = "";
+            settings.Save();
+            ed.Say(I18n.F("Update channel: {0}", c));
+            return;
+        }
+        if (sub == "on" || sub == "off") {
+            settings.UpdatesEnabled = sub == "on";
+            settings.Save();
+            ed.Say(I18n.T(sub == "on" ? "Automatic update checks are on." : "Automatic update checks are off."));
+            return;
+        }
+        if (sub == "url") {
+            settings.UpdateBase = rest;
+            settings.Save();
+            ed.Say(I18n.F("Update server: {0}", UpdateBase() == "" ? "-" : UpdateBase()));
+            return;
+        }
+        if (sub == "install") {
+            if (stagedDir == "") { ed.Say(I18n.T("No update is ready to install.")); return; }
+            OfferInstall();
+            return;
+        }
+        ed.Say(I18n.T("Usage: UPDATE [CHECK | CHANNEL STABLE|BETA | ON | OFF | INSTALL]"));
+    }
+}

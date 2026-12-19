@@ -1,0 +1,121 @@
+{
+  "format": "ZanCAD",
+  "version": 1,
+  "currentLayer": "0",
+  "nextId": 10,
+  "entities": [
+    {
+      "t": "polyline",
+      "id": 1,
+      "layer": "0",
+      "color": 0,
+      "pts": [
+        [
+          0,
+          0
+        ],
+        [
+          140,
+          0
+        ],
+        [
+          140,
+          80
+        ],
+        [
+          0,
+          80
+        ]
+      ],
+      "closed": true
+    },
+    {
+      "t": "circle",
+      "id": 2,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        4,
+        40
+      ],
+      "r": 5
+    },
+    {
+      "t": "circle",
+      "id": 3,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        30,
+        40
+      ],
+      "r": 6
+    },
+    {
+      "t": "circle",
+      "id": 4,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        40,
+        40
+      ],
+      "r": 6
+    },
+    {
+      "t": "circle",
+      "id": 5,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        65,
+        40
+      ],
+      "r": 6
+    },
+    {
+      "t": "circle",
+      "id": 6,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        77,
+        40
+      ],
+      "r": 6
+    },
+    {
+      "t": "circle",
+      "id": 7,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        100,
+        40
+      ],
+      "r": 5
+    },
+    {
+      "t": "circle",
+      "id": 8,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        110.5,
+        40
+      ],
+      "r": 5
+    },
+    {
+      "t": "circle",
+      "id": 9,
+      "layer": "0",
+      "color": 0,
+      "c": [
+        134.25,
+        40
+      ],
+      "r": 5
+    }
+  ]
+}

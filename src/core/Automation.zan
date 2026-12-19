@@ -1,0 +1,1952 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// BOM 数据提取单行记录：按 (BlockName, Layer, VisState, 属性键值对) 聚合。
+public class BomRow {
+    public string BlockName = "";
+    public string Layer = "0";
+    public string VisState = "";
+    public int Qty = 0;
+    public Dictionary<string, string> Attrs;
+
+    public BomRow(string blockName, string layer, string visState) {
+        BlockName = blockName == null ? "" : blockName;
+        Layer = layer == null ? "0" : layer;
+        VisState = visState == null ? "" : visState;
+        Qty = 0;
+        Attrs = new Dictionary<string, string>();
+    }
+
+    public string AttrVal(string tag) {
+        if (tag == null || !Attrs.ContainsKey(tag)) { return ""; }
+        return Attrs[tag];
+    }
+}
+
+// BOM 数据提取报告：支持一键生成原生 TableEnt 明细表、CSV 与 JSON。
+public class BomReport {
+    public int TotalInstances = 0;
+    public bool IncludeVis = false;
+    public List<string> Tags;
+    public List<BomRow> Rows;
+
+    public BomReport() {
+        Tags = new List<string>();
+        Rows = new List<BomRow>();
+    }
+
+    public TableEnt BuildTable(P2 origin, double textH) {
+        double h = textH > 0.1 ? textH : 3.0;
+        int baseCols = IncludeVis ? 4 : 3; // No., Block, Layer, [State]
+        int cols = baseCols + Tags.Count + 1; // + Qty
+        int rows = Rows.Count + 3; // Title + Header + Data + Total
+        TableEnt tb = new TableEnt(origin, rows, cols, h * 8.0, h * 2.2, h);
+        tb.Merge(0, 0, 0, cols - 1);
+        tb.SetCell(0, 0, "BILL OF MATERIALS");
+        tb.SetCellAlign(0, 0, 1);
+
+        int c = 0;
+        tb.SetCell(1, c, "No."); tb.SetCellAlign(1, c, 1); c = c + 1;
+        tb.SetCell(1, c, "Block"); tb.SetCellAlign(1, c, 0); c = c + 1;
+        tb.SetCell(1, c, "Layer"); tb.SetCellAlign(1, c, 0); c = c + 1;
+        if (IncludeVis) {
+            tb.SetCell(1, c, "State"); tb.SetCellAlign(1, c, 0); c = c + 1;
+        }
+        for (int ti = 0; ti < Tags.Count; ti = ti + 1) {
+            tb.SetCell(1, c, Tags[ti]); tb.SetCellAlign(1, c, 0); c = c + 1;
+        }
+        tb.SetCell(1, c, "Qty"); tb.SetCellAlign(1, c, 2);
+
+        for (int ri = 0; ri < Rows.Count; ri = ri + 1) {
+            BomRow br = Rows[ri];
+            int rowIdx = ri + 2;
+            int col = 0;
+            tb.SetCell(rowIdx, col, Convert.ToString(ri + 1)); tb.SetCellAlign(rowIdx, col, 1); col = col + 1;
+            tb.SetCell(rowIdx, col, br.BlockName); tb.SetCellAlign(rowIdx, col, 0); col = col + 1;
+            tb.SetCell(rowIdx, col, br.Layer); tb.SetCellAlign(rowIdx, col, 0); col = col + 1;
+            if (IncludeVis) {
+                tb.SetCell(rowIdx, col, br.VisState); tb.SetCellAlign(rowIdx, col, 0); col = col + 1;
+            }
+            for (int ti = 0; ti < Tags.Count; ti = ti + 1) {
+                tb.SetCell(rowIdx, col, br.AttrVal(Tags[ti])); tb.SetCellAlign(rowIdx, col, 0); col = col + 1;
+            }
+            tb.SetCell(rowIdx, col, Convert.ToString(br.Qty)); tb.SetCellAlign(rowIdx, col, 2);
+        }
+
+        int totRow = Rows.Count + 2;
+        tb.SetCell(totRow, 0, "TOTAL"); tb.SetCellAlign(totRow, 0, 1);
+        tb.SetCell(totRow, cols - 1, Convert.ToString(TotalInstances)); tb.SetCellAlign(totRow, cols - 1, 2);
+        tb.AutoFitWidths();
+        return tb;
+    }
+
+    public string ToCsv() {
+        TableEnt tb = BuildTable(new P2(0.0, 0.0), 3.0);
+        StringBuilder sb = new StringBuilder();
+        for (int r = 1; r < tb.Rows; r = r + 1) {
+            for (int c = 0; c < tb.Cols; c = c + 1) {
+                if (c > 0) { sb.Append(","); }
+                string t = tb.CellText(r, c);
+                if (t.Contains(",") || t.Contains("\"") || t.Contains("\n")) {
+                    sb.Append("\"");
+                    sb.Append(t.Replace("\"", "\"\""));
+                    sb.Append("\"");
+                } else {
+                    sb.Append(t);
+                }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    public void WriteJson(JsonValue o) {
+        o.PutInt("totalInstances", TotalInstances);
+        o.PutInt("uniqueRows", Rows.Count);
+        JsonValue ta = JsonValue.NewArray();
+        for (int i = 0; i < Tags.Count; i = i + 1) { ta.AppendStr(Tags[i]); }
+        o.Put("tags", ta);
+        JsonValue ra = JsonValue.NewArray();
+        for (int i = 0; i < Rows.Count; i = i + 1) {
+            BomRow r = Rows[i];
+            JsonValue ro = JsonValue.NewObject();
+            ro.PutStr("block", r.BlockName);
+            ro.PutStr("layer", r.Layer);
+            if (r.VisState != "") { ro.PutStr("state", r.VisState); }
+            ro.PutInt("qty", r.Qty);
+            if (Tags.Count > 0) {
+                JsonValue ao = JsonValue.NewObject();
+                for (int ti = 0; ti < Tags.Count; ti = ti + 1) {
+                    string tg = Tags[ti];
+                    string val = r.AttrVal(tg);
+                    if (val != "") { ao.PutStr(tg, val); }
+                }
+                ro.Put("attrs", ao);
+            }
+            ra.Append(ro);
+        }
+        o.Put("rows", ra);
+    }
+
+    public string Summary() {
+        return Convert.ToString(Rows.Count) + " group(s), " + Convert.ToString(TotalInstances) + " block instance(s)";
+    }
+}
+
+// 商业级数据提取引擎（对齐 AutoCAD DATAEXTRACTION / BOM）
+public class DataExtractor {
+    public static BomReport Extract(Document doc, List<Entity> scope, bool recursive, string layerFilter) {
+        BomReport rep = new BomReport();
+        if (doc == null) { return rep; }
+        List<Entity> src = scope != null && scope.Count > 0 ? scope : doc.Entities;
+        string lf = layerFilter == null ? "" : layerFilter.Trim().ToLower();
+
+        List<InsertEnt> flat = new List<InsertEnt>();
+        for (int i = 0; i < src.Count; i = i + 1) {
+            DataExtractor.CollectInserts(src[i], flat, recursive, 0);
+        }
+
+        // 发现所有属性标签与可见性状态存在性
+        Dictionary<string, bool> tagSet = new Dictionary<string, bool>();
+        List<string> tagList = new List<string>();
+        List<InsertEnt> filtered = new List<InsertEnt>();
+        for (int i = 0; i < flat.Count; i = i + 1) {
+            InsertEnt ins = flat[i];
+            if (ins.Def == null || ins.Def.Anonymous) { continue; }
+            if (lf != "" && ins.Layer.ToLower() != lf) { continue; }
+            filtered.Add(ins);
+            if (ins.VisState != null && ins.VisState != "") { rep.IncludeVis = true; }
+            for (int ai = 0; ai < ins.Attribs.Count; ai = ai + 1) {
+                string tag = ins.Attribs[ai].Tag == null ? "" : ins.Attribs[ai].Tag.Trim().ToUpper();
+                if (tag != "" && !tagSet.ContainsKey(tag)) {
+                    tagSet.Add(tag, true);
+                    tagList.Add(tag);
+                }
+            }
+        }
+        DataExtractor.SortStrings(tagList);
+        rep.Tags = tagList;
+
+        Dictionary<string, BomRow> groups = new Dictionary<string, BomRow>();
+        for (int i = 0; i < filtered.Count; i = i + 1) {
+            InsertEnt ins = filtered[i];
+            string bname = ins.Def.Name;
+            string lay = ins.Layer == null ? "0" : ins.Layer;
+            string vis = ins.VisState == null ? "" : ins.VisState;
+            Dictionary<string, string> amap = new Dictionary<string, string>();
+            for (int ai = 0; ai < ins.Attribs.Count; ai = ai + 1) {
+                string tag = ins.Attribs[ai].Tag == null ? "" : ins.Attribs[ai].Tag.Trim().ToUpper();
+                if (tag == "") { continue; }
+                string val = ins.Attribs[ai].Value == null ? "" : ins.Attribs[ai].Value.Trim();
+                if (amap.ContainsKey(tag)) { amap[tag] = val; } else { amap.Add(tag, val); }
+            }
+            StringBuilder keySb = new StringBuilder();
+            keySb.Append(bname); keySb.Append("\u001f");
+            keySb.Append(lay); keySb.Append("\u001f");
+            keySb.Append(vis);
+            for (int ti = 0; ti < tagList.Count; ti = ti + 1) {
+                string tg = tagList[ti];
+                keySb.Append("\u001f");
+                keySb.Append(amap.ContainsKey(tg) ? amap[tg] : "");
+            }
+            string key = keySb.ToString();
+            BomRow row = null;
+            if (groups.ContainsKey(key)) {
+                row = groups[key];
+            } else {
+                row = new BomRow(bname, lay, vis);
+                for (int ti = 0; ti < tagList.Count; ti = ti + 1) {
+                    string tg = tagList[ti];
+                    if (amap.ContainsKey(tg)) { row.Attrs.Add(tg, amap[tg]); }
+                }
+                groups.Add(key, row);
+                rep.Rows.Add(row);
+            }
+            row.Qty = row.Qty + 1;
+            rep.TotalInstances = rep.TotalInstances + 1;
+        }
+        DataExtractor.SortRows(rep.Rows, tagList);
+        return rep;
+    }
+
+    static void CollectInserts(Entity e, List<InsertEnt> outp, bool recursive, int depth) {
+        if (depth > 16 || !(e is InsertEnt)) { return; }
+        InsertEnt ins = (InsertEnt)e;
+        outp.Add(ins);
+        if (recursive && ins.Def != null) {
+            for (int i = 0; i < ins.Def.Ents.Count; i = i + 1) {
+                DataExtractor.CollectInserts(ins.Def.Ents[i], outp, true, depth + 1);
+            }
+        }
+    }
+
+    static int CmpStr(string a, string b) {
+        string al = a == null ? "" : a.ToLower();
+        string bl = b == null ? "" : b.ToLower();
+        int n = Math.Min(al.Length, bl.Length);
+        for (int i = 0; i < n; i = i + 1) {
+            if (al[i] != bl[i]) { return al[i] < bl[i] ? -1 : 1; }
+        }
+        return al.Length == bl.Length ? 0 : (al.Length < bl.Length ? -1 : 1);
+    }
+
+    static void SortStrings(List<string> list) {
+        for (int i = 1; i < list.Count; i = i + 1) {
+            string cur = list[i];
+            int j = i - 1;
+            while (j >= 0 && DataExtractor.CmpStr(list[j], cur) > 0) {
+                list[j + 1] = list[j];
+                j = j - 1;
+            }
+            list[j + 1] = cur;
+        }
+    }
+
+    static int CmpRow(BomRow a, BomRow b, List<string> tags) {
+        int c = DataExtractor.CmpStr(a.BlockName, b.BlockName);
+        if (c != 0) { return c; }
+        c = DataExtractor.CmpStr(a.Layer, b.Layer);
+        if (c != 0) { return c; }
+        c = DataExtractor.CmpStr(a.VisState, b.VisState);
+        if (c != 0) { return c; }
+        for (int i = 0; i < tags.Count; i = i + 1) {
+            c = DataExtractor.CmpStr(a.AttrVal(tags[i]), b.AttrVal(tags[i]));
+            if (c != 0) { return c; }
+        }
+        return 0;
+    }
+
+    static void SortRows(List<BomRow> rows, List<string> tags) {
+        for (int i = 1; i < rows.Count; i = i + 1) {
+            BomRow cur = rows[i];
+            int j = i - 1;
+            while (j >= 0 && DataExtractor.CmpRow(rows[j], cur, tags) > 0) {
+                rows[j + 1] = rows[j];
+                j = j - 1;
+            }
+            rows[j + 1] = cur;
+        }
+    }
+}
+
+// AutoCAD .scr 脚本执行结果
+public class ScriptReport {
+    public int LinesExecuted = 0;
+    public int CommandsRun = 0;
+    public int Errors = 0;
+    public string FirstError = "";
+
+    public string Summary() {
+        string s = Convert.ToString(CommandsRun) + " command(s), " + Convert.ToString(Errors) + " error(s)";
+        if (FirstError != "") { s = s + " (" + FirstError + ")"; }
+        return s;
+    }
+
+    public void WriteJson(JsonValue o) {
+        o.PutInt("linesExecuted", LinesExecuted);
+        o.PutInt("commandsRun", CommandsRun);
+        o.PutInt("errors", Errors);
+        if (FirstError != "") { o.PutStr("firstError", FirstError); }
+    }
+}
+
+// AutoCAD .scr 脚本执行引擎：支持 ; 注释、空行确认 Enter、坐标与命令流、嵌套防循环保护。
+public class ScriptRunner {
+    static int depth = 0;
+    public const int MaxDepth = 8;
+
+    public static ScriptReport RunFile(Editor ed, string path) {
+        ScriptReport rep = new ScriptReport();
+        if (ed == null || path == null || path.Trim() == "") {
+            rep.Errors = 1;
+            rep.FirstError = "Invalid script path";
+            return rep;
+        }
+        string clean = path.Trim();
+        if (clean.Length >= 2 && clean.StartsWith("\"") && clean.EndsWith("\"")) {
+            clean = clean.Substring(1, clean.Length - 2);
+        }
+        if (!File.Exists(clean)) {
+            rep.Errors = 1;
+            rep.FirstError = "Script file not found: " + clean;
+            return rep;
+        }
+        string text = "";
+        try { text = File.ReadAllText(clean); }
+        catch (Exception) {
+            rep.Errors = 1;
+            rep.FirstError = "Cannot read script file: " + clean;
+            return rep;
+        }
+        return ScriptRunner.RunText(ed, text);
+    }
+
+    public static ScriptReport RunText(Editor ed, string text) {
+        ScriptReport rep = new ScriptReport();
+        if (ed == null || text == null) { return rep; }
+        if (ScriptRunner.depth >= ScriptRunner.MaxDepth) {
+            rep.Errors = 1;
+            rep.FirstError = "Script recursion limit exceeded";
+            return rep;
+        }
+        ScriptRunner.depth = ScriptRunner.depth + 1;
+        string norm = text.Replace("\r\n", "\n").Replace("\r", "\n");
+        List<string> lines = norm.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string raw = lines[i];
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith(";") || trimmed.StartsWith("#")) { continue; }
+            if (trimmed == "") {
+                if (ed.Tool != "select" || ed.Picking) {
+                    rep.LinesExecuted = rep.LinesExecuted + 1;
+                    ed.Enter();
+                }
+                continue;
+            }
+            rep.LinesExecuted = rep.LinesExecuted + 1;
+            rep.CommandsRun = rep.CommandsRun + 1;
+            bool ok = ed.Execute(trimmed);
+            if (!ok) {
+                rep.Errors = rep.Errors + 1;
+                if (rep.FirstError == "") {
+                    rep.FirstError = "Line " + Convert.ToString(i + 1) + ": " + trimmed;
+                }
+            }
+        }
+        ScriptRunner.depth = ScriptRunner.depth - 1;
+        return rep;
+    }
+}
+
+// ---- Step 31: 参数化国标/ISO 图框生成器（TITLEBLOCK）----
+
+public class TitleBlockSpec {
+    public string Paper = "A3";
+    public bool Landscape = true;
+    public double Scale = 1.0;        // 1:1 -> 1.0, 1:50 -> 50.0 (模型空间图框倍率)
+    public string ScaleLabel = "1:1";
+    public P2 Origin = new P2(0.0, 0.0);
+    public string Title = "ENGINEERING DRAWING";
+    public string DwgNo = "DWG-001";
+    public string Material = "Q235B";
+    public string DrawnBy = "Engineer";
+    public string CheckedBy = "QA";
+    public string DateStr = "2026-11-27";
+    public string Rev = "A";
+    public string Sheet = "1/1";
+
+    public static double ParseScaleRatio(string s, out string normLabel) {
+        normLabel = "1:1";
+        if (s == null || s.Trim() == "") { return 1.0; }
+        string t = s.Trim();
+        int colon = t.IndexOf(":");
+        if (colon > 0) {
+            double a = 0.0;
+            double b = 0.0;
+            if (double.TryParse(t.Substring(0, colon), out a) && double.TryParse(t.Substring(colon + 1), out b)
+                && a > 1e-6 && b > 1e-6) {
+                normLabel = Geo.Fmt(a) + ":" + Geo.Fmt(b);
+                return b / a;
+            }
+        }
+        double v = 0.0;
+        if (double.TryParse(t, out v) && v > 1e-6) {
+            normLabel = v >= 1.0 ? ("1:" + Geo.Fmt(v)) : (Geo.Fmt(1.0 / v) + ":1");
+            return v;
+        }
+        return 1.0;
+    }
+}
+
+public class TitleBlockBuilder {
+    static LineEnt MkLine(double x0, double y0, double x1, double y1, int lw) {
+        LineEnt l = new LineEnt(new P2(x0, y0), new P2(x1, y1));
+        l.Layer = "0";
+        l.Color = 0;
+        l.LineWeight = lw;
+        return l;
+    }
+
+    static TextEnt MkHdr(double x, double y, double h, string txt) {
+        TextEnt te = new TextEnt(new P2(x, y), h, txt);
+        te.Layer = "0";
+        te.Color = 0;
+        return te;
+    }
+
+    static AttDefEnt MkAtt(string tag, string prompt, string defVal, double x, double y, double h) {
+        AttDefEnt ad = new AttDefEnt(tag, prompt, defVal, new P2(x, y), h);
+        ad.Layer = "0";
+        ad.Color = 0;
+        return ad;
+    }
+
+    public static InsertEnt Build(Document doc, TitleBlockSpec spec) {
+        if (doc == null || spec == null) { return null; }
+        string paper = PaperSize.Canonical(spec.Paper);
+        if (paper == "") { paper = "A3"; }
+        double pw = spec.Landscape ? PaperSize.H(paper) : PaperSize.W(paper);
+        double ph = spec.Landscape ? PaperSize.W(paper) : PaperSize.H(paper);
+        double leftM = 25.0;
+        double m = (paper == "A0" || paper == "A1" || paper == "A2") ? 10.0 : 5.0;
+        double ix0 = leftM;
+        double iy0 = m;
+        double ix1 = pw - m;
+        double iy1 = ph - m;
+
+        string blkName = "TITLEBLOCK_" + paper + (spec.Landscape ? "_L" : "_P");
+        BlockDef def = doc.FindBlock(blkName);
+        if (def == null) {
+            def = new BlockDef(blkName, new P2(0.0, 0.0));
+            List<Entity> ents = def.Ents;
+            // 1. 外图幅裁切线（细线）与内图框（GB/T 14689 粗实线 0.5mm）
+            PolyEnt outer = PolyEnt.Rect(new P2(0.0, 0.0), new P2(pw, ph));
+            outer.Layer = "0"; outer.Color = 0; outer.LineWeight = 18;
+            ents.Add(outer);
+            PolyEnt inner = PolyEnt.Rect(new P2(ix0, iy0), new P2(ix1, iy1));
+            inner.Layer = "0"; inner.Color = 0; inner.LineWeight = 50;
+            ents.Add(inner);
+
+            // 2. 四边对中符号（伸入内图框 5mm）
+            double cx = pw * 0.5;
+            double cy = ph * 0.5;
+            ents.Add(TitleBlockBuilder.MkLine(cx, 0.0, cx, iy0 + 5.0, 35));
+            ents.Add(TitleBlockBuilder.MkLine(cx, ph, cx, iy1 - 5.0, 35));
+            ents.Add(TitleBlockBuilder.MkLine(0.0, cy, ix0 + 5.0, cy, 35));
+            ents.Add(TitleBlockBuilder.MkLine(pw, cy, ix1 - 5.0, cy, 35));
+
+            // 3. 右下角国标/ISO 标题栏（A3-A0: 180x56mm, A4: 140x44mm）
+            bool compact = (ix1 - ix0) < 220.0;
+            double tbW = compact ? 140.0 : 180.0;
+            double tbH = compact ? 44.0 : 56.0;
+            double tx0 = ix1 - tbW;
+            double ty0 = iy0;
+            double tx1 = ix1;
+            double ty1 = iy0 + tbH;
+            double rowH = tbH / 4.0;
+            double r1 = ty0 + rowH;
+            double r2 = ty0 + rowH * 2.0;
+            double r3 = ty0 + rowH * 3.0;
+
+            PolyEnt tbOuter = PolyEnt.Rect(new P2(tx0, ty0), new P2(tx1, ty1));
+            tbOuter.Layer = "0"; tbOuter.Color = 0; tbOuter.LineWeight = 50;
+            ents.Add(tbOuter);
+
+            // 横向分隔线
+            ents.Add(TitleBlockBuilder.MkLine(tx0, r1, tx1, r1, 25));
+            ents.Add(TitleBlockBuilder.MkLine(tx0, r2, tx1, r2, 25));
+            ents.Add(TitleBlockBuilder.MkLine(tx0 + tbW * 0.62, r3, tx1, r3, 25));
+
+            // 纵向分隔线
+            double cTitleSplit = tx0 + tbW * 0.62;
+            double cMid1 = tx0 + tbW * 0.34;
+            double cMid2 = tx0 + tbW * 0.62;
+            double cMid3 = tx0 + tbW * 0.81;
+            double cBot1 = tx0 + tbW * 0.25;
+            double cBot2 = tx0 + tbW * 0.50;
+            double cBot3 = tx0 + tbW * 0.78;
+            ents.Add(TitleBlockBuilder.MkLine(cTitleSplit, r2, cTitleSplit, ty1, 35));
+            ents.Add(TitleBlockBuilder.MkLine(cMid1, r1, cMid1, r2, 25));
+            ents.Add(TitleBlockBuilder.MkLine(cMid2, r1, cMid2, r2, 25));
+            ents.Add(TitleBlockBuilder.MkLine(cMid3, r1, cMid3, r2, 25));
+            ents.Add(TitleBlockBuilder.MkLine(cBot1, ty0, cBot1, r1, 25));
+            ents.Add(TitleBlockBuilder.MkLine(cBot2, ty0, cBot2, r1, 25));
+            ents.Add(TitleBlockBuilder.MkLine(cBot3, ty0, cBot3, r1, 25));
+
+            double lblH = compact ? 2.0 : 2.3;
+            double valH = compact ? 3.2 : 3.8;
+            double titleH = compact ? 5.0 : 6.2;
+            double padX = 2.5;
+
+            // 上半区：图名（跨两行）+ 图号 + 图幅
+            ents.Add(TitleBlockBuilder.MkHdr(tx0 + padX, ty1 - lblH - 1.5, lblH, "TITLE"));
+            ents.Add(TitleBlockBuilder.MkAtt("TITLE", "Drawing title", spec.Title, tx0 + padX, r2 + (ty1 - r2) * 0.26, titleH));
+            ents.Add(TitleBlockBuilder.MkHdr(cTitleSplit + padX, ty1 - lblH - 1.2, lblH, "DWG NO."));
+            ents.Add(TitleBlockBuilder.MkAtt("DWGNO", "Drawing number", spec.DwgNo, cTitleSplit + padX, r3 + 2.2, valH));
+            ents.Add(TitleBlockBuilder.MkHdr(cTitleSplit + padX, r3 - lblH - 1.2, lblH, "FORMAT"));
+            ents.Add(TitleBlockBuilder.MkHdr(cTitleSplit + padX, r2 + 2.2, valH, paper + (spec.Landscape ? " (L)" : " (P)")));
+
+            // 中间行：材料 / 比例 / 投影 / 页次
+            ents.Add(TitleBlockBuilder.MkHdr(tx0 + padX, r2 - lblH - 1.2, lblH, "MATERIAL"));
+            ents.Add(TitleBlockBuilder.MkAtt("MATERIAL", "Material", spec.Material, tx0 + padX, r1 + 2.2, valH));
+            ents.Add(TitleBlockBuilder.MkHdr(cMid1 + padX, r2 - lblH - 1.2, lblH, "SCALE"));
+            ents.Add(TitleBlockBuilder.MkAtt("SCALE", "Scale", spec.ScaleLabel, cMid1 + padX, r1 + 2.2, valH));
+            ents.Add(TitleBlockBuilder.MkHdr(cMid2 + padX, r2 - lblH - 1.2, lblH, "REV"));
+            ents.Add(TitleBlockBuilder.MkAtt("REV", "Revision", spec.Rev, cMid2 + padX, r1 + 2.2, valH));
+            ents.Add(TitleBlockBuilder.MkHdr(cMid3 + padX, r2 - lblH - 1.2, lblH, "SHEET"));
+            ents.Add(TitleBlockBuilder.MkAtt("SHEET", "Sheet", spec.Sheet, cMid3 + padX, r1 + 2.2, valH));
+
+            // 底行：制图 / 审核 / 日期 / 标准
+            ents.Add(TitleBlockBuilder.MkHdr(tx0 + padX, r1 - lblH - 1.2, lblH, "DRAWN"));
+            ents.Add(TitleBlockBuilder.MkAtt("DRAWN", "Drawn by", spec.DrawnBy, tx0 + padX, ty0 + 2.2, valH * 0.9));
+            ents.Add(TitleBlockBuilder.MkHdr(cBot1 + padX, r1 - lblH - 1.2, lblH, "CHECKED"));
+            ents.Add(TitleBlockBuilder.MkAtt("CHECKED", "Checked by", spec.CheckedBy, cBot1 + padX, ty0 + 2.2, valH * 0.9));
+            ents.Add(TitleBlockBuilder.MkHdr(cBot2 + padX, r1 - lblH - 1.2, lblH, "DATE"));
+            ents.Add(TitleBlockBuilder.MkAtt("DATE", "Date", spec.DateStr, cBot2 + padX, ty0 + 2.2, valH * 0.9));
+            ents.Add(TitleBlockBuilder.MkHdr(cBot3 + padX, r1 - lblH - 1.2, lblH, "STD"));
+            ents.Add(TitleBlockBuilder.MkHdr(cBot3 + padX, ty0 + 2.2, valH * 0.85, "GB/ISO"));
+
+            doc.AddBlock(def);
+        }
+
+        if (doc.FindLayer("TITLEBLOCK") == null) {
+            doc.EnsureLayer("TITLEBLOCK", -1);
+        }
+        double sc = spec.Scale > 1e-6 ? spec.Scale : 1.0;
+        InsertEnt ins = new InsertEnt(def, spec.Origin, sc, 0.0, false);
+        ins.Layer = "TITLEBLOCK";
+        ins.Color = 0;
+        ins.SetAttrib("TITLE", spec.Title);
+        ins.SetAttrib("DWGNO", spec.DwgNo);
+        ins.SetAttrib("MATERIAL", spec.Material);
+        ins.SetAttrib("SCALE", spec.ScaleLabel);
+        ins.SetAttrib("REV", spec.Rev);
+        ins.SetAttrib("SHEET", spec.Sheet);
+        ins.SetAttrib("DRAWN", spec.DrawnBy);
+        ins.SetAttrib("CHECKED", spec.CheckedBy);
+        ins.SetAttrib("DATE", spec.DateStr);
+        doc.Add(ins);
+        return ins;
+    }
+}
+
+// ---- Step 31: 多图纸集批量发布引擎（PUBLISH）----
+
+public class PublishItem {
+    public string SheetName = "";
+    public string Format = "";
+    public string Paper = "";
+    public string OutputPath = "";
+    public bool Ok = true;
+    public string Error = "";
+}
+
+public class PublishReport {
+    public string Format = "pdf";
+    public string Target = "";
+    public int SheetsPublished = 0;
+    public int FilesWritten = 0;
+    public int Errors = 0;
+    public string ManifestPath = "";
+    public List<PublishItem> Items;
+
+    public PublishReport() {
+        Items = new List<PublishItem>();
+    }
+
+    public string Summary() {
+        return Convert.ToString(SheetsPublished) + " sheet(s), " + Convert.ToString(FilesWritten)
+            + " file(s), " + Convert.ToString(Errors) + " error(s)";
+    }
+
+    public void WriteJson(JsonValue o) {
+        o.PutStr("format", Format);
+        o.PutStr("target", Target);
+        o.PutInt("sheetsPublished", SheetsPublished);
+        o.PutInt("filesWritten", FilesWritten);
+        o.PutInt("errors", Errors);
+        if (ManifestPath != "") { o.PutStr("manifest", ManifestPath); }
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Items.Count; i = i + 1) {
+            PublishItem it = Items[i];
+            JsonValue jo = JsonValue.NewObject();
+            jo.PutStr("sheet", it.SheetName);
+            jo.PutStr("format", it.Format);
+            jo.PutStr("paper", it.Paper);
+            jo.PutStr("path", it.OutputPath);
+            jo.PutBool("ok", it.Ok);
+            if (it.Error != "") { jo.PutStr("error", it.Error); }
+            arr.Append(jo);
+        }
+        o.Put("items", arr);
+    }
+}
+
+public class SheetPublisher {
+    static string SafeFileName(string name) {
+        if (name == null || name.Trim() == "") { return "Sheet"; }
+        string s = name.Trim();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char ch = s[i];
+            if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                sb.Append("_");
+            } else {
+                sb.Append(Convert.ToString(ch));
+            }
+        }
+        return sb.ToString();
+    }
+
+    static bool MatchesFilter(string sheetName, List<string> filter) {
+        if (filter == null || filter.Count == 0) { return true; }
+        string low = sheetName.ToLower();
+        for (int i = 0; i < filter.Count; i = i + 1) {
+            if (filter[i].Trim().ToLower() == low) { return true; }
+        }
+        return false;
+    }
+
+    // format: "pdf"（多页合并 PDF）、"pdf-each"（每页独立 PDF）、"svg"、"dxf"、"dxf2010"、"all"
+    public static PublishReport Publish(Document doc, string targetPath, string format, string ctbOverride, List<string> sheetFilter) {
+        PublishReport rep = new PublishReport();
+        string fmt = format == null || format.Trim() == "" ? "pdf" : format.Trim().ToLower();
+        rep.Format = fmt;
+        rep.Target = targetPath == null ? "" : targetPath.Trim();
+        if (doc == null || rep.Target == "") {
+            rep.Errors = 1;
+            return rep;
+        }
+        FieldEvaluator.UpdateAll(doc);
+
+        List<PlotSettings> sheets = new List<PlotSettings>();
+        if (doc.Sheets.Count > 0) {
+            for (int i = 0; i < doc.Sheets.Count; i = i + 1) {
+                if (!SheetPublisher.MatchesFilter(doc.Sheets[i].Name, sheetFilter)) { continue; }
+                PlotSettings ps = doc.Sheets[i].Copy();
+                if (ctbOverride != null && ctbOverride != "") { ps.CtbName = ctbOverride; }
+                sheets.Add(ps);
+            }
+        }
+        if (sheets.Count == 0) {
+            PlotSettings def = new PlotSettings();
+            if (ctbOverride != null && ctbOverride != "") { def.CtbName = ctbOverride; }
+            sheets.Add(def);
+        }
+        int totalSheets = sheets.Count;
+        for (int i = 0; i < totalSheets; i = i + 1) {
+            if (sheets[i].Sheet == "" || sheets[i].Sheet == "1/1") {
+                sheets[i].Sheet = Convert.ToString(i + 1) + "/" + Convert.ToString(totalSheets);
+            }
+        }
+        rep.SheetsPublished = totalSheets;
+
+        bool isDirTarget = !(rep.Target.ToLower().EndsWith(".pdf") || rep.Target.ToLower().EndsWith(".svg") || rep.Target.ToLower().EndsWith(".dxf"));
+        string outDir = isDirTarget ? rep.Target : Path.GetDirectoryName(rep.Target);
+        if (outDir == null || outDir == "") { outDir = "."; }
+        if (isDirTarget) {
+            try { Directory.CreateDirectory(outDir); } catch (Exception) { }
+        } else {
+            Document.EnsureParentDir(rep.Target);
+        }
+
+        bool wantMultiPdf = fmt == "pdf" || fmt == "pdf-multi" || fmt == "all";
+        bool wantEachPdf = fmt == "pdf-each";
+        bool wantSvg = fmt == "svg" || fmt == "all";
+        bool wantDxf = fmt == "dxf" || fmt == "dxf2010" || fmt == "all";
+
+        if (wantMultiPdf) {
+            string pdfPath = isDirTarget ? (outDir + "/published_set.pdf") : rep.Target;
+            string err = Plotter.ExportPdf(doc, sheets, pdfPath, "", "Publish");
+            PublishItem it = new PublishItem();
+            it.SheetName = "ALL (" + Convert.ToString(totalSheets) + ")";
+            it.Format = "pdf";
+            it.Paper = sheets[0].Paper;
+            it.OutputPath = pdfPath;
+            it.Ok = err == "";
+            it.Error = err;
+            rep.Items.Add(it);
+            if (it.Ok) { rep.FilesWritten = rep.FilesWritten + 1; } else { rep.Errors = rep.Errors + 1; }
+        }
+
+        if (wantEachPdf) {
+            for (int i = 0; i < sheets.Count; i = i + 1) {
+                List<PlotSettings> one = new List<PlotSettings>();
+                one.Add(sheets[i]);
+                string fn = outDir + "/" + SheetPublisher.SafeFileName(sheets[i].Name) + ".pdf";
+                string err = Plotter.ExportPdf(doc, one, fn, "", sheets[i].Name);
+                PublishItem it = new PublishItem();
+                it.SheetName = sheets[i].Name;
+                it.Format = "pdf";
+                it.Paper = sheets[i].Paper;
+                it.OutputPath = fn;
+                it.Ok = err == "";
+                it.Error = err;
+                rep.Items.Add(it);
+                if (it.Ok) { rep.FilesWritten = rep.FilesWritten + 1; } else { rep.Errors = rep.Errors + 1; }
+            }
+        }
+
+        if (wantSvg) {
+            for (int i = 0; i < sheets.Count; i = i + 1) {
+                string fn = (!isDirTarget && sheets.Count == 1 && fmt == "svg")
+                    ? rep.Target
+                    : (outDir + "/" + SheetPublisher.SafeFileName(sheets[i].Name) + ".svg");
+                string err = SvgIO.ExportTo(doc, fn);
+                PublishItem it = new PublishItem();
+                it.SheetName = sheets[i].Name;
+                it.Format = "svg";
+                it.Paper = sheets[i].Paper;
+                it.OutputPath = fn;
+                it.Ok = err == "";
+                it.Error = err;
+                rep.Items.Add(it);
+                if (it.Ok) { rep.FilesWritten = rep.FilesWritten + 1; } else { rep.Errors = rep.Errors + 1; }
+            }
+        }
+
+        if (wantDxf) {
+            string fn = (!isDirTarget && (fmt == "dxf" || fmt == "dxf2010"))
+                ? rep.Target
+                : (outDir + "/published_drawing.dxf");
+            string err = (fmt == "dxf") ? DxfIO.ExportTo(doc, fn) : DxfIO.ExportToR2010(doc, fn);
+            PublishItem it = new PublishItem();
+            it.SheetName = "MODEL";
+            it.Format = (fmt == "dxf") ? "dxf" : "dxf2010";
+            it.Paper = sheets[0].Paper;
+            it.OutputPath = fn;
+            it.Ok = err == "";
+            it.Error = err;
+            rep.Items.Add(it);
+            if (it.Ok) { rep.FilesWritten = rep.FilesWritten + 1; } else { rep.Errors = rep.Errors + 1; }
+        }
+
+        if (isDirTarget) {
+            string mf = outDir + "/publish_manifest.json";
+            rep.ManifestPath = mf;
+            JsonValue mo = JsonValue.NewObject();
+            rep.WriteJson(mo);
+            try { File.WriteAllText(mf, mo.ToJson()); } catch (Exception) { }
+        }
+        return rep;
+    }
+}
+
+// ---- Step 31: CAD 标准规范检查与自动修复（CHECKSTANDARDS）----
+
+public class StandardsViolation {
+    public string Category = "";     // "Layer" / "DimStyle" / "TextStyle" / "Entity"
+    public string ObjectName = "";
+    public string Message = "";
+    public bool AutoFixable = false;
+    public bool Fixed = false;
+
+    public StandardsViolation(string cat, string name, string msg, bool fixable, bool fixedNow) {
+        Category = cat;
+        ObjectName = name;
+        Message = msg;
+        AutoFixable = fixable;
+        Fixed = fixedNow;
+    }
+}
+
+public class StandardsReport {
+    public string StandardPath = "";
+    public int CheckedLayers = 0;
+    public int CheckedDimStyles = 0;
+    public int CheckedTextStyles = 0;
+    public int CheckedEntities = 0;
+    public int ViolationCount = 0;
+    public int FixedCount = 0;
+    public string Error = "";
+    public List<StandardsViolation> Violations;
+
+    public StandardsReport() {
+        Violations = new List<StandardsViolation>();
+    }
+
+    public int RemainingCount() { return ViolationCount - FixedCount; }
+
+    public void Add(string cat, string name, string msg, bool fixable, bool fixedNow) {
+        Violations.Add(new StandardsViolation(cat, name, msg, fixable, fixedNow));
+        ViolationCount = ViolationCount + 1;
+        if (fixedNow) { FixedCount = FixedCount + 1; }
+    }
+
+    public string Summary() {
+        if (Error != "") { return "Error: " + Error; }
+        return Convert.ToString(ViolationCount) + " violation(s), " + Convert.ToString(FixedCount)
+            + " fixed, " + Convert.ToString(RemainingCount()) + " remaining";
+    }
+
+    public void WriteJson(JsonValue o) {
+        if (StandardPath != "") { o.PutStr("standard", StandardPath); }
+        if (Error != "") { o.PutStr("error", Error); }
+        o.PutInt("checkedLayers", CheckedLayers);
+        o.PutInt("checkedDimStyles", CheckedDimStyles);
+        o.PutInt("checkedTextStyles", CheckedTextStyles);
+        o.PutInt("checkedEntities", CheckedEntities);
+        o.PutInt("violations", ViolationCount);
+        o.PutInt("fixed", FixedCount);
+        o.PutInt("remaining", RemainingCount());
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Violations.Count; i = i + 1) {
+            StandardsViolation v = Violations[i];
+            JsonValue vo = JsonValue.NewObject();
+            vo.PutStr("category", v.Category);
+            vo.PutStr("object", v.ObjectName);
+            vo.PutStr("message", v.Message);
+            vo.PutBool("fixable", v.AutoFixable);
+            vo.PutBool("fixed", v.Fixed);
+            arr.Append(vo);
+        }
+        o.Put("details", arr);
+    }
+}
+
+public class StandardsChecker {
+    public static StandardsReport CheckFile(Document doc, string stdPath, bool autoFix) {
+        StandardsReport rep = new StandardsReport();
+        string clean = stdPath == null ? "" : stdPath.Trim();
+        if (clean.Length >= 2 && clean.StartsWith("\"") && clean.EndsWith("\"")) {
+            clean = clean.Substring(1, clean.Length - 2);
+        }
+        rep.StandardPath = clean;
+        if (clean == "" || !File.Exists(clean)) {
+            rep.Error = "Standards file not found: " + clean;
+            return rep;
+        }
+        Document stdDoc = new Document();
+        string low = clean.ToLower();
+        if (low.EndsWith(".dxf")) {
+            string dxfText = "";
+            try { dxfText = File.ReadAllText(clean); }
+            catch (Exception) {
+                rep.Error = "Cannot read DXF standards: " + clean;
+                return rep;
+            }
+            if (!DxfIO.Import(dxfText, stdDoc)) {
+                rep.Error = "Failed to load DXF standards: " + clean;
+                return rep;
+            }
+        } else {
+            string err = stdDoc.Open(clean);
+            if (err != "") {
+                rep.Error = "Failed to load standards: " + err;
+                return rep;
+            }
+        }
+        StandardsReport r = StandardsChecker.Check(doc, stdDoc, autoFix);
+        r.StandardPath = clean;
+        return r;
+    }
+
+    public static StandardsReport Check(Document doc, Document stdDoc, bool autoFix) {
+        StandardsReport rep = new StandardsReport();
+        if (doc == null || stdDoc == null) {
+            rep.Error = "Invalid document or standards";
+            return rep;
+        }
+        bool anyMutated = false;
+
+        // 1. 图层标准核查（同名图层颜色/线型/线宽/打印一致性 + 非标准图层名）
+        for (int i = 0; i < doc.Layers.Count; i = i + 1) {
+            CadLayer dl = doc.Layers[i];
+            rep.CheckedLayers = rep.CheckedLayers + 1;
+            CadLayer sl = stdDoc.FindLayer(dl.Name);
+            if (sl == null) {
+                string low = dl.Name.ToLower();
+                if (low != "0" && low != "defpoints") {
+                    rep.Add("Layer", dl.Name, "Non-standard layer not in template", false, false);
+                }
+                continue;
+            }
+            bool diffCol = dl.Color != sl.Color;
+            bool diffLt = dl.LineType.ToLower() != sl.LineType.ToLower();
+            bool diffLw = dl.LineWeight != sl.LineWeight;
+            bool diffPlot = dl.Plottable != sl.Plottable;
+            if (diffCol || diffLt || diffLw || diffPlot) {
+                if (autoFix) {
+                    if (!anyMutated) { doc.Checkpoint(); anyMutated = true; }
+                    dl.Color = sl.Color;
+                    dl.LineType = sl.LineType;
+                    dl.LineWeight = sl.LineWeight;
+                    dl.Plottable = sl.Plottable;
+                }
+                string msg = "Layer properties differ from standard (";
+                bool first = true;
+                if (diffCol) { msg = msg + "Color"; first = false; }
+                if (diffLt) { msg = msg + (first ? "" : ",") + "LineType"; first = false; }
+                if (diffLw) { msg = msg + (first ? "" : ",") + "LineWeight"; first = false; }
+                if (diffPlot) { msg = msg + (first ? "" : ",") + "Plottable"; }
+                msg = msg + ")";
+                rep.Add("Layer", dl.Name, msg, true, autoFix);
+            }
+        }
+
+        // 2. 命名标注样式标准核查
+        for (int i = 0; i < doc.DimStyles.Count; i = i + 1) {
+            DimStyle ds = doc.DimStyles[i];
+            rep.CheckedDimStyles = rep.CheckedDimStyles + 1;
+            DimStyle ss = stdDoc.FindDimStyle(ds.Name);
+            if (ss == null) {
+                rep.Add("DimStyle", ds.Name, "Non-standard dimension style not in template", false, false);
+                continue;
+            }
+            bool diff = Math.Abs(ds.TextH - ss.TextH) > 1e-6
+                || Math.Abs(ds.Arrow - ss.Arrow) > 1e-6
+                || ds.ArrowStyle != ss.ArrowStyle
+                || ds.Dec != ss.Dec
+                || Math.Abs(ds.Scale - ss.Scale) > 1e-6
+                || Math.Abs(ds.LinearFactor - ss.LinearFactor) > 1e-6;
+            if (diff) {
+                if (autoFix) {
+                    if (!anyMutated) { doc.Checkpoint(); anyMutated = true; }
+                    ds.TextH = ss.TextH;
+                    ds.Arrow = ss.Arrow;
+                    ds.ArrowStyle = ss.ArrowStyle;
+                    ds.Dec = ss.Dec;
+                    ds.Scale = ss.Scale;
+                    ds.LinearFactor = ss.LinearFactor;
+                    ds.Exo = ss.Exo;
+                    ds.Exe = ss.Exe;
+                    doc.ApplyDimStyleToMatching(ds.Name);
+                }
+                rep.Add("DimStyle", ds.Name, "Dimension style parameters differ from standard", true, autoFix);
+            }
+        }
+
+        // 3. 文字样式标准核查
+        for (int i = 0; i < doc.TextStyles.Count; i = i + 1) {
+            TextStyle ts = doc.TextStyles[i];
+            rep.CheckedTextStyles = rep.CheckedTextStyles + 1;
+            TextStyle ss = stdDoc.FindTextStyle(ts.Name);
+            if (ss == null) {
+                if (ts.Name.ToLower() != "standard") {
+                    rep.Add("TextStyle", ts.Name, "Non-standard text style not in template", false, false);
+                }
+                continue;
+            }
+            bool diff = ts.Font.ToLower() != ss.Font.ToLower()
+                || Math.Abs(ts.Height - ss.Height) > 1e-6
+                || Math.Abs(ts.WidthFactor - ss.WidthFactor) > 1e-6
+                || Math.Abs(ts.Oblique - ss.Oblique) > 1e-6;
+            if (diff) {
+                if (autoFix) {
+                    if (!anyMutated) { doc.Checkpoint(); anyMutated = true; }
+                    ts.Font = ss.Font;
+                    ts.Height = ss.Height;
+                    ts.WidthFactor = ss.WidthFactor;
+                    ts.Oblique = ss.Oblique;
+                }
+                rep.Add("TextStyle", ts.Name, "Text style parameters differ from standard", true, autoFix);
+            }
+        }
+
+        // 4. 实体随层（ByLayer）规范核查
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            rep.CheckedEntities = rep.CheckedEntities + 1;
+            bool badCol = e.Color != 0;
+            bool badLt = e.LineType != null && e.LineType != "" && e.LineType.ToLower() != "bylayer";
+            if (badCol || badLt) {
+                if (autoFix) {
+                    if (!anyMutated) { doc.Checkpoint(); anyMutated = true; }
+                    doc.NoteModify(e);
+                    e.Color = 0;
+                    e.LineType = "ByLayer";
+                }
+                rep.Add("Entity", "#" + Convert.ToString(e.Id) + " (" + e.Kind() + ")",
+                    "Entity uses hard-coded color/linetype override instead of ByLayer", true, autoFix);
+            }
+        }
+
+        if (anyMutated) {
+            doc.Commit();
+        }
+        return rep;
+    }
+}
+
+// ---- Step 32A: 损坏图纸容错抢修加载（RECOVER）----
+
+public class RecoverReport {
+    public string SourcePath = "";
+    public string Format = "";
+    public bool Success = false;
+    public bool UsedSalvage = false;
+    public int SalvagedEntities = 0;
+    public int SkippedEntities = 0;
+    public int SalvagedLayers = 0;
+    public int SalvagedBlocks = 0;
+    public int RepairedLines = 0;
+    public int AuditErrors = 0;
+    public int AuditFixed = 0;
+    public string FatalError = "";
+    public List<string> Warnings;
+
+    public RecoverReport() {
+        Warnings = new List<string>();
+    }
+
+    public void Warn(string msg) {
+        if (Warnings.Count < 40) { Warnings.Add(msg); }
+    }
+
+    public string Summary() {
+        if (!Success) {
+            return "Recover failed: " + (FatalError != "" ? FatalError : "unreadable drawing");
+        }
+        string mode = UsedSalvage ? "salvaged" : "clean";
+        return "Recovered (" + Format + ", " + mode + "): "
+            + Convert.ToString(SalvagedEntities) + " entities, "
+            + Convert.ToString(SalvagedLayers) + " layers, "
+            + Convert.ToString(SalvagedBlocks) + " blocks, "
+            + Convert.ToString(SkippedEntities) + " skipped, "
+            + Convert.ToString(RepairedLines) + " repaired lines, audit "
+            + Convert.ToString(AuditFixed) + "/" + Convert.ToString(AuditErrors) + " fixed";
+    }
+
+    public void WriteJson(JsonValue o) {
+        o.PutStr("source", SourcePath);
+        o.PutStr("format", Format);
+        o.PutBool("success", Success);
+        o.PutBool("usedSalvage", UsedSalvage);
+        o.PutInt("salvagedEntities", SalvagedEntities);
+        o.PutInt("skippedEntities", SkippedEntities);
+        o.PutInt("salvagedLayers", SalvagedLayers);
+        o.PutInt("salvagedBlocks", SalvagedBlocks);
+        o.PutInt("repairedLines", RepairedLines);
+        o.PutInt("auditErrors", AuditErrors);
+        o.PutInt("auditFixed", AuditFixed);
+        if (FatalError != "") { o.PutStr("error", FatalError); }
+        JsonValue wa = JsonValue.NewArray();
+        for (int i = 0; i < Warnings.Count; i = i + 1) { wa.AppendStr(Warnings[i]); }
+        o.Put("warnings", wa);
+    }
+}
+
+public class DrawingRecovery {
+    static string CleanControlChars(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        // 去除 UTF-8 BOM (EF BB BF 或 \uFEFF)
+        if (s.Length >= 3 && s[0] == 239 && s[1] == 187 && s[2] == 191) { i = 3; }
+        for (; i < s.Length; i = i + 1) {
+            char ch = s[i];
+            if (ch == '\0') { continue; }
+            sb.Append(Convert.ToString(ch));
+        }
+        return sb.ToString();
+    }
+
+    static string RemoveTrailingCommas(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        bool inStr = false;
+        bool esc = false;
+        int n = s.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            char ch = s[i];
+            if (inStr) {
+                sb.Append(Convert.ToString(ch));
+                if (esc) { esc = false; }
+                else if (ch == '\\') { esc = true; }
+                else if (ch == '"') { inStr = false; }
+                continue;
+            }
+            if (ch == '"') {
+                inStr = true;
+                sb.Append(Convert.ToString(ch));
+                continue;
+            }
+            if (ch == ',') {
+                int k = i + 1;
+                while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r' || s[k] == '\n')) { k = k + 1; }
+                if (k < n && (s[k] == '}' || s[k] == ']')) { continue; }
+            }
+            sb.Append(Convert.ToString(ch));
+        }
+        return sb.ToString();
+    }
+
+    static JsonValue ParseTolerantObject(string objText) {
+        if (objText == null || objText.Trim() == "") { return null; }
+        try {
+            JsonValue v = JsonValue.Parse(objText);
+            if (v != null && v.IsObject()) { return v; }
+        } catch (Exception) { }
+        string cleaned = DrawingRecovery.RemoveTrailingCommas(objText);
+        try {
+            JsonValue v2 = JsonValue.Parse(cleaned);
+            if (v2 != null && v2.IsObject()) { return v2; }
+        } catch (Exception) { }
+        return null;
+    }
+
+    // 在可能截断/局部损坏的 JSON 文本中，定位 "<key>": [ ... ] 并提取其中所有括号配平的顶层 { ... } 对象切片。
+    static List<string> ExtractArrayObjects(string text, string key, out bool truncatedTail) {
+        truncatedTail = false;
+        List<string> outp = new List<string>();
+        if (text == null || text == "") { return outp; }
+        string needle = "\"" + key + "\"";
+        int pos = 0;
+        int arrStart = -1;
+        int n = text.Length;
+        while (pos < n) {
+            int idx = text.IndexOf(needle, pos);
+            if (idx < 0) { break; }
+            int k = idx + needle.Length;
+            while (k < n && (text[k] == ' ' || text[k] == '\t' || text[k] == '\r' || text[k] == '\n')) { k = k + 1; }
+            if (k < n && text[k] == ':') {
+                k = k + 1;
+                while (k < n && (text[k] == ' ' || text[k] == '\t' || text[k] == '\r' || text[k] == '\n')) { k = k + 1; }
+                if (k < n && text[k] == '[') {
+                    arrStart = k + 1;
+                    break;
+                }
+            }
+            pos = idx + needle.Length;
+        }
+        if (arrStart < 0) { return outp; }
+
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        bool inStr = false;
+        bool esc = false;
+        int objStart = -1;
+        for (int i = arrStart; i < n; i = i + 1) {
+            char ch = text[i];
+            if (inStr) {
+                if (esc) { esc = false; }
+                else if (ch == '\\') { esc = true; }
+                else if (ch == '"') { inStr = false; }
+                continue;
+            }
+            if (ch == '"') { inStr = true; continue; }
+            if (braceDepth == 0) {
+                if (ch == ']' && bracketDepth == 0) { break; }
+                if (ch == '[') { bracketDepth = bracketDepth + 1; continue; }
+                if (ch == ']') { bracketDepth = bracketDepth - 1; continue; }
+                if (ch == '{') {
+                    braceDepth = 1;
+                    objStart = i;
+                }
+            } else {
+                if (ch == '{') {
+                    braceDepth = braceDepth + 1;
+                } else if (ch == '}') {
+                    braceDepth = braceDepth - 1;
+                    if (braceDepth == 0 && objStart >= 0) {
+                        outp.Add(text.Substring(objStart, i - objStart + 1));
+                        objStart = -1;
+                    }
+                }
+            }
+        }
+        if (braceDepth > 0 && objStart >= 0) {
+            truncatedTail = true;
+        }
+        return outp;
+    }
+
+    static bool IsDxfFloatCode(int code) {
+        return (code >= 10 && code <= 59) || (code >= 140 && code <= 149) || (code >= 210 && code <= 239);
+    }
+
+    static bool IsDxfIntCode(int code) {
+        return (code >= 60 && code <= 79) || (code >= 90 && code <= 99) || (code >= 170 && code <= 179);
+    }
+
+    static string SanitizeDxf(string raw, RecoverReport rep, bool entitiesOnly) {
+        List<string> lines = raw.Replace("\r", "").Split("\n");
+        List<int> codes = new List<int>();
+        List<string> vals = new List<string>();
+        int i = 0;
+        while (i < lines.Count) {
+            string ln = lines[i].Trim();
+            int code = 0;
+            bool okCode = (ln != "" && int.TryParse(ln, out code) && code >= -5 && code <= 1071);
+            if (!okCode) {
+                rep.RepairedLines = rep.RepairedLines + 1;
+                if (rep.RepairedLines <= 5) {
+                    rep.Warn("Skipped malformed DXF line " + Convert.ToString(i + 1) + ": " + ln);
+                }
+                i = i + 1;
+                continue;
+            }
+            if (i + 1 >= lines.Count) {
+                rep.RepairedLines = rep.RepairedLines + 1;
+                rep.Warn("Truncated DXF pair at EOF (code " + Convert.ToString(code) + ")");
+                break;
+            }
+            string v = lines[i + 1];
+            string vt = v.Trim();
+            if (DrawingRecovery.IsDxfFloatCode(code)) {
+                double dv = 0.0;
+                if (!double.TryParse(vt, out dv) || dv != dv || dv > 1e300 || dv < -1e300) {
+                    rep.RepairedLines = rep.RepairedLines + 1;
+                    rep.Warn("Replaced invalid float '" + vt + "' (code " + Convert.ToString(code) + ") with 0.0");
+                    v = "0.0";
+                }
+            } else if (DrawingRecovery.IsDxfIntCode(code)) {
+                int iv = 0;
+                if (!int.TryParse(vt, out iv)) {
+                    rep.RepairedLines = rep.RepairedLines + 1;
+                    rep.Warn("Replaced invalid int '" + vt + "' (code " + Convert.ToString(code) + ") with 0");
+                    v = "0";
+                }
+            }
+            codes.Add(code);
+            vals.Add(v);
+            i = i + 2;
+        }
+
+        if (codes.Count == 0) { return ""; }
+
+        if (entitiesOnly) {
+            StringBuilder esb = new StringBuilder();
+            esb.Append("0\nSECTION\n2\nENTITIES\n");
+            bool inEnt = false;
+            bool foundSec = false;
+            for (int k = 0; k < codes.Count; k = k + 1) {
+                if (codes[k] == 0 && vals[k].Trim().ToUpper() == "SECTION" && k + 1 < codes.Count && codes[k + 1] == 2) {
+                    string sn = vals[k + 1].Trim().ToUpper();
+                    if (sn == "ENTITIES") { inEnt = true; foundSec = true; k = k + 1; continue; }
+                    inEnt = false;
+                }
+                if (inEnt) {
+                    if (codes[k] == 0 && (vals[k].Trim().ToUpper() == "ENDSEC" || vals[k].Trim().ToUpper() == "EOF")) {
+                        inEnt = false;
+                        continue;
+                    }
+                    esb.Append(Convert.ToString(codes[k]));
+                    esb.Append("\n");
+                    esb.Append(vals[k]);
+                    esb.Append("\n");
+                }
+            }
+            if (!foundSec) {
+                for (int k = 0; k < codes.Count; k = k + 1) {
+                    if (codes[k] == 0 && vals[k].Trim().ToUpper() == "EOF") { break; }
+                    esb.Append(Convert.ToString(codes[k]));
+                    esb.Append("\n");
+                    esb.Append(vals[k]);
+                    esb.Append("\n");
+                }
+            }
+            esb.Append("0\nENDSEC\n0\nEOF\n");
+            return esb.ToString();
+        }
+
+        bool hasSection = false;
+        for (int k = 0; k < codes.Count; k = k + 1) {
+            if (codes[k] == 0 && vals[k].Trim().ToUpper() == "SECTION") { hasSection = true; break; }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        bool openSec = false;
+        if (!hasSection) {
+            sb.Append("0\nSECTION\n2\nENTITIES\n");
+            openSec = true;
+            rep.Warn("Missing DXF SECTION header; wrapped raw entities");
+        }
+        bool hasEof = false;
+        for (int k = 0; k < codes.Count; k = k + 1) {
+            string up = vals[k].Trim().ToUpper();
+            if (codes[k] == 0 && up == "SECTION") {
+                if (openSec) {
+                    sb.Append("0\nENDSEC\n");
+                    rep.Warn("Inserted missing ENDSEC before next SECTION");
+                }
+                openSec = true;
+            } else if (codes[k] == 0 && up == "ENDSEC") {
+                openSec = false;
+            } else if (codes[k] == 0 && up == "EOF") {
+                if (openSec) {
+                    sb.Append("0\nENDSEC\n");
+                    openSec = false;
+                    rep.Warn("Inserted missing ENDSEC before EOF");
+                }
+                hasEof = true;
+            }
+            sb.Append(Convert.ToString(codes[k]));
+            sb.Append("\n");
+            sb.Append(vals[k]);
+            sb.Append("\n");
+            if (hasEof) { break; }
+        }
+        if (openSec) {
+            sb.Append("0\nENDSEC\n");
+            rep.Warn("Appended missing ENDSEC at truncated EOF");
+        }
+        if (!hasEof) {
+            sb.Append("0\nEOF\n");
+            rep.Warn("Appended missing EOF marker");
+        }
+        return sb.ToString();
+    }
+
+    static void CopyImportedDoc(Document dst, Document src) {
+        dst.Reset();
+        dst.Layers = src.Layers;
+        dst.Entities = src.Entities;
+        dst.Blocks = src.Blocks;
+        dst.TextStyles = src.TextStyles;
+        dst.CurrentTextStyle = src.CurrentTextStyle;
+        dst.Sheets = src.Sheets;
+        dst.DxfExtras = src.DxfExtras;
+        dst.Xrefs = src.Xrefs;
+        dst.LtScale = src.LtScale;
+        dst.LineTypePatterns = src.LineTypePatterns;
+        dst.LineTypeDescs = src.LineTypeDescs;
+        dst.PdMode = src.PdMode;
+        dst.PdSize = src.PdSize;
+        dst.UcsOrigin = src.UcsOrigin;
+        dst.UcsAngle = src.UcsAngle;
+        dst.DimStyles = src.DimStyles;
+        dst.CurrentDimStyle = src.CurrentDimStyle;
+        dst.Dim = src.Dim;
+        dst.NextId = src.NextId;
+        dst.CurrentLayer = "0";
+        dst.RebuildIndex();
+    }
+
+    static RecoverReport RecoverDxf(string path, string raw, Document doc, RecoverReport rep) {
+        rep.Format = "dxf";
+        string clean = DrawingRecovery.CleanControlChars(raw);
+        if (clean.Trim() == "") {
+            rep.FatalError = "DXF file is empty";
+            return rep;
+        }
+        // 1. 先尝试常规 DXF 解析（快速路径）
+        DxfReader probe = new DxfReader(clean);
+        if (probe.Ok) {
+            Document tmp = new Document();
+            if (DxfIO.Import(clean, tmp)) {
+                DrawingRecovery.CopyImportedDoc(doc, tmp);
+                AuditReport ar = doc.Audit(true);
+                rep.UsedSalvage = false;
+                rep.Success = true;
+                rep.SalvagedEntities = doc.Entities.Count;
+                rep.SalvagedLayers = doc.Layers.Count;
+                rep.SalvagedBlocks = doc.Blocks.Count;
+                rep.AuditErrors = ar.Errors;
+                rep.AuditFixed = ar.Fixed;
+                doc.ClearHistory();
+                doc.FilePath = path;
+                doc.Dirty = ar.Fixed > 0;
+                return rep;
+            }
+        }
+        // 2. 容错清洗并重同步组码对
+        rep.UsedSalvage = true;
+        string sanitized = DrawingRecovery.SanitizeDxf(clean, rep, false);
+        Document salvDoc = new Document();
+        bool imported = sanitized != "" && DxfIO.Import(sanitized, salvDoc);
+        if (!imported || (salvDoc.Entities.Count == 0 && clean.ToUpper().Contains("ENTITIES"))) {
+            // 3. 退回仅抽取 ENTITIES 节（绕过严重损坏的 HEADER/TABLES/OBJECTS）
+            string entOnly = DrawingRecovery.SanitizeDxf(clean, rep, true);
+            Document entDoc = new Document();
+            if (entOnly != "" && DxfIO.Import(entOnly, entDoc) && entDoc.Entities.Count >= salvDoc.Entities.Count) {
+                salvDoc = entDoc;
+                imported = true;
+                rep.Warn("Bypassed damaged non-ENTITIES sections via ENTITIES-only salvage");
+            }
+        }
+        if (!imported) {
+            rep.FatalError = "Could not salvage any readable DXF geometry";
+            return rep;
+        }
+        DrawingRecovery.CopyImportedDoc(doc, salvDoc);
+        AuditReport ar2 = doc.Audit(true);
+        rep.Success = true;
+        rep.SalvagedEntities = doc.Entities.Count;
+        rep.SalvagedLayers = doc.Layers.Count;
+        rep.SalvagedBlocks = doc.Blocks.Count;
+        rep.AuditErrors = ar2.Errors;
+        rep.AuditFixed = ar2.Fixed;
+        doc.ClearHistory();
+        doc.FilePath = path;
+        doc.Dirty = true;
+        return rep;
+    }
+
+    static RecoverReport RecoverZcad(string path, string raw, Document doc, RecoverReport rep) {
+        rep.Format = "zcad";
+        string clean = DrawingRecovery.CleanControlChars(raw);
+        if (clean.Trim() == "") {
+            rep.FatalError = "Drawing file is empty";
+            return rep;
+        }
+        // 1. 先尝试常规 LoadState（及去尾逗号后重试）
+        if (doc.LoadState(clean)) {
+            AuditReport ar = doc.Audit(true);
+            rep.UsedSalvage = false;
+            rep.Success = true;
+            rep.SalvagedEntities = doc.Entities.Count;
+            rep.SalvagedLayers = doc.Layers.Count;
+            rep.SalvagedBlocks = doc.Blocks.Count;
+            rep.AuditErrors = ar.Errors;
+            rep.AuditFixed = ar.Fixed;
+            doc.ClearHistory();
+            doc.FilePath = path;
+            doc.Dirty = ar.Fixed > 0;
+            return rep;
+        }
+        string noTrail = DrawingRecovery.RemoveTrailingCommas(clean);
+        if (noTrail != clean && doc.LoadState(noTrail)) {
+            AuditReport ar = doc.Audit(true);
+            rep.UsedSalvage = true;
+            rep.RepairedLines = rep.RepairedLines + 1;
+            rep.Warn("Removed invalid trailing commas in JSON");
+            rep.Success = true;
+            rep.SalvagedEntities = doc.Entities.Count;
+            rep.SalvagedLayers = doc.Layers.Count;
+            rep.SalvagedBlocks = doc.Blocks.Count;
+            rep.AuditErrors = ar.Errors;
+            rep.AuditFixed = ar.Fixed;
+            doc.ClearHistory();
+            doc.FilePath = path;
+            doc.Dirty = true;
+            return rep;
+        }
+
+        // 2. 分段抢修模式：逐段扫描 layers / dimStyles / textStyles / sheets / blocks / entities
+        rep.UsedSalvage = true;
+        doc.Reset();
+        bool trunc = false;
+
+        List<string> layerObjs = DrawingRecovery.ExtractArrayObjects(clean, "layers", out trunc);
+        if (trunc) { rep.Warn("Layers section truncated at EOF"); }
+        for (int i = 0; i < layerObjs.Count; i = i + 1) {
+            JsonValue lo = DrawingRecovery.ParseTolerantObject(layerObjs[i]);
+            if (lo == null) { rep.SkippedEntities = rep.SkippedEntities + 1; continue; }
+            string nm = lo.Str("name", "");
+            if (nm == "") { continue; }
+            CadLayer l = doc.EnsureLayer(nm, (int)lo.Long("color", (long)Palette.ColorAt(0)));
+            l.Color = (int)lo.Long("color", (long)l.Color);
+            l.Visible = lo.Bool("visible", true);
+            l.Locked = lo.Bool("locked", false);
+            l.Plottable = lo.Bool("plottable", nm.ToLower() != "defpoints");
+            l.LineType = lo.Str("lt", "Continuous");
+            l.LineWeight = lo.Int("lw", 25);
+        }
+
+        List<string> dsObjs = DrawingRecovery.ExtractArrayObjects(clean, "dimStyles", out trunc);
+        if (dsObjs.Count > 0) {
+            List<DimStyle> dst = new List<DimStyle>();
+            for (int i = 0; i < dsObjs.Count; i = i + 1) {
+                JsonValue dso = DrawingRecovery.ParseTolerantObject(dsObjs[i]);
+                if (dso == null) { continue; }
+                DimStyle st = new DimStyle();
+                st.Read(dso);
+                if (st.Name != "") { dst.Add(st); }
+            }
+            if (dst.Count > 0) {
+                doc.DimStyles = dst;
+                doc.Dim = dst[0];
+                doc.CurrentDimStyle = dst[0].Name;
+            }
+        }
+
+        List<string> tsObjs = DrawingRecovery.ExtractArrayObjects(clean, "textStyles", out trunc);
+        if (tsObjs.Count > 0) {
+            List<TextStyle> tst = new List<TextStyle>();
+            for (int i = 0; i < tsObjs.Count; i = i + 1) {
+                JsonValue tso = DrawingRecovery.ParseTolerantObject(tsObjs[i]);
+                if (tso == null) { continue; }
+                tst.Add(TextStyle.Read(tso));
+            }
+            if (tst.Count > 0) {
+                doc.TextStyles = tst;
+                doc.CurrentTextStyle = tst[0].Name;
+            }
+        }
+
+        List<string> shObjs = DrawingRecovery.ExtractArrayObjects(clean, "sheets", out trunc);
+        if (shObjs.Count > 0) {
+            List<PlotSettings> shs = new List<PlotSettings>();
+            for (int i = 0; i < shObjs.Count; i = i + 1) {
+                JsonValue sho = DrawingRecovery.ParseTolerantObject(shObjs[i]);
+                if (sho == null) { continue; }
+                shs.Add(PlotSettings.Read(sho));
+            }
+            if (shs.Count > 0) { doc.Sheets = shs; }
+        }
+
+        List<string> blkObjs = DrawingRecovery.ExtractArrayObjects(clean, "blocks", out trunc);
+        if (trunc) { rep.Warn("Blocks section truncated at EOF"); }
+        List<JsonValue> parsedBlks = new List<JsonValue>();
+        for (int i = 0; i < blkObjs.Count; i = i + 1) {
+            JsonValue bo = DrawingRecovery.ParseTolerantObject(blkObjs[i]);
+            if (bo == null) { rep.Warn("Skipped corrupted block definition #" + Convert.ToString(i)); continue; }
+            BlockDef bd = new BlockDef(bo.Str("name", "B" + Convert.ToString(i)), Entity.ReadPoint(bo, "base"));
+            bd.IsXref = bo.Bool("isXref", false);
+            bd.XrefName = bo.Str("xrefName", "");
+            doc.Blocks.Add(bd);
+            parsedBlks.Add(bo);
+        }
+        for (int i = 0; i < parsedBlks.Count && i < doc.Blocks.Count; i = i + 1) {
+            JsonValue be = parsedBlks[i].Get("ents");
+            if (be == null || !be.IsArray()) { continue; }
+            for (int k = 0; k < be.Count(); k = k + 1) {
+                JsonValue eo = be.At(k);
+                if (eo == null || !eo.IsObject()) { continue; }
+                Entity e = EntityIO.FromJson(eo, doc);
+                if (e != null) { doc.Blocks[i].Ents.Add(e); }
+            }
+        }
+
+        bool entTrunc = false;
+        List<string> entObjs = DrawingRecovery.ExtractArrayObjects(clean, "entities", out entTrunc);
+        if (entTrunc) {
+            rep.SkippedEntities = rep.SkippedEntities + 1;
+            rep.Warn("Entities array truncated at EOF; discarded incomplete trailing object");
+        }
+        int maxId = 0;
+        for (int i = 0; i < entObjs.Count; i = i + 1) {
+            JsonValue eo = DrawingRecovery.ParseTolerantObject(entObjs[i]);
+            if (eo == null) {
+                rep.SkippedEntities = rep.SkippedEntities + 1;
+                rep.Warn("Skipped malformed entity JSON at index " + Convert.ToString(i));
+                continue;
+            }
+            Entity e = null;
+            try { e = EntityIO.FromJson(eo, doc); }
+            catch (Exception) { e = null; }
+            if (e == null) {
+                rep.SkippedEntities = rep.SkippedEntities + 1;
+                rep.Warn("Skipped unreadable entity object at index " + Convert.ToString(i));
+                continue;
+            }
+            if (e.Id > maxId) { maxId = e.Id; }
+            if (doc.FindLayer(e.Layer) == null) { doc.EnsureLayer(e.Layer, Palette.ColorAt(0)); }
+            e.SetOwnerDoc(doc);
+            doc.Entities.Add(e);
+        }
+        doc.NextId = maxId + 1;
+        doc.RebuildIndex();
+        AuditReport ar2 = doc.Audit(true);
+
+        rep.SalvagedEntities = doc.Entities.Count;
+        rep.SalvagedLayers = doc.Layers.Count;
+        rep.SalvagedBlocks = doc.Blocks.Count;
+        rep.AuditErrors = ar2.Errors;
+        rep.AuditFixed = ar2.Fixed;
+        rep.Success = doc.Entities.Count > 0 || doc.Blocks.Count > 0 || doc.Layers.Count > 1;
+        if (!rep.Success) {
+            rep.FatalError = "No salvageable drawing objects found in damaged file";
+            return rep;
+        }
+        doc.ClearHistory();
+        doc.FilePath = path;
+        doc.Dirty = true;
+        return rep;
+    }
+
+    public static RecoverReport Recover(string path, Document doc) {
+        RecoverReport rep = new RecoverReport();
+        string cleanPath = path == null ? "" : path.Trim();
+        if (cleanPath.Length >= 2 && cleanPath.StartsWith("\"") && cleanPath.EndsWith("\"")) {
+            cleanPath = cleanPath.Substring(1, cleanPath.Length - 2);
+        }
+        rep.SourcePath = cleanPath;
+        if (doc == null || cleanPath == "" || !File.Exists(cleanPath)) {
+            rep.FatalError = "File not found: " + cleanPath;
+            return rep;
+        }
+        string low = cleanPath.ToLower();
+        bool isDxf = low.EndsWith(".dxf");
+        string raw = "";
+        try {
+            if (isDxf) { raw = DxfIO.DecodeBytes(File.ReadAllBytes(cleanPath)); }
+            else { raw = File.ReadAllText(cleanPath); }
+        } catch (Exception) {
+            rep.FatalError = "Cannot read file: " + cleanPath;
+            return rep;
+        }
+        if (!isDxf) {
+            string trim = DrawingRecovery.CleanControlChars(raw).TrimStart();
+            if (!trim.StartsWith("{") && (trim.Contains("ENTITIES") || trim.Contains("SECTION"))) {
+                isDxf = true;
+            }
+        }
+        if (isDxf) { return DrawingRecovery.RecoverDxf(cleanPath, raw, doc, rep); }
+        return DrawingRecovery.RecoverZcad(cleanPath, raw, doc, rep);
+    }
+}
+
+// ---- Step 32B: 动态字段系统（FIELD / UPDATEFIELD）----
+
+public class FieldUpdateReport {
+    public int Evaluated = 0;
+    public int Changed = 0;
+    public int Errors = 0;
+
+    public string Summary() {
+        return "Updated " + Convert.ToString(Evaluated) + " field(s), "
+            + Convert.ToString(Changed) + " changed"
+            + (Errors > 0 ? ", " + Convert.ToString(Errors) + " unresolved" : "");
+    }
+
+    public void WriteJson(JsonValue o) {
+        o.PutInt("evaluated", Evaluated);
+        o.PutInt("changed", Changed);
+        o.PutInt("errors", Errors);
+    }
+}
+
+public class FieldEvaluator {
+    public static bool ContainsField(string s) {
+        if (s == null || s.Length < 4) { return false; }
+        int a = s.IndexOf("%<");
+        if (a < 0) { return false; }
+        return s.IndexOf(">%", a + 2) > a;
+    }
+
+    // Aggregate fields can also change when an otherwise unreferenced copy is removed.
+    public static bool HasDynamicFields(Document doc) {
+        for (int i = 0; i < doc.Entities.Count; i = i+1) {
+            Entity e = doc.Entities[i];
+            if (e.FieldExpr != "") { return true; }
+            if (e is TextEnt && FieldEvaluator.ContainsField(((TextEnt)e).Text)) { return true; }
+            if (e is MTextEnt && FieldEvaluator.ContainsField(((MTextEnt)e).Text)) { return true; }
+            if (e is LeaderEnt && FieldEvaluator.ContainsField(((LeaderEnt)e).Text)) { return true; }
+            if (e is TableEnt) {
+                TableEnt table = (TableEnt)e;
+                for (int j = 0; j < table.Cells.Count; j = j+1) {
+                    TableCell cell = table.Cells[j];
+                    if (cell.FieldExpr != "" || FieldEvaluator.ContainsField(cell.Text)) { return true; }
+                }
+            } else if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                for (int j = 0; j < ins.Attribs.Count; j = j+1) {
+                    AttribItem item = ins.Attribs[j];
+                    if (item.FieldExpr != "" || FieldEvaluator.ContainsField(item.Value)) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static double EntityArea(Entity e) {
+        if (e == null) { return -1.0; }
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            return Math.PI * c.R * c.R;
+        }
+        if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            return pl.Closed ? pl.Area() : -1.0;
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            return el.IsFull() ? el.Area() : -1.0;
+        }
+        if (e is HatchEnt) {
+            return ((HatchEnt)e).Area();
+        }
+        return -1.0;
+    }
+
+    public static double EntityLength(Entity e) {
+        if (e == null) { return -1.0; }
+        if (e is LineEnt) { return ((LineEnt)e).Length(); }
+        if (e is CircleEnt) { return 2.0 * Math.PI * ((CircleEnt)e).R; }
+        if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            return a.R * Geo.Rad(a.Sweep());
+        }
+        if (e is PolyEnt) { return ((PolyEnt)e).Length(); }
+        if (e is EllipseEnt || e is SplineEnt) {
+            List<List<P2>> polys = new List<List<P2>>();
+            e.Outline(polys, 0.05);
+            double sum = 0.0;
+            for (int i = 0; i < polys.Count; i = i + 1) {
+                List<P2> pl = polys[i];
+                for (int j = 0; j + 1 < pl.Count; j = j + 1) {
+                    sum = sum + pl[j].DistTo(pl[j + 1]);
+                }
+            }
+            return sum;
+        }
+        return -1.0;
+    }
+
+    static Entity FindByRef(Document doc, string refTok) {
+        if (doc == null || refTok == null) { return null; }
+        string s = refTok.Trim();
+        if (s.StartsWith("#")) { s = s.Substring(1); }
+        int id = 0;
+        if (!int.TryParse(s, out id) || id <= 0) { return null; }
+        return doc.FindById(id);
+    }
+
+    static int ParsePrec(string s, int defPrec) {
+        int p = defPrec;
+        if (s != null && s != "" && int.TryParse(s.Trim(), out p) && p >= 0 && p <= 8) {
+            return p;
+        }
+        return defPrec;
+    }
+
+    public static string EvalToken(Document doc, string rawToken, out bool hadErr) {
+        hadErr = false;
+        if (doc == null || rawToken == null) { hadErr = true; return "####"; }
+        string tok = rawToken.Trim();
+        if (tok == "") { hadErr = true; return "####"; }
+        List<string> parts = tok.Split(":");
+        string fn = parts[0].Trim().ToLower();
+        string arg1 = parts.Count > 1 ? parts[1].Trim() : "";
+        string arg2 = parts.Count > 2 ? parts[2].Trim() : "";
+
+        if (fn == "area") {
+            Entity e = FieldEvaluator.FindByRef(doc, arg1);
+            double a = FieldEvaluator.EntityArea(e);
+            if (a < 0.0) { hadErr = true; return "####"; }
+            return Geo.FmtPrec(a, FieldEvaluator.ParsePrec(arg2, 2));
+        }
+        if (fn == "length" || fn == "perimeter") {
+            Entity e = FieldEvaluator.FindByRef(doc, arg1);
+            double l = FieldEvaluator.EntityLength(e);
+            if (l < 0.0) { hadErr = true; return "####"; }
+            return Geo.FmtPrec(l, FieldEvaluator.ParsePrec(arg2, 2));
+        }
+        if (fn == "radius") {
+            Entity e = FieldEvaluator.FindByRef(doc, arg1);
+            double r = -1.0;
+            if (e is CircleEnt) { r = ((CircleEnt)e).R; }
+            else if (e is ArcEnt) { r = ((ArcEnt)e).R; }
+            if (r < 0.0) { hadErr = true; return "####"; }
+            return Geo.FmtPrec(r, FieldEvaluator.ParsePrec(arg2, 2));
+        }
+        if (fn == "diameter") {
+            Entity e = FieldEvaluator.FindByRef(doc, arg1);
+            double r = -1.0;
+            if (e is CircleEnt) { r = ((CircleEnt)e).R; }
+            else if (e is ArcEnt) { r = ((ArcEnt)e).R; }
+            if (r < 0.0) { hadErr = true; return "####"; }
+            return Geo.FmtPrec(r * 2.0, FieldEvaluator.ParsePrec(arg2, 2));
+        }
+        if (fn == "layer") {
+            Entity e = FieldEvaluator.FindByRef(doc, arg1);
+            if (e == null) { hadErr = true; return "####"; }
+            return e.Layer;
+        }
+        if (fn == "totalarea") {
+            string layFilter = arg1.ToLower();
+            int prec = FieldEvaluator.ParsePrec(arg2, 2);
+            double sum = 0.0;
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                Entity e = doc.Entities[i];
+                if (layFilter != "" && e.Layer.ToLower() != layFilter) { continue; }
+                double a = FieldEvaluator.EntityArea(e);
+                if (a > 0.0) { sum = sum + a; }
+            }
+            return Geo.FmtPrec(sum, prec);
+        }
+        if (fn == "totallength") {
+            string layFilter = arg1.ToLower();
+            int prec = FieldEvaluator.ParsePrec(arg2, 2);
+            double sum = 0.0;
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                Entity e = doc.Entities[i];
+                if (layFilter != "" && e.Layer.ToLower() != layFilter) { continue; }
+                double l = FieldEvaluator.EntityLength(e);
+                if (l > 0.0) { sum = sum + l; }
+            }
+            return Geo.FmtPrec(sum, prec);
+        }
+        if (fn == "blockcount") {
+            string blkFilter = arg1.ToLower();
+            int cnt = 0;
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                if (doc.Entities[i] is InsertEnt) {
+                    InsertEnt ins = (InsertEnt)doc.Entities[i];
+                    if (blkFilter == "" || (ins.Def != null && ins.Def.Name.ToLower() == blkFilter)) {
+                        cnt = cnt + 1;
+                    }
+                }
+            }
+            return Convert.ToString(cnt);
+        }
+        if (fn == "entitycount") {
+            string layFilter = arg1.ToLower();
+            if (layFilter == "") { return Convert.ToString(doc.Entities.Count); }
+            int cnt = 0;
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                if (doc.Entities[i].Layer.ToLower() == layFilter) { cnt = cnt + 1; }
+            }
+            return Convert.ToString(cnt);
+        }
+        if (fn == "layercount") {
+            return Convert.ToString(doc.Layers.Count);
+        }
+        if (fn == "filename") {
+            if (doc.FilePath == null || doc.FilePath == "") { return "Untitled"; }
+            string bn = Path.GetFileName(doc.FilePath);
+            int dot = bn.LastIndexOf(".");
+            return dot > 0 ? bn.Substring(0, dot) : bn;
+        }
+        if (fn == "filepath") {
+            return doc.FilePath != null && doc.FilePath != "" ? doc.FilePath : "Untitled";
+        }
+        if (fn == "date") {
+            return Plotter.Today();
+        }
+        if (fn == "sheet") {
+            PlotSettings sh = doc.CurrentSheet();
+            return sh != null && sh.Name != "" ? sh.Name : "Sheet1";
+        }
+        if (fn == "sheetnumber") {
+            int total = doc.Sheets.Count > 0 ? doc.Sheets.Count : 1;
+            int idx = doc.CurrentSheetIndex + 1;
+            if (idx < 1) { idx = 1; }
+            if (idx > total) { idx = total; }
+            return Convert.ToString(idx) + "/" + Convert.ToString(total);
+        }
+        if (fn == "paper") {
+            PlotSettings sh = doc.CurrentSheet();
+            return sh != null && sh.Paper != "" ? sh.Paper : "A3";
+        }
+        if (fn == "scale") {
+            PlotSettings sh = doc.CurrentSheet();
+            if (sh == null || sh.Fit) { return "FIT"; }
+            if (sh.ScaleModel > 1e-6 && sh.ScalePaper > 1e-6) {
+                return Geo.FmtPrec(sh.ScalePaper, 2) + ":" + Geo.FmtPrec(sh.ScaleModel, 2);
+            }
+            return "1:1";
+        }
+        if (fn == "param") {
+            string pLow = arg1.ToLower();
+            for (int i = 0; i < doc.Parameters.Count; i = i + 1) {
+                if (doc.Parameters[i].Name.ToLower() == pLow) {
+                    return Geo.FmtPrec(doc.Parameters[i].Value, FieldEvaluator.ParsePrec(arg2, 2));
+                }
+            }
+            hadErr = true;
+            return "####";
+        }
+        hadErr = true;
+        return "####";
+    }
+
+    public static string Evaluate(Document doc, string expr, out int errCount) {
+        errCount = 0;
+        if (expr == null || expr == "") { return ""; }
+        if (!FieldEvaluator.ContainsField(expr)) { return expr; }
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        int n = expr.Length;
+        while (pos < n) {
+            int a = expr.IndexOf("%<", pos);
+            if (a < 0) {
+                sb.Append(expr.Substring(pos));
+                break;
+            }
+            int b = expr.IndexOf(">%", a + 2);
+            if (b < 0) {
+                sb.Append(expr.Substring(pos));
+                break;
+            }
+            if (a > pos) { sb.Append(expr.Substring(pos, a - pos)); }
+            string tok = expr.Substring(a + 2, b - (a + 2));
+            bool hadErr = false;
+            string val = FieldEvaluator.EvalToken(doc, tok, out hadErr);
+            if (hadErr) { errCount = errCount + 1; }
+            sb.Append(val);
+            pos = b + 2;
+        }
+        return sb.ToString();
+    }
+
+    public static FieldUpdateReport UpdateAll(Document doc) {
+        return FieldEvaluator.UpdateAll(doc, null);
+    }
+
+    static string RefreshValue(Document doc, string expr, string oldText, FieldUpdateReport rep) {
+        int errors = 0;
+        string text = FieldEvaluator.Evaluate(doc, expr, out errors);
+        rep.Evaluated = rep.Evaluated + 1;
+        rep.Errors = rep.Errors + errors;
+        if (text != oldText) { rep.Changed = rep.Changed + 1; }
+        return text;
+    }
+
+    static void SetLabel(Entity e, string value) {
+        if (e is TextEnt) { ((TextEnt)e).Text = value; }
+        else if (e is MTextEnt) { ((MTextEnt)e).Text = value; }
+        else { ((LeaderEnt)e).Text = value; }
+    }
+
+    // 保存时只记录有字段的值和模板，写入失败可恢复原对象及其外部引用。
+    public static FieldUpdateReport UpdateAll(Document doc, List<Action> rollback) {
+        FieldUpdateReport rep = new FieldUpdateReport();
+        if (doc == null) { return rep; }
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            int before = rep.Changed;
+            if (e is TextEnt || e is MTextEnt || e is LeaderEnt) {
+                string oldText = e is TextEnt ? ((TextEnt)e).Text : (e is MTextEnt ? ((MTextEnt)e).Text : ((LeaderEnt)e).Text);
+                string oldExpr = e.FieldExpr;
+                if (oldExpr == "" && !FieldEvaluator.ContainsField(oldText)) { continue; }
+                if (rollback != null) {
+                    rollback.Add(() => { FieldEvaluator.SetLabel(e, oldText); e.FieldExpr = oldExpr; });
+                }
+                if (oldExpr == "") { e.FieldExpr = oldText; }
+                FieldEvaluator.SetLabel(e, FieldEvaluator.RefreshValue(doc, e.FieldExpr, oldText, rep));
+            } else if (e is TableEnt) {
+                TableEnt tb = (TableEnt)e;
+                for (int ci = 0; ci < tb.Cells.Count; ci = ci + 1) {
+                    TableCell cell = tb.Cells[ci];
+                    if (cell.FieldExpr == "" && !FieldEvaluator.ContainsField(cell.Text)) { continue; }
+                    if (rollback != null) {
+                        string oldText = cell.Text;
+                        string oldExpr = cell.FieldExpr;
+                        rollback.Add(() => { cell.Text = oldText; cell.FieldExpr = oldExpr; });
+                    }
+                    if (cell.FieldExpr == "") { cell.FieldExpr = cell.Text; }
+                    cell.Text = FieldEvaluator.RefreshValue(doc, cell.FieldExpr, cell.Text, rep);
+                }
+            } else if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                for (int ai = 0; ai < ins.Attribs.Count; ai = ai + 1) {
+                    AttribItem item = ins.Attribs[ai];
+                    if (item.FieldExpr == "" && !FieldEvaluator.ContainsField(item.Value)) { continue; }
+                    if (rollback != null) {
+                        string oldText = item.Value;
+                        string oldExpr = item.FieldExpr;
+                        rollback.Add(() => { item.Value = oldText; item.FieldExpr = oldExpr; });
+                    }
+                    if (item.FieldExpr == "") { item.FieldExpr = item.Value; }
+                    item.Value = FieldEvaluator.RefreshValue(doc, item.FieldExpr, item.Value, rep);
+                }
+            }
+            if (rep.Changed != before) { doc.FieldGeometryChanged(e); }
+        }
+        return rep;
+    }
+}

@@ -1,0 +1,88 @@
+{
+  "format": "ZanCAD",
+  "version": 1,
+  "currentLayer": "0",
+  "nextId": 4,
+  "entities": [
+    {
+      "t": "polyline",
+      "id": 1,
+      "layer": "0",
+      "color": 0,
+      "pts": [
+        [
+          0,
+          0
+        ],
+        [
+          90,
+          60
+        ],
+        [
+          0,
+          60
+        ],
+        [
+          90,
+          0
+        ]
+      ],
+      "closed": true
+    },
+    {
+      "t": "polyline",
+      "id": 2,
+      "layer": "0",
+      "color": 0,
+      "pts": [
+        [
+          110,
+          60
+        ],
+        [
+          170,
+          60
+        ],
+        [
+          122,
+          12
+        ]
+      ],
+      "closed": true,
+      "bulges": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "t": "polyline",
+      "id": 3,
+      "layer": "0",
+      "color": 0,
+      "pts": [
+        [
+          190,
+          0
+        ],
+        [
+          270,
+          0
+        ],
+        [
+          230,
+          0
+        ],
+        [
+          230,
+          60
+        ],
+        [
+          190,
+          60
+        ]
+      ],
+      "closed": true
+    }
+  ]
+}

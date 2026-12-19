@@ -1,0 +1,203 @@
+using System;
+
+// A label can drive a measurement only when its anchors identify the complete
+// dimension. A coincident endpoint or a matching displayed number is insufficient.
+public class DimensionEdit {
+    const double Tol = 0.0000001;
+    public DimBase Label;
+    public string Key = "";
+    public bool Radius;
+    public bool SlotWidth;
+    int version;
+    public bool Current(Document doc) {
+        return Label.Version == version && doc.FindById(Label.Id) == Label && Label.Selected
+            && doc.IsEditable(Label) && Label.Layer == doc.CurrentLayer && !Label.IsDriving
+            && Label.TextOverride == "" && Label.LinearFactor == 1.0 && Label.TolMode != DimBase.TolLimits;
+    }
+    public static string Axis(DimEnt d, PolyEnt p) {
+        int a = d.RefParam1; int b = d.RefParam2;
+        if (d.RefId1 != p.Id || d.RefId2 != p.Id || a < 0 || b < 0 || a >= p.Pts.Count || b >= p.Pts.Count || a == b) { return ""; }
+        if (p.Pts[a].DistTo(d.A) > DimensionEdit.Tol || p.Pts[b].DistTo(d.B) > DimensionEdit.Tol) { return ""; }
+        if (d.Aligned && a+b == 3 && SlotShape.Read(p) != null) { return "diameter"; }
+        double dx = Math.Abs(d.A.X - d.B.X); double dy = Math.Abs(d.A.Y - d.B.Y);
+        BBox box = p.Bounds();
+        bool x = d.Aligned ? dy <= DimensionEdit.Tol : Math.Abs(Math.Sin(Geo.Rad(d.Angle))) < 1e-10;
+        bool y = d.Aligned ? dx <= DimensionEdit.Tol : Math.Abs(Math.Cos(Geo.Rad(d.Angle))) < 1e-10;
+        if (x && dx > DimensionEdit.Tol && Math.Abs(dx - box.Width()) <= DimensionEdit.Tol) { return "w"; }
+        if (y && dy > DimensionEdit.Tol && Math.Abs(dy - box.Height()) <= DimensionEdit.Tol) { return "h"; }
+        return "";
+    }
+    public static DimensionEdit Read(Document doc, DimBase d) {
+        DimensionEdit edit = new DimensionEdit(); edit.Label = d; edit.version = d.Version;
+        if (!edit.Current(doc) || !doc.IsWorldUcs()) { return null; }
+        Entity e = doc.FindById(d.RefId1);
+        if (d is DimEnt && e is PolyEnt) {
+            edit.Key = DimensionEdit.Axis((DimEnt)d,(PolyEnt)e);
+            SlotShape slot = SlotShape.Read((PolyEnt)e);
+            if (slot != null) {
+                if (edit.Key != "diameter" && edit.Key != (slot.Axis == 1 ? "h" : "w")) { return null; }
+                edit.Key = "diameter"; edit.SlotWidth = true;
+            }
+        }
+        if (d is RadialDim && e is CircleEnt && d.RefId2 < 0) {
+            CircleEnt c = (CircleEnt)e; RadialDim rd = (RadialDim)d;
+            if (c.C.DistTo(rd.C) > DimensionEdit.Tol || Math.Abs(c.R - rd.R) > DimensionEdit.Tol) { return null; }
+            edit.Key = "diameter"; edit.Radius = !rd.Diameter;
+        }
+        if (edit.Key == "") { return null; }
+        return edit;
+    }
+    public string Name() {
+        if (SlotWidth) { return I18n.T("Slot width"); }
+        if (Key == "w") { return I18n.T("Width"); }
+        if (Key == "h") { return I18n.T("Height"); }
+        return Radius ? I18n.T("Radius") : I18n.T("Diameter");
+    }
+    // Use actual vertex indices, even for DXF contours with reversed winding.
+    static int Anchor(PolyEnt p, bool horizontal, double edge, bool opposite) {
+        int index = -1; double best = 0.0;
+        for (int i = 0; i < p.Pts.Count; i = i + 1) {
+            P2 pt = p.Pts[i]; double along = horizontal ? pt.X : pt.Y;
+            double cross = horizontal ? pt.Y : pt.X;
+            if (Math.Abs(along - edge) <= DimensionEdit.Tol && (index < 0 || (opposite ? cross > best : cross < best))) { index = i; best = cross; }
+        }
+        return index;
+    }
+    static DimEnt Span(Document doc, PolyEnt p, bool horizontal, double offset, bool opposite) {
+        SlotShape slot = SlotShape.Read(p);
+        if (slot != null) {
+            int first = opposite ? 1 : 0; int last = 3-first;
+            P2 dir = SlotShape.Direction(slot.Angle);
+            double distance = (opposite ? 1.0 : -1.0)*(slot.Length*0.5+offset);
+            DimEnt width = new DimEnt(p.Pts[first],p.Pts[last],slot.Center.Add(distance*dir.X,distance*dir.Y),doc.Dim.TextH);
+            width.RefId1 = p.Id; width.RefId2 = p.Id; width.RefParam1 = first; width.RefParam2 = last;
+            width.ApplyStyle(doc.Dim); width.Layer = p.Layer; return width;
+        }
+        BBox box = p.Bounds();
+        int a = DimensionEdit.Anchor(p,horizontal,horizontal ? box.MinX : box.MinY,opposite);
+        int b = DimensionEdit.Anchor(p,horizontal,horizontal ? box.MaxX : box.MaxY,opposite);
+        if (a < 0 || b < 0 || a == b) { return null; }
+        P2 loc = horizontal ? new P2(box.MinX,box.MinY-offset) : new P2(box.MinX-offset,box.MinY);
+        if (opposite) { loc = horizontal ? new P2(box.MinX,box.MaxY+offset) : new P2(box.MaxX+offset,box.MinY); }
+        DimEnt d = new DimEnt(p.Pts[a],p.Pts[b],loc,doc.Dim.TextH);
+        d.Aligned = false; d.Angle = horizontal ? 0.0 : 90.0;
+        d.RefId1 = p.Id; d.RefParam1 = a; d.RefId2 = p.Id; d.RefParam2 = b;
+        d.ApplyStyle(doc.Dim); d.Layer = p.Layer; return d;
+    }
+    static BBox LabelBox(DimBase d) {
+        P2 c = d.TextCenter(); double angle = Geo.Rad(d.TextRot());
+        double x = Math.Abs(Math.Cos(angle)); double y = Math.Abs(Math.Sin(angle));
+        double w = TextEnt.MeasureApprox(d.Label(),d.H)*0.5; double h = d.H*0.6;
+        double dx = w*x+h*y; double dy = w*y+h*x;
+        return BBox.FromCorners(c.X-dx,c.Y-dy,c.X+dx,c.Y+dy);
+    }
+    static bool Blocked(Document doc, DesignPlan plan, BBox area, int ignore, double tol) {
+        List<Entity> nearby = doc.Query(area);
+        for (int j = 0; j < 2; j = j + 1) {
+            List<Entity> group = j == 0 ? nearby : plan.Preview;
+            for (int i = 0; i < group.Count; i = i + 1) {
+                Entity e = group[i];
+                if (j == 0 && e.Id == ignore) { continue; }
+                if (e is DimBase && DimensionEdit.LabelBox((DimBase)e).Overlaps(area)) { return true; }
+                if ((e is TextEnt || e is MTextEnt) && e.Bounds().Overlaps(area)) { return true; }
+                if (e.HitsBox(area,tol)) { return true; }
+            }
+        }
+        return false;
+    }
+    // Candidates are axial so a narrow box models the dimension line. Extension
+    // lines can cross outlines by construction. Prefer a legible label if packed.
+    public static int Penalty(Document doc, DesignPlan plan, DimBase d) {
+        double tol = Math.Max(0.000001,d.H*0.02);
+        int score = DimensionEdit.Blocked(doc,plan,DimensionEdit.LabelBox(d).Inflate(d.H*0.35),-1,tol) ? 2 : 0;
+        P2 a; P2 b;
+        if (d is DimEnt) {
+            DimEnt span = (DimEnt)d; a = span.DimStart(); b = span.DimEnd();
+        } else {
+            RadialDim dia = (RadialDim)d; a = dia.Tip(); b = dia.TextCenter();
+        }
+        BBox line = BBox.FromCorners(a.X,a.Y,b.X,b.Y).Inflate(d.H*0.18);
+        if (DimensionEdit.Blocked(doc,plan,line,d.RefId1,tol)) { score = score+1; }
+        return score;
+    }
+    static bool Place(Document doc, DesignPlan plan, Entity source, bool horizontal, double offset) {
+        DimBase best = null; int penalty = 4; int choice = 0;
+        double step = doc.Dim.TextH*Math.Max(1.0,doc.Dim.Scale)*2.5;
+        int count = source is CircleEnt ? 4 : 8;
+        for (int i = 0; i < count; i = i+1) {
+            DimBase d;
+            if (source is CircleEnt) {
+                CircleEnt c = (CircleEnt)source;
+                d = new RadialDim(c.C,c.R,90.0*i,true);
+                d.ApplyStyle(doc.Dim); d.Layer = c.Layer; d.RefId1 = c.Id;
+            } else {
+                d = DimensionEdit.Span(doc,(PolyEnt)source,horizontal,offset+(i%4)*step,i >= 4);
+            }
+            if (d == null) { return false; }
+            int score = DimensionEdit.Penalty(doc,plan,d);
+            if (score < penalty) { best = d; choice = i; penalty = score; }
+            if (score == 0) { break; }
+        }
+        if (best == null) { return false; }
+        if (choice > 0) { plan.MovedDimensions = plan.MovedDimensions+1; }
+        if (penalty > 0) { plan.CrowdedDimensions = plan.CrowdedDimensions+1; }
+        plan.Preview.Add(best); return true;
+    }
+    public static DesignPlan Annotations(Document doc, SelectionDesign edit, out string reason) {
+        reason = "Select a linked plate on the current editable layer.";
+        if (edit == null || !edit.Current(doc) || edit.Dimension != null || edit.Link == null || edit.Constrained()) { return null; }
+        Entity outline = doc.FindById(edit.Link.Ids[0]); Entity hole = doc.FindById(edit.Link.Ids[1]);
+        if (!(outline is PolyEnt) || (edit.SlotAxis == 0 ? !(hole is CircleEnt) : !(hole is PolyEnt))) { return null; }
+        PolyEnt p = (PolyEnt)outline;
+        reason = "Use a 1:1 dimension style with positive text height and nominal values.";
+        if (doc.Dim.LinearFactor != 1.0 || doc.Dim.TextH <= 0.0 || doc.Dim.TolMode == DimBase.TolLimits) { return null; }
+        bool width = false; bool height = false; bool diameter = false;
+        List<DimBase> dims = doc.DimensionsFor(edit.Link.Ids);
+        for (int i = 0; i < dims.Count; i = i + 1) {
+            DimBase d = dims[i];
+            if (d is DimEnt) {
+                string axis = DimensionEdit.Axis((DimEnt)d,p);
+                if (axis == "w") { width = true; }
+                if (axis == "h") { height = true; }
+                if (edit.SlotAxis != 0 && edit.Link.Ids.IndexOf(d.RefId1) > 0) {
+                    Entity slot = doc.FindById(d.RefId1);
+                    if (slot is PolyEnt) {
+                        string span = DimensionEdit.Axis((DimEnt)d,(PolyEnt)slot);
+                        if (span == "diameter" || span == (edit.SlotAxis == 1 ? "h" : "w")) { diameter = true; }
+                    }
+                }
+            }
+            if (d is RadialDim && ((RadialDim)d).Diameter && edit.Link.Ids.IndexOf(d.RefId1) > 0) { diameter = true; }
+        }
+        DesignPlan plan = new DesignPlan(doc); plan.Edit = edit; plan.AddDimensions = true;
+        double offset = Math.Max(doc.Dim.TextH * Math.Max(1.0,doc.Dim.Scale) * 5.0,Math.Min(p.Bounds().Width(),p.Bounds().Height()) * 0.08);
+        if (!width && !DimensionEdit.Place(doc,plan,p,true,offset)) { return null; }
+        if (!height && !DimensionEdit.Place(doc,plan,p,false,offset)) { return null; }
+        if (!diameter && !DimensionEdit.Place(doc,plan,hole,edit.SlotAxis == 2,offset*0.5)) { return null; }
+        if (plan.Preview.Count == 0) { reason = edit.SlotAxis == 0 ? "Width, height and diameter are already dimensioned." : "Width, height and slot width are already dimensioned."; return null; }
+        plan.Bounds.AddBox(p.Bounds());
+        plan.Summary = I18n.T("Add dimensions") + " × " + Convert.ToString(plan.Preview.Count);
+        for (int i = 0; i < plan.Preview.Count; i = i + 1) {
+            DimBase d = (DimBase)plan.Preview[i]; plan.Bounds.AddBox(d.Bounds());
+            string label = d is RadialDim ? "" : I18n.T(((DimEnt)d).Angle == 0.0 ? "Width" : "Height") + " ";
+            if (edit.SlotAxis != 0 && d.RefId1 == edit.Link.Ids[1]) { label = I18n.T("Slot width") + " "; }
+            plan.Summary = plan.Summary + "  ·  " + label + d.Label();
+        }
+        if (plan.MovedDimensions > 0) { plan.Summary = I18n.T("Repositioned") + " " + Convert.ToString(plan.MovedDimensions) + "  ·  " + plan.Summary; }
+        if (plan.CrowdedDimensions > 0) { plan.Summary = I18n.T("Check overlaps") + " " + Convert.ToString(plan.CrowdedDimensions) + "  ·  " + plan.Summary; }
+        reason = ""; return plan;
+    }
+    // Resolve the preview against detached geometry only. The document updates
+    // real associative dimensions through its usual single undo transaction.
+    public DimBase Project(Entity shape) {
+        DimBase copy = (DimBase)Label.Clone();
+        if (copy is DimEnt && shape is PolyEnt) {
+            DimEnt de = (DimEnt)copy; PolyEnt p = (PolyEnt)shape;
+            de.A = p.Pts[de.RefParam1].Copy(); de.B = p.Pts[de.RefParam2].Copy();
+        } else if (copy is RadialDim && shape is CircleEnt) {
+            RadialDim rd = (RadialDim)copy; CircleEnt c = (CircleEnt)shape;
+            rd.C = c.C.Copy(); rd.R = c.R;
+        } else { return null; }
+        copy.GeometryChanged(); return copy;
+    }
+}

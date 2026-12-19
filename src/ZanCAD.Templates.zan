@@ -1,0 +1,147 @@
+using System;
+using Zan.Json;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+partial class ZanCAD {
+    PlateTemplates library;
+    bool libraryOpen;
+    string libraryConfirm = "";
+    string libraryFilter = "";
+
+    void InitLibrary() {
+        Input title = Get<Input>("LibraryName"); Input find = Get<Input>("LibrarySearch");
+        if (title == null || find == null) { return; }
+        title.SetProp("hint",I18n.T("Name, e.g. Fixture / 45°"));
+        find.SetProp("hint",I18n.T("Filter names"));
+        title.On.KeyDown.Add(() => { AssistantInputKey(); });
+        find.On.KeyDown.Add(() => { AssistantInputKey(); });
+        title.Change.Add(() => { if (libraryOpen) { libraryConfirm = ""; ShowLibrary(); } });
+        find.Change.Add(() => {
+            if (!libraryOpen) { return; }
+            libraryFilter = find.GetText().Trim().ToLower(); BrowseLibrary(0);
+        });
+        title.Submit.Add(() => { OnAssist("libload"); });
+        find.Submit.Add(() => { OnAssist("libnext"); });
+    }
+    string LibraryTitle() {
+        Input title = Get<Input>("LibraryName");
+        return title == null ? "" : title.GetText().Trim();
+    }
+    void LibraryNote(string text) {
+        SetText("LibraryNote",text); Ctl("LibraryNote").SetProp("tip",text);
+    }
+    void ShowLibrary() {
+        if (!libraryOpen || library == null) { return; }
+        int index = library.Find(LibraryTitle()); bool found = index >= 0;
+        JsonValue row = found ? library.Entries[index] : null;
+        bool star = row != null && row.Bool("favorite",false);
+        Ctl("LibraryLoad").SetProp("style",found ? "display:flex;" : "display:none;");
+        Ctl("LibraryPrevious").SetProp("style",row != null && row.Has("previous") ? "display:flex;" : "display:none;");
+        Ctl("LibraryFavorite").SetProp("style",found ? "display:flex;" : "display:none;");
+        Ctl("LibraryDelete").SetProp("style",found ? "display:flex;" : "display:none;");
+        SetText("LibraryFavorite",I18n.T(star ? "Unfavorite" : "Favorite"));
+        SetToggleClass("LibraryFavorite",star,"small");
+        SetText("LibrarySave",I18n.T(found ? "Update preset" : "Save preset"));
+        int total = 0; int pos = 0;
+        for (int i = 0; i < library.Entries.Count; i = i+1) {
+            if (!MatchesLibrary(i)) { continue; }
+            total = total+1; if (index == i) { pos = total; }
+        }
+        SetText("LibraryIndex",Convert.ToString(pos) + "/" + Convert.ToString(total));
+        string nav = total > 1 || (total > 0 && pos == 0) ? "display:flex;" : "display:none;";
+        Ctl("LibraryPrev").SetProp("style",nav); Ctl("LibraryNext").SetProp("style",nav);
+        if (row == null) {
+            LibraryNote(I18n.T(total == 0 && libraryFilter != "" ? "No matching templates." : "Enter a name to save these fields.")); return;
+        }
+        JsonValue fields = row.Get("fields");
+        if (fields == null) { return; }
+        string kind = I18n.T(fields.Has("corner") ? "Rounded plate" : "Square corners");
+        string info = kind + "  ·  " + fields.Str("rows","") + " × " + fields.Str("columns","") + "  ·  ";
+        LibraryNote(info + (fields.Has("angle") ? fields.Str("angle","") + "°" : I18n.T("Round hole")));
+    }
+    bool MatchesLibrary(int i) {
+        return libraryFilter == "" || library.Entries[i].Str("name","").ToLower().Contains(libraryFilter);
+    }
+    void BrowseLibrary(int direction) {
+        Input title = Get<Input>("LibraryName");
+        if (library == null || title == null) { return; }
+        int at = library.Find(LibraryTitle()); int n = library.Entries.Count; string name = "";
+        if (direction == 0 || at < 0) { at = direction < 0 ? 0 : -1; }
+        for (int i = 0; i < n; i = i+1) {
+            at = (at+n+(direction < 0 ? -1 : 1)) % n;
+            if (MatchesLibrary(at)) { name = library.Entries[at].Str("name",""); break; }
+        }
+        libraryConfirm = ""; title.SetText(name); ShowLibrary();
+    }
+    void LibraryAction(string action) {
+        if (!showParameters || editSelection == null) { return; }
+        if (action == "library") {
+            libraryConfirm = "";
+            if (libraryOpen) { libraryOpen = false; AssistantControls(); RefreshParameters(false); return; }
+            library = new PlateTemplates(ZanCAD.Home()+"/.zancad/plate-templates.json");
+            if (!library.Load()) { AssistantMessage(I18n.T("Cannot read plate-templates.json. The file was left unchanged.")); return; }
+            libraryOpen = true; libraryFilter = "";
+            Input find = Get<Input>("LibrarySearch"); if (find != null) { find.SetText(""); }
+            BrowseLibrary(0); AssistantControls();
+            Input title = Get<Input>("LibraryName"); if (title != null) { title.Focus(ui.GetApp()); title.SelectAll(); }
+            return;
+        }
+        if (!libraryOpen || library == null) { return; }
+        string name = LibraryTitle(); int index = library.Find(name);
+        if (action == "libprev" || action == "libnext") { BrowseLibrary(action == "libprev" ? -1 : 1); return; }
+        string confirm = libraryConfirm; libraryConfirm = "";
+        if (action == "libload" || action == "libprevious") {
+            if (index < 0) { LibraryNote(I18n.T("Select a saved template.")); return; }
+            JsonValue fields = library.Entries[index].Get(action == "libload" ? "fields" : "previous");
+            if (fields == null) { return; }
+            string reason = ""; int axis = PlateTemplates.Axis(fields);
+            if (fields.Has("corner") != (editSelection.Field("corner") != "")) {
+                LibraryNote(I18n.T("Choose a plate with the same corner type as the template.")); return;
+            }
+            DesignPlan test = editSelection.Parameters(doc,fields,out reason,axis);
+            if (test == null && reason != "Dimensions unchanged.") { LibraryNote(I18n.T(reason)); return; }
+            FillParameters(fields,axis,true);
+            LibraryNote(I18n.T(action == "libload" ? "Template loaded for review." : "Previous version loaded for review.")); return;
+        }
+        bool ok = false;
+        if (action == "libsave") {
+            if (!PlateTemplates.ValidName(name)) { LibraryNote(I18n.T("Use a name of 1 to 96 UTF-8 bytes.")); return; }
+            if (index < 0 && library.Entries.Count >= PlateTemplates.Capacity) { LibraryNote(I18n.T("Library full. Remove a template first.")); return; }
+            JsonValue fields = ParameterValues(); string reason = "";
+            DesignPlan test = editSelection.Parameters(doc,fields,out reason,boreAxis);
+            if (test == null && reason != "Dimensions unchanged.") { LibraryNote(I18n.T(reason)); return; }
+            string token = action+name+fields.ToJson();
+            if (index >= 0 && confirm != token) { libraryConfirm = token; LibraryNote(I18n.T("Click Update again to replace this template.")); return; }
+            ok = library.Save(name,fields,index >= 0);
+        } else if (index >= 0 && action == "libstar") { ok = library.Favorite(index); }
+        else if (index >= 0 && action == "libdelete") {
+            if (confirm != action+name) { libraryConfirm = action+name; LibraryNote(I18n.T("Click Remove again to delete both versions.")); return; }
+            ok = library.Remove(index);
+        } else { return; }
+        if (!ok) { LibraryNote(I18n.T("Write failed or library changed. Reopen the library.")); return; }
+        if (action == "libdelete") { BrowseLibrary(0); LibraryNote(I18n.T("Template removed.")); return; }
+        ShowLibrary(); LibraryNote(I18n.T(action == "libsave" ? "Template saved locally." : "Favorites updated."));
+    }
+    void PlateInputKey() {
+        AssistantInputKey();
+        App app = ui.GetApp();
+        if (!showParameters || app == null || app.window == null || app.focus == null || DialogOpen()) { return; }
+        int code = app.window.EventKeyCode();
+        if (code != 38 && code != 40) { return; }
+        Control active = app.focus.ResolveFocusedControl();
+        for (int i = 0; i < plateKeys.Count; i = i+1) {
+            string key = plateKeys[i]; Input field = Get<Input>("Param_"+key);
+            if (field == null || active != field) { continue; }
+            double v = 0.0;
+            if (!double.TryParse(field.GetText().Trim(),out v)) { return; }
+            bool count = key == "rows" || key == "columns";
+            int mods = app.window.EventMods();
+            double delta = count ? 1.0 : (Modifiers.HasCtrl(mods) ? 0.1 : (Modifiers.HasShift(mods) ? 10.0 : 1.0));
+            double next = v+(code == 38 ? delta : -delta);
+            if (count && (next < 2 || next > 16 || next != Math.Floor(next))) { return; }
+            if (key == "angle" ? !(Math.Abs(next) <= 360.0) : !(next > 0.0 && next <= 1000000.0)) { return; }
+            field.SetText(Geo.Num(next)); field.SelectAll(); RefreshParameters(false); return;
+        }
+    }
+}

@@ -1,0 +1,49 @@
+redraw full
+wait 4300
+redraw full
+clickid AssistButton
+wait 220
+clickid InspectButton
+wait 220
+clickid IssueNext
+wait 220
+dump tree offered.json
+clickid IssueRemove
+wait 260
+dump tree preview.json
+dump pixels preview.raw
+keydown 27 0
+keyup 27 0
+wait 230
+dump tree cancel.json
+clickid InspectButton
+wait 220
+clickid IssueNext
+wait 220
+clickid IssueRemove
+wait 230
+clickid ConfirmRemoval
+wait 270
+dump tree applied.json
+clickid UndoButton
+wait 220
+dump tree undo.json
+clickid RedoButton
+wait 230
+dump tree redo.json
+clickid InspectButton
+wait 230
+clickid IssueNext
+wait 230
+clickid IssueRemove
+wait 250
+dump tree circle.json
+dump pixels circle.raw
+clickid ConfirmRemoval
+wait 230
+dump tree done.json
+clickid CmdInput
+type autosavenow
+char 13
+wait 950
+quit

@@ -1,0 +1,414 @@
+// Phase 8 商业级直接建模 (EDGEFILLET3D / EDGECHAMFER3D 局部选面边界倒圆倒角 + OFFSETFACE3D 面法向直接偏置)
+// 与 2D 工程图局部放大视图 (VIEWDETAIL) 核心引擎。
+
+// ---- 1. 局部选面/选边精确倒圆倒角 + 直接建模面偏置 ----
+public class DirectEdit3D {
+    // targetMode: 0=SelectedFace(fallback Top), 1=Top(+Z), 2=Bottom(-Z), 3=Side(all vertical), 4=+X, 5=-X, 6=+Y, 7=-Y
+    public static int ResolveTargetFaceId(TriMesh3D m, int targetMode, int selectedFaceId) {
+        if (m == null || m.TriCount() == 0) { return -1; }
+        if (targetMode == 0 && selectedFaceId >= 0 && selectedFaceId < m.TriCount()) {
+            return selectedFaceId;
+        }
+        P3 wantN = new P3(0.0, 0.0, 1.0);
+        if (targetMode == 2) { wantN = new P3(0.0, 0.0, -1.0); }
+        else if (targetMode == 4) { wantN = new P3(1.0, 0.0, 0.0); }
+        else if (targetMode == 5) { wantN = new P3(-1.0, 0.0, 0.0); }
+        else if (targetMode == 6) { wantN = new P3(0.0, 1.0, 0.0); }
+        else if (targetMode == 7) { wantN = new P3(0.0, -1.0, 0.0); }
+
+        int bestTri = -1;
+        double bestScore = -1e300;
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]];
+            P3 b = m.Verts[m.Tris[k + 1]];
+            P3 c = m.Verts[m.Tris[k + 2]];
+            P3 fn = b.Sub(a).Cross(c.Sub(a));
+            double l = fn.Len();
+            if (l < 1e-12) { continue; }
+            fn = fn.Scale(1.0 / l);
+            double align = fn.Dot(wantN);
+            if (align < 0.85) { continue; }
+            double ext = ((a.X + b.X + c.X) * wantN.X + (a.Y + b.Y + c.Y) * wantN.Y + (a.Z + b.Z + c.Z) * wantN.Z) / 3.0;
+            double score = ext + align * 0.01;
+            if (score > bestScore) { bestScore = score; bestTri = ti; }
+        }
+        return bestTri >= 0 ? bestTri : Features3D.PickTopFaceId(m);
+    }
+
+    static string QuantPtKey(P3 p) {
+        long qx = (long)Math.Round(p.X * 1000.0);
+        long qy = (long)Math.Round(p.Y * 1000.0);
+        long qz = (long)Math.Round(p.Z * 1000.0);
+        return Convert.ToString(qx) + "," + Convert.ToString(qy) + "," + Convert.ToString(qz);
+    }
+
+    static string EdgePairKey(string ka, string kb) {
+        return string.CompareOrdinal(ka, kb) < 0 ? (ka + "|" + kb) : (kb + "|" + ka);
+    }
+
+    // 精确局部边界倒圆/倒角：仅裁剪目标面（或全部侧棱）关联的折痕边，其余非目标边严格保持 90° 锐边
+    public static TriMesh3D BuildSelectiveBevel(TriMesh3D src, int targetMode, int selectedFaceId, double radiusOrDist, int filletSegs) {
+        if (src == null || src.TriCount() < 4 || radiusOrDist <= 0.05) { return new TriMesh3D(); }
+        BBox3 bb = src.Bounds3();
+        if (bb.Empty) { return new TriMesh3D(); }
+        double minDim = Math.Min(bb.SizeX(), Math.Min(bb.SizeY(), bb.SizeZ()));
+        double d = Math.Min(radiusOrDist, Math.Max(0.1, minDim * 0.42));
+        int segs = filletSegs > 1 ? Math.Min(filletSegs, 4) : 1;
+
+        int nt = src.Tris.Count / 3;
+        bool[] inTarget = new bool[nt];
+        List<P3> triNorms = new List<P3>();
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = src.Verts[src.Tris[k]];
+            P3 b = src.Verts[src.Tris[k + 1]];
+            P3 c = src.Verts[src.Tris[k + 2]];
+            P3 fn = b.Sub(a).Cross(c.Sub(a));
+            double l = fn.Len();
+            triNorms.Add(l > 1e-12 ? fn.Scale(1.0 / l) : new P3(0.0, 0.0, 1.0));
+        }
+
+        int targetCount = 0;
+        if (targetMode == 3) {
+            // 侧面模式：选中所有竖直侧壁面（|nz| < 0.25）之间的竖直侧棱
+            for (int ti = 0; ti < nt; ti = ti + 1) {
+                if (Math.Abs(triNorms[ti].Z) < 0.25) { inTarget[ti] = true; targetCount = targetCount + 1; }
+            }
+        } else {
+            int seed = ResolveTargetFaceId(src, targetMode, selectedFaceId);
+            if (seed < 0) { return new TriMesh3D(); }
+            P3 sn = triNorms[seed];
+            P3 sv0 = src.Verts[src.Tris[seed * 3]];
+            double sd = sn.Dot(sv0);
+            double tol = Math.Max(1e-3, bb.Diagonal() * 2e-4);
+            for (int ti = 0; ti < nt; ti = ti + 1) {
+                if (triNorms[ti].Dot(sn) < 0.995) { continue; }
+                P3 v0 = src.Verts[src.Tris[ti * 3]];
+                if (Math.Abs(sn.Dot(v0) - sd) <= tol) {
+                    inTarget[ti] = true;
+                    targetCount = targetCount + 1;
+                }
+            }
+        }
+        if (targetCount == 0) { return new TriMesh3D(); }
+
+        // 建立空间量化边 -> 相邻三角面列表，精准找出目标折痕边
+        Dictionary<string, int> edgeFirstTri = new Dictionary<string, int>();
+        List<P3> clipPts = new List<P3>();
+        List<P3> clipN1 = new List<P3>();
+        List<P3> clipN2 = new List<P3>();
+        Dictionary<string, bool> dedupPlanes = new Dictionary<string, bool>();
+
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3[] vs = new P3[3];
+            vs[0] = src.Verts[src.Tris[k]];
+            vs[1] = src.Verts[src.Tris[k + 1]];
+            vs[2] = src.Verts[src.Tris[k + 2]];
+            for (int ei = 0; ei < 3; ei = ei + 1) {
+                P3 pa = vs[ei];
+                P3 pb = vs[(ei + 1) % 3];
+                string ek = EdgePairKey(QuantPtKey(pa), QuantPtKey(pb));
+                if (!edgeFirstTri.ContainsKey(ek)) {
+                    edgeFirstTri[ek] = ti;
+                } else {
+                    int tj = edgeFirstTri[ek];
+                    if (tj < 0) { continue; }
+                    bool match = false;
+                    if (targetMode == 3) {
+                        // 竖直侧棱：两侧均为侧壁面且法向不共面
+                        match = inTarget[ti] && inTarget[tj];
+                    } else {
+                        // 目标面边界折痕棱：恰有一侧属于目标拓扑面
+                        match = (inTarget[ti] != inTarget[tj]);
+                    }
+                    if (!match) { continue; }
+                    P3 n1 = triNorms[ti];
+                    P3 n2 = triNorms[tj];
+                    double dot = n1.Dot(n2);
+                    if (dot > 0.88 || dot < -0.98) { continue; } // 共面斜边或退化背靠背边跳过
+
+                    // 同一条直线边界上的多段细分折痕边只需生成一组切平面
+                    P3 bis = n1.Add(n2).Norm();
+                    double bOff = bis.Dot(pa);
+                    string pk = Convert.ToString((long)Math.Round(bis.X * 100.0)) + ","
+                        + Convert.ToString((long)Math.Round(bis.Y * 100.0)) + ","
+                        + Convert.ToString((long)Math.Round(bis.Z * 100.0)) + "@"
+                        + Convert.ToString((long)Math.Round(bOff * 20.0));
+                    if (dedupPlanes.ContainsKey(pk)) { continue; }
+                    dedupPlanes[pk] = true;
+                    clipPts.Add(pa);
+                    clipN1.Add(n1);
+                    clipN2.Add(n2);
+                }
+            }
+        }
+
+        if (clipPts.Count == 0) { return new TriMesh3D(); }
+
+        // 逐折痕边施加数学精确半空间倒角/多段圆角切平面裁剪
+        TriMesh3D cur = src.Copy();
+        double diag = Math.Max(10.0, bb.Diagonal());
+        double halfSpan = diag * 1.8 + 20.0;
+        double halfDepth = diag * 2.4 + 25.0;
+        List<P2> bigRect = WorkPlaneSketch3D.MakeRectProfile(0.0, 0.0, halfSpan * 2.0, halfSpan * 2.0);
+        P3 cen = bb.Center();
+
+        int maxEdges = clipPts.Count < 48 ? clipPts.Count : 48;
+        for (int ci = 0; ci < maxEdges; ci = ci + 1) {
+            P3 pe = clipPts[ci];
+            P3 n1 = clipN1[ci];
+            P3 n2 = clipN2[ci];
+            double dot = Math.Max(-0.999, Math.Min(0.999, n1.Dot(n2)));
+            double theta = Math.Acos(dot);
+            double sinT = Math.Sin(theta);
+            if (sinT < 1e-4) { continue; }
+            double cosHalf = Math.Cos(theta * 0.5);
+            if (cosHalf < 0.1) { continue; }
+            P3 bis = n1.Add(n2).Norm();
+
+            for (int sk = 1; sk <= segs; sk = sk + 1) {
+                double t = (double)sk / (double)(segs + 1);
+                double w1 = Math.Sin((1.0 - t) * theta) / sinT;
+                double w2 = Math.Sin(t * theta) / sinT;
+                P3 nk = n1.Scale(w1).Add(n2.Scale(w2)).Norm();
+
+                double rhs = 0.0;
+                if (segs == 1) {
+                    // 精确倒角距离 d：切平面通过 pe - n1*d 与 pe - n2*d
+                    rhs = -d * cosHalf;
+                } else {
+                    // 精确任意二面角圆角切平面：nk · (P - pe) <= R * (1 - (nk · bis) / cos(theta/2))
+                    rhs = d * (1.0 - (nk.Dot(bis) / cosHalf));
+                }
+
+                // 构造满足 nk · P <= nk · pe + rhs 的负半空间裁剪盒
+                double planePos = nk.Dot(pe) + rhs;
+                double distC = cen.Dot(nk) - planePos;
+                P3 projOrig = cen.Sub(nk.Scale(distC));
+                WorkPlane3D wp = new WorkPlane3D();
+                wp.Origin = projOrig;
+                wp.ZAxis = nk;
+                P3 uAx; P3 vAx;
+                Features3D.MakePlaneBasis(nk, out uAx, out vAx);
+                wp.XAxis = uAx;
+                wp.YAxis = vAx;
+                wp.Active = true;
+
+                TriMesh3D keepHalf = WorkPlaneSketch3D.BuildProfileOnPlane(wp, bigRect, -halfDepth, 0.0);
+                TriMesh3D next = Csg3D.Boolean(cur, keepHalf, Csg3D.Intersect);
+                if (next.TriCount() >= 4 && Math.Abs(next.SignedVolume()) > 1e-3) {
+                    cur = next;
+                }
+            }
+        }
+
+        Features3D.EnsurePositiveVolume(cur);
+        cur.ExtractCreaseEdges(18.0);
+        return cur;
+    }
+
+    // 直接建模面法向偏置（OFFSETFACE3D）：沿选中拓扑共面片精确外法向推拉整个面区域，保持相邻侧壁连续水密
+    public static TriMesh3D OffsetFace(TriMesh3D src, int targetMode, int selectedFaceId, double dist) {
+        if (src == null || src.TriCount() < 4 || Math.Abs(dist) < 1e-4) { return new TriMesh3D(); }
+        int seed = ResolveTargetFaceId(src, targetMode, selectedFaceId);
+        if (seed < 0) { return new TriMesh3D(); }
+
+        P3 fc; P3 fn;
+        if (!Measure3D.ComputeFacePatchFrame(src, seed, out fc, out fn)) { return new TriMesh3D(); }
+        BBox3 bb = src.Bounds3();
+        double sd = fn.Dot(fc);
+        double tol = Math.Max(1e-3, bb.Diagonal() * 2e-4);
+
+        // 标记所有落在目标共面片上的空间顶点键，确保即使未焊接的相邻侧壁共享顶点也同步跟随移动不裂开
+        Dictionary<string, bool> moveKeys = new Dictionary<string, bool>();
+        int nt = src.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = src.Verts[src.Tris[k]];
+            P3 b = src.Verts[src.Tris[k + 1]];
+            P3 c = src.Verts[src.Tris[k + 2]];
+            P3 n = b.Sub(a).Cross(c.Sub(a));
+            double l = n.Len();
+            if (l < 1e-12) { continue; }
+            n = n.Scale(1.0 / l);
+            if (n.Dot(fn) < 0.995) { continue; }
+            if (Math.Abs(fn.Dot(a) - sd) <= tol) {
+                moveKeys[QuantPtKey(a)] = true;
+                moveKeys[QuantPtKey(b)] = true;
+                moveKeys[QuantPtKey(c)] = true;
+            }
+        }
+        if (moveKeys.Count == 0) { return new TriMesh3D(); }
+
+        TriMesh3D outM = src.Copy();
+        P3 shift = fn.Scale(dist);
+        for (int i = 0; i < outM.Verts.Count; i = i + 1) {
+            P3 v = outM.Verts[i];
+            if (moveKeys.ContainsKey(QuantPtKey(v))) {
+                outM.Verts[i] = v.Add(shift);
+            }
+        }
+        if (Math.Abs(outM.SignedVolume()) < 1e-2) { return new TriMesh3D(); }
+        Features3D.EnsurePositiveVolume(outM);
+        outM.ExtractCreaseEdges(25.0);
+        return outM;
+    }
+}
+
+// ---- 2. 2D 工程图局部放大视图生成器 (VIEWDETAIL) ----
+public class DetailView2D {
+    // 精确解析线段-圆裁剪（返回落在圆心 c 半径 r 内的有效子线段）
+    static bool ClipSegmentToCircle(P2 a, P2 b, P2 c, double r, out P2 outA, out P2 outB) {
+        outA = a; outB = b;
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double fx = a.X - c.X;
+        double fy = a.Y - c.Y;
+        double qa = dx * dx + dy * dy;
+        double r2 = r * r;
+        if (qa < 1e-12) {
+            return (fx * fx + fy * fy) <= r2;
+        }
+        double qb = 2.0 * (fx * dx + fy * dy);
+        double qc = fx * fx + fy * fy - r2;
+        double disc = qb * qb - 4.0 * qa * qc;
+        if (disc < 0.0) { return false; }
+        double sq = Math.Sqrt(disc);
+        double t0 = (-qb - sq) / (2.0 * qa);
+        double t1 = (-qb + sq) / (2.0 * qa);
+        if (t1 < 0.0 || t0 > 1.0) { return false; }
+        if (t0 < 0.0) { t0 = 0.0; }
+        if (t1 > 1.0) { t1 = 1.0; }
+        if (t1 - t0 < 1e-6) { return false; }
+        outA = new P2(a.X + dx * t0, a.Y + dy * t0);
+        outB = new P2(a.X + dx * t1, a.Y + dy * t1);
+        return true;
+    }
+
+    static void Collect2DSegments(Entity e, List<P2> sA, List<P2> sB, List<int> sCol, List<string> sLt) {
+        if (e is LineEnt) {
+            LineEnt le = (LineEnt)e;
+            sA.Add(le.A); sB.Add(le.B); sCol.Add(le.Color); sLt.Add(le.LineType);
+        } else if (e is PolyEnt) {
+            PolyEnt pe = (PolyEnt)e;
+            int n = pe.Pts.Count;
+            int segs = pe.Closed ? n : (n - 1);
+            for (int i = 0; i < segs; i = i + 1) {
+                sA.Add(pe.Pts[i]); sB.Add(pe.Pts[(i + 1) % n]);
+                sCol.Add(pe.Color); sLt.Add(pe.LineType);
+            }
+        } else if (e is CircleEnt) {
+            CircleEnt ce = (CircleEnt)e;
+            int n = 48;
+            for (int i = 0; i < n; i = i + 1) {
+                double a0 = 2.0 * Math.PI * (double)i / (double)n;
+                double a1 = 2.0 * Math.PI * (double)(i + 1) / (double)n;
+                sA.Add(new P2(ce.C.X + ce.R * Math.Cos(a0), ce.C.Y + ce.R * Math.Sin(a0)));
+                sB.Add(new P2(ce.C.X + ce.R * Math.Cos(a1), ce.C.Y + ce.R * Math.Sin(a1)));
+                sCol.Add(ce.Color); sLt.Add(ce.LineType);
+            }
+        } else if (e is ArcEnt) {
+            ArcEnt ae = (ArcEnt)e;
+            double sw = ae.A1 - ae.A0;
+            while (sw <= 0.0) { sw = sw + 360.0; }
+            int n = Math.Max(8, (int)Math.Round(sw / 7.5));
+            for (int i = 0; i < n; i = i + 1) {
+                double a0 = Geo.Rad(ae.A0 + sw * (double)i / (double)n);
+                double a1 = Geo.Rad(ae.A0 + sw * (double)(i + 1) / (double)n);
+                sA.Add(new P2(ae.C.X + ae.R * Math.Cos(a0), ae.C.Y + ae.R * Math.Sin(a0)));
+                sB.Add(new P2(ae.C.X + ae.R * Math.Cos(a1), ae.C.Y + ae.R * Math.Sin(a1)));
+                sCol.Add(ae.Color); sLt.Add(ae.LineType);
+            }
+        }
+    }
+
+    public static List<Entity> BuildDetailView(Document doc, P2 srcCenter, double srcRadius, double scale, P2 dstCenter, string tag) {
+        List<Entity> outEnts = new List<Entity>();
+        if (doc == null || srcRadius <= 0.5) { return outEnts; }
+        double sc = scale > 0.2 ? scale : 2.5;
+        string lbl = (tag != null && tag != "") ? tag : "B";
+
+        List<P2> segA = new List<P2>();
+        List<P2> segB = new List<P2>();
+        List<int> segCol = new List<int>();
+        List<string> segLt = new List<string>();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (!doc.IsVisible(e) || e is Solid3DEnt) { continue; }
+            Collect2DSegments(e, segA, segB, segCol, segLt);
+        }
+
+        // 若当前文档为纯 3D 装配体尚无 2D 投影图元，自动对 3D 实体折痕边做正视投影
+        if (segA.Count == 0) {
+            List<Solid3DEnt> solids = Editor3D.AllSolids(doc);
+            for (int si = 0; si < solids.Count; si = si + 1) {
+                TriMesh3D m = solids[si].Mesh;
+                if (m == null) { continue; }
+                for (int ei = 0; ei < m.EdgeA.Count && ei < m.EdgeB.Count; ei = ei + 1) {
+                    P3 va = m.EdgeA[ei];
+                    P3 vb = m.EdgeB[ei];
+                    segA.Add(new P2(va.X, va.Y));
+                    segB.Add(new P2(vb.X, vb.Y));
+                    segCol.Add(solids[si].Color);
+                    segLt.Add("Continuous");
+                }
+            }
+        }
+
+        int clippedCount = 0;
+        for (int i = 0; i < segA.Count; i = i + 1) {
+            P2 ca; P2 cb;
+            if (ClipSegmentToCircle(segA[i], segB[i], srcCenter, srcRadius, out ca, out cb)) {
+                P2 ma = new P2(dstCenter.X + (ca.X - srcCenter.X) * sc, dstCenter.Y + (ca.Y - srcCenter.Y) * sc);
+                P2 mb = new P2(dstCenter.X + (cb.X - srcCenter.X) * sc, dstCenter.Y + (cb.Y - srcCenter.Y) * sc);
+                LineEnt nl = new LineEnt(ma, mb);
+                nl.Color = segCol[i];
+                nl.LineType = segLt[i];
+                nl.LineWeight = 30;
+                outEnts.Add(nl);
+                clippedCount = clippedCount + 1;
+            }
+        }
+        if (clippedCount == 0) { return outEnts; }
+
+        // 1) 源局部区域虚线放大圈 + 字母标记
+        CircleEnt srcRing = new CircleEnt(srcCenter, srcRadius);
+        srcRing.LineType = "DASHED";
+        srcRing.Color = unchecked((int)0xFF38BDF8);
+        outEnts.Add(srcRing);
+
+        double srcTagH = Math.Max(2.4, Math.Min(6.0, srcRadius * 0.22));
+        TextEnt srcTag = new TextEnt(new P2(srcCenter.X + srcRadius * 0.78, srcCenter.Y + srcRadius * 0.78), srcTagH, lbl);
+        srcTag.Color = unchecked((int)0xFF38BDF8);
+        outEnts.Add(srcTag);
+
+        // 2) 目标放大详图边界圆框 + 比例标注标题 + 1:1 真实直径尺寸标注
+        double dstR = srcRadius * sc;
+        CircleEnt dstRing = new CircleEnt(dstCenter, dstR);
+        dstRing.Color = unchecked((int)0xFF38BDF8);
+        dstRing.LineWeight = 35;
+        outEnts.Add(dstRing);
+
+        double dimHgt = Math.Max(2.4, Math.Min(5.2, dstR * 0.11));
+        DimEnt dSpan = DimEnt.Linear(
+            new P2(dstCenter.X - dstR, dstCenter.Y),
+            new P2(dstCenter.X + dstR, dstCenter.Y),
+            new P2(dstCenter.X, dstCenter.Y - dstR - dimHgt * 2.4));
+        dSpan.H = dimHgt; dSpan.Arr = dimHgt * 0.8; dSpan.Exo = dimHgt * 0.3; dSpan.Exe = dimHgt * 0.5;
+        dSpan.LinearFactor = 1.0 / sc;
+        dSpan.Color = unchecked((int)0xFFFACC15);
+        outEnts.Add(dSpan);
+
+        double titleH = Math.Max(3.0, Math.Min(6.5, dstR * 0.13));
+        TextEnt dstTitle = new TextEnt(
+            new P2(dstCenter.X - dstR * 0.85, dstCenter.Y - dstR - dimHgt * 4.8 - titleH),
+            titleH,
+            "DETAIL " + lbl + " (SCALE " + Geo.FmtPrec(sc, 1) + ":1)");
+        dstTitle.Color = unchecked((int)0xFF38BDF8);
+        outEnts.Add(dstTitle);
+        return outEnts;
+    }
+}

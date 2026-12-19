@@ -1,0 +1,124 @@
+using System;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Workplace;
+using Zan.Gui.Component;
+
+partial class ZanCAD {
+    string imageFront="";
+    string imageSide="";
+    string imageBack="";
+    string imageHeight="160";
+    string imageRows="180";
+    string imageDirectory="";
+    bool imagePaint=true;
+    Checkbox imagePaintBox;
+
+    void BrowseImageMesh(int mode) {
+        EnsurePicker();
+        App app=ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode=mode;
+        List<FileFilter> filters=new List<FileFilter>();
+        if (mode==34) { filters.Add(new FileFilter("Wavefront OBJ (*.obj)","*.obj")); }
+        else { filters.Add(new FileFilter("PNG (*.png)","*.png")); }
+        string dir=imageDirectory!="" ? imageDirectory : ZanCAD.InitialDialogDir(CurrentPathText());
+        string title=mode==31 ? "Front" : mode==32 ? "Left-facing side" : mode==33 ? "Back" : "Import OBJ";
+        filePicker.BeginOpenFileFilters(dir,filters,I18n.T(title));
+        app.RequestRedraw();
+    }
+
+    void PickedThreeView(int mode,string path) {
+        imageDirectory=ZanCAD.InitialDialogDir(path);
+        if (!DialogOpen()) { return; }
+        if (mode==31) { dlgInput1.SetText(path); }
+        if (mode==32) { dlgInput2.SetText(path); }
+        if (mode==33) { dlgInput3.SetText(path); }
+        ui.GetApp().RequestRedraw();
+    }
+
+    Input ImageField(string text) {
+        Input field=new Input();
+        field.SetText(text);
+        field.SetProp("class","small");
+        field.SetProp("style","flex-grow:1;flex-basis:0;min-width:0;");
+        return field;
+    }
+
+    void ImageRow(Column body,string caption,Input field,int mode) {
+        Row row=new Row().Gap(ui.GetApp().Scale(6));
+        Label name=new Label(I18n.T(caption)).Small();
+        name.SetProp("style","width:106px;flex-shrink:0;");
+        row.Add(name); row.Add(field);
+        Button browse=new Button(I18n.T("Browse")).Small();
+        browse.Click.Add(() => { BrowseImageMesh(mode); });
+        row.Add(browse); body.Add(row);
+    }
+
+    void OpenThreeView() {
+        if (ed.InPaperSpace || ed.IsEditingBlock()) { Message.Warning(ui.GetApp(),I18n.T("Switch to model space first.")); return; }
+        ClearDlgFields();
+        App app=ui.GetApp();
+        Column body=new Column().Gap(app.Scale(9));
+        body.Add(new Label(I18n.T("Use three transparent PNGs in the same pose.")).Small());
+        dlgInput1=ImageField(imageFront); dlgInput2=ImageField(imageSide); dlgInput3=ImageField(imageBack);
+        ImageRow(body,"Front",dlgInput1,31);
+        ImageRow(body,"Left-facing side",dlgInput2,32);
+        ImageRow(body,"Back",dlgInput3,33);
+        Row parameters=new Row().Gap(app.Scale(7));
+        dlgInput4=ImageField(imageHeight); dlgInput5=ImageField(imageRows);
+        dlgInput5.Submit.Add(() => { DialogKey(true); });
+        parameters.Add(new Label(I18n.T("Height (mm)")).Small()); parameters.Add(dlgInput4);
+        parameters.Add(new Label(I18n.T("Rows (48–512)")).Small()); parameters.Add(dlgInput5);
+        body.Add(parameters);
+        imagePaintBox=new Checkbox(I18n.T("Project image colors onto the mesh"));
+        imagePaintBox.SetChecked(imagePaint); body.Add(imagePaintBox);
+        body.Add(new Label(I18n.T("Local silhouette mesh only. Hidden detail is estimated.")).Small());
+        List<string> labels=new List<string>(); List<Action> actions=new List<Action>();
+        labels.Add(I18n.T("Create mesh")); actions.Add(() => { CreateThreeView(); });
+        string example=Environment.ExeDir()+"/examples/threeview/";
+        if (File.Exists(example+"front.png") && File.Exists(example+"side.png") && File.Exists(example+"back.png")) {
+            labels.Add(I18n.T("Load example")); actions.Add(() => {
+                imageFront=example+"front.png"; imageSide=example+"side.png"; imageBack=example+"back.png";
+                imageRows="144"; imageHeight="160"; imagePaint=true; OpenThreeView();
+            });
+        }
+        labels.Add(I18n.T("Cancel")); actions.Add(() => { FocusCanvas(); });
+        ShowFormDialog(I18n.T("Three-view reconstruction"),body,labels,actions,actions.Count-1,dlgInput1);
+    }
+
+    void CreateThreeView() {
+        imageFront=dlgInput1.GetText().Trim(); imageSide=dlgInput2.GetText().Trim(); imageBack=dlgInput3.GetText().Trim();
+        imageHeight=dlgInput4.GetText().Trim(); imageRows=dlgInput5.GetText().Trim(); imagePaint=imagePaintBox.IsChecked();
+        string error=Editor3D.InsertThreeView(ed,imageFront,imageSide,imageBack,imageHeight,imageRows,imagePaint);
+        if (error!="") { OpenThreeView(); Message.Warning(ui.GetApp(),error); return; }
+        if (assistantOpen) { ResetAssistant(true,true); }
+        ShowMeshTools();
+        view.Invalidate(); Sync(); FocusCanvas();
+    }
+
+    void ShowMeshTools() {
+        Ribbon rib=Get<Ribbon>("MainRibbon");
+        if (rib!=null && rib.activeTab!=null) { rib.activeTab.Set(5); PopulateRibbonGroups(); }
+    }
+
+    void OpenMeshView() {
+        // Keep mixed drawings and paper layouts in their normal drawing view.
+        if (ed.InPaperSpace || doc.Entities.Count==0) { return; }
+        bool colored=false;
+        for (int i=0;i<doc.Entities.Count;i=i+1) {
+            if (!(doc.Entities[i] is Solid3DEnt)) { return; }
+            Solid3DEnt solid=(Solid3DEnt)doc.Entities[i];
+            if (solid.SolidKind!="mesh" || solid.Mesh==null) { return; }
+            if (solid.Mesh.HasVertexColors()) { colored=true; }
+        }
+        ed.Mode3D=true; ed.Fit3DPending=true; ed.VisualStyle3D=1;
+        ed.OrbitAzDeg=colored ? 0.0 : -24.0;
+        ed.OrbitElDeg=colored ? 0.0 : 9.0;
+        ed.ImageColors3D=true;
+        ed.View3DRev=ed.View3DRev+1;
+        ShowMeshTools();
+    }
+}

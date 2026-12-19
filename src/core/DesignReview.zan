@@ -1,0 +1,563 @@
+using System;
+using Zan.Json;
+
+// Measurements and write plans live in the core, independent of the chat provider.
+// Coordinates and length limits are in drawing units. Edits to existing geometry require an explicit local binding.
+public class DesignIssue {
+    public string Kind;
+    public Entity First;
+    public Entity Second;
+    public P2 A;
+    public P2 B;
+    public DesignIssue(string kind, Entity first, Entity second, P2 a, P2 b) {
+        Kind = kind; First = first; Second = second; A = a.Copy(); B = b.Copy();
+    }
+    public double Required;
+    public bool SignedWeb;
+    public double Clearance;
+    public string DistanceLabel() {
+        return SignedWeb ? Geo.FmtPrec(Clearance,9) : Geo.Num(A.DistTo(B));
+    }
+    public ContourHit Hit;
+    public bool Duplicate() { return Kind == "Duplicate line" || Kind == "Duplicate circle"; }
+    public string SegmentPair() {
+        if (Hit == null) { return ""; }
+        return I18n.T("Segments") + " " + Convert.ToString(Hit.First) + " / " + Convert.ToString(Hit.Second);
+    }
+    public string Summary() {
+        string ids = "#" + Convert.ToString(First.Id);
+        if (Second != null && First.Id != Second.Id) { ids = ids + " / #" + Convert.ToString(Second.Id); }
+        if (Hit != null) { return I18n.T(Kind) + " " + ids + "  ·  " + SegmentPair() + "  ·  " + A.ToText(); }
+        if (Duplicate() || Kind == "Boundary contact") { return I18n.T(Kind) + "  ·  " + ids + "  ·  " + A.ToText(); }
+        if (SignedWeb) {
+            return I18n.T(Kind) + "  ·  " + ids + "  ·  " + DistanceLabel() + " < " + Geo.FmtPrec(Required,9)
+                + "  ·  " + I18n.T("Short by") + " " + Geo.FmtPrec(Required-Clearance,9);
+        }
+        if (Required > 0.0) {
+            double actual = A.DistTo(B);
+            return I18n.T(Kind) + " " + Geo.Num(actual) + " < " + Geo.Num(Required)
+                + "  ·  " + I18n.T("Short by") + " " + Geo.Num(Required-actual) + "  ·  " + ids;
+        }
+        return I18n.T(Kind) + " " + ids + "  ·  " + Geo.FmtPrec(A.DistTo(B), 6) + "  ·  " + A.ToText();
+    }
+}
+
+public class DesignReview {
+    public List<DesignIssue> Issues = new List<DesignIssue>();
+    public int Count;
+    public int Circles;
+    public int Lines;
+    public int Gaps;
+    public bool ContoursLimited;
+    public bool SelectedOnly;
+    public int SelectionVersion;
+    public bool Contacts;
+    public RoundWeb Round;
+    public bool Incomplete;
+    public BBox Bounds = new BBox();
+    public double GapLimit;
+    public double MinimumWeb;
+    public double EdgeWeb;
+    public double HoleWeb;
+    public int Worst;
+    public void MeasureWeb(bool edge, Entity first, Entity second, P2 a, P2 b) {
+        double v = a.DistTo(b);
+        if (edge) { EdgeWeb = Math.Min(EdgeWeb,v); } else { HoleWeb = Math.Min(HoleWeb,v); }
+        if (v + 1e-9 >= MinimumWeb) { return; }
+        DesignIssue issue = new DesignIssue(edge ? "Edge clearance" : "Hole clearance",first,second,a,b);
+        issue.Required = MinimumWeb;
+        if (Issues.Count > 0 && v < Issues[Worst].A.DistTo(Issues[Worst].B) - 1e-9) { Worst = Issues.Count; }
+        Issues.Add(issue);
+    }
+    public int Scene;
+
+    // Strict equality, independent of the gap tolerance. A second copy is
+    // reported once against the original even when many objects coincide.
+    static string PointKey(P2 p) {
+        return Convert.ToString(p.X == 0.0 ? 0.0 : p.X) + "," + Convert.ToString(p.Y == 0.0 ? 0.0 : p.Y);
+    }
+    void CheckDuplicate(Dictionary<string, Entity> seen, Entity e) {
+        string key = Convert.ToString(e.Layer.Length) + ":" + e.Layer;
+        P2 a; P2 b;
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e; a = l.A; b = l.B;
+            if (a.X > b.X || (a.X == b.X && a.Y > b.Y)) { a = l.B; b = l.A; }
+            key = key + "L" + DesignReview.PointKey(a) + "/" + DesignReview.PointKey(b);
+        } else {
+            CircleEnt c = (CircleEnt)e; a = c.C.Add(-c.R,0); b = c.C.Add(c.R,0);
+            key = key + "C" + DesignReview.PointKey(c.C) + "/" + Convert.ToString(c.R);
+        }
+        if (!seen.ContainsKey(key)) { seen.Add(key,e); return; }
+        Entity first = seen[key];
+        if (DesignReview.Coincident(first,e)) {
+            Issues.Add(new DesignIssue(e is LineEnt ? "Duplicate line" : "Duplicate circle",first,e,a,b));
+        }
+    }
+    public static bool Coincident(Entity first, Entity e) {
+        if (first.Layer != e.Layer) { return false; }
+        if (first is LineEnt && e is LineEnt) {
+            LineEnt x = (LineEnt)first; LineEnt y = (LineEnt)e;
+            return x.Length() >= 1e-6 && ((x.A.X == y.A.X && x.A.Y == y.A.Y && x.B.X == y.B.X && x.B.Y == y.B.Y)
+                || (x.A.X == y.B.X && x.A.Y == y.B.Y && x.B.X == y.A.X && x.B.Y == y.A.Y));
+        }
+        if (first is CircleEnt && e is CircleEnt) {
+            CircleEnt x = (CircleEnt)first; CircleEnt y = (CircleEnt)e;
+            return x.R > 0.0 && x.C.X == y.C.X && x.C.Y == y.C.Y && x.R == y.R;
+        }
+        return false;
+    }
+    public static DesignReview Inspect(Document doc, double gapLimit) {
+        if (!(gapLimit >= 0.000001 && gapLimit <= 1000.0)) { return null; }
+        DesignReview report = new DesignReview();
+        report.SelectionVersion = doc.SelectionVersion;
+        report.GapLimit = gapLimit;
+        report.Scene = doc.SceneVersion;
+        report.SelectedOnly = doc.SelectionCount() > 0;
+        List<Entity> scope = report.SelectedOnly ? doc.Selection() : doc.Entities;
+        List<Entity> contours = new List<Entity>();
+        Dictionary<string, Entity> seen = new Dictionary<string, Entity>();
+        for (int i = 0; i < scope.Count; i = i + 1) {
+            Entity e = scope[i];
+            if (!doc.IsVisible(e) || e is XlineEnt || e is Solid3DEnt) { continue; }
+            report.Count = report.Count + 1;
+            report.Bounds.AddBox(e.Bounds());
+            if (e is CircleEnt) {
+                CircleEnt ci = (CircleEnt)e;
+                report.Circles = report.Circles + 1;
+                if (!(ci.R > 0.0)) { report.Issues.Add(new DesignIssue("Invalid radius", e, null, ci.C, ci.C)); }
+                else { report.CheckDuplicate(seen,e); }
+            } else if (e is LineEnt) {
+                LineEnt line = (LineEnt)e;
+                report.Lines = report.Lines + 1;
+                if (line.A.DistTo(line.B) < 1e-6) {
+                    report.Issues.Add(new DesignIssue("Degenerate line", e, null, line.A, line.B));
+                } else { report.CheckDuplicate(seen,e); contours.Add(e); }
+            } else if (e is PolyEnt) {
+                PolyEnt poly = (PolyEnt)e;
+                if (poly.Pts.Count >= 2) { contours.Add(e); }
+                List<ContourHit> hits = Manufacturing.ContourHits(poly);
+                if (hits.Count > Manufacturing.MaxContourHits) { report.ContoursLimited = true; }
+                for (int h = 0; h < hits.Count && h < Manufacturing.MaxContourHits; h = h+1) {
+                    ContourHit hit = hits[h];
+                    DesignIssue issue = new DesignIssue(hit.Overlap ? "Retraced line" : "Self-intersection or touch",e,null,hit.Point,hit.Point);
+                    issue.Hit = hit; report.Issues.Add(issue);
+                }
+                // Near closures already have their own entry in ScanGaps.
+                if (!poly.Closed && poly.Pts.Count >= 3 && poly.Pts[0].DistTo(poly.Pts[poly.Pts.Count-1]) > gapLimit) {
+                    report.Issues.Add(new DesignIssue("Check open polyline",e,null,poly.Pts[0],poly.Pts[poly.Pts.Count-1]));
+                }
+                for (int j = 1; j < poly.Pts.Count; j = j + 1) {
+                    if (poly.Pts[j - 1].DistTo(poly.Pts[j]) < 1e-6) {
+                        report.Issues.Add(new DesignIssue("Repeated vertex", e, null, poly.Pts[j - 1], poly.Pts[j]));
+                    }
+                }
+            } else if (e is ArcEnt) { contours.Add(e); }
+        }
+        report.Gaps = Manufacturing.ScanGaps(doc, contours, gapLimit, false, report.Issues);
+        return report;
+    }
+    public string Summary() {
+        if (Round != null) { return Round.Summary(this); }
+        if (Contacts) {
+            return I18n.T(SelectedOnly ? "Selection" : "Visible 2D") + "  ·  " + I18n.T("Closed contours") + " " + Convert.ToString(Count)
+                + "  ·  " + I18n.T("Contact pairs") + " " + Convert.ToString(Issues.Count)
+                + (Incomplete ? "  ·  " + I18n.T("Partial results. Select fewer contours.") : "");
+        }
+        if (MinimumWeb > 0.0) {
+            return I18n.T("Issues") + " " + Convert.ToString(Issues.Count) + "  ·  " + I18n.T("Edge clearance") + " " + Geo.Num(EdgeWeb)
+                + "  ·  " + I18n.T("Hole clearance") + " " + Geo.Num(HoleWeb) + "  ·  " + I18n.T("Minimum web") + " " + Geo.Num(MinimumWeb);
+        }
+        return I18n.T(SelectedOnly ? "Selection" : "Visible 2D") + " " + Convert.ToString(Count)
+            + "  ·  " + I18n.T("Circles") + " " + Convert.ToString(Circles)
+            + "  ·  " + Geo.Num(Bounds.Width()) + " × " + Geo.Num(Bounds.Height())
+            + "  ·  " + I18n.T("Issues") + " " + Convert.ToString(Issues.Count)
+            + (ContoursLimited ? "  ·  " + I18n.T("Showing up to 32 contacts per path") : "");
+    }
+}
+
+// One binding per explicitly checked finding. Keep the original object references
+// separate from the render clones and from the mutable findings list.
+public class CopyRemoval {
+    Entity original;
+    Entity snapshot;
+    Entity copy;
+    int copyId;
+    public CopyRemoval(Entity first, Entity second) {
+        original = first; snapshot = first.Clone(); copy = second; copyId = second.Id;
+    }
+    public string Label() {
+        return I18n.T("Keep") + " #" + Convert.ToString(snapshot.Id) + "  ·  " + I18n.T("Remove copy") + " #" + Convert.ToString(copyId);
+    }
+    public static bool MatchingStyle(Entity a, Entity b) {
+        return a.Color == b.Color && a.LineType == b.LineType && a.LineWeight == b.LineWeight
+            && a.Annotative == b.Annotative && a.FieldExpr == "" && b.FieldExpr == "";
+    }
+    public bool Current(Document doc) {
+        return original != copy && original.Id == snapshot.Id && copy.Id == copyId && original.Layer == doc.CurrentLayer
+            && doc.FindById(snapshot.Id) == original && doc.FindById(copyId) == copy
+            && DesignReview.Coincident(snapshot,original) && DesignReview.Coincident(original,copy)
+            && CopyRemoval.MatchingStyle(snapshot,original) && CopyRemoval.MatchingStyle(original,copy);
+    }
+    public Entity Target() { return copy; }
+}
+
+public class DesignPlan {
+    // One-based source steps are retained after filtering for issue navigation.
+    public List<int> SourceSteps = new List<int>();
+    public List<Entity> Preview = new List<Entity>();
+    public BBox Bounds = new BBox();
+    public string Summary = "";
+    public string CompactSummary = "";
+    public string Clearances = "";
+    public SelectionDesign Edit;
+    public bool AddDimensions;
+    public bool PitchDimensions;
+    public int MovedDimensions;
+    public int StaggeredDimensions;
+    public int CrowdedDimensions;
+    public double SmallestWeb;
+    public string WebWarning(double threshold) {
+        if (SmallestWeb <= 0.0 || SmallestWeb + 1e-9 >= threshold) { return ""; }
+        return I18n.T("Minimum web") + " " + Geo.Num(SmallestWeb) + " < " + Geo.Num(threshold) + "  ·  ";
+    }
+    public DimBase Measurement;
+    public JsonValue PlateRules;
+    public PlateGrid Grid;
+    public string GridSummary = "";
+    // Display lists contain only differences. Preview itself always contains the complete result.
+    public List<Entity> AddedShapes = new List<Entity>();
+    public List<Entity> ChangedShapes = new List<Entity>();
+    public List<Entity> RemovedShapes = new List<Entity>();
+    public List<int> Retired = new List<int>();
+    Document owner;
+    int scene;
+    string layer;
+    bool done;
+    public DesignPlan(Document doc) {
+        owner = doc; scene = doc.SceneVersion; layer = doc.CurrentLayer;
+    }
+    void Append(Entity e) {
+        e.Layer = layer;
+        Preview.Add(e);
+        Bounds.AddBox(e.Bounds());
+    }
+    // Only the local report can supply removal bindings. Models have no deletion operation.
+    List<CopyRemoval> removals;
+    HoleMove shift;
+    List<HoleMove> shifts;
+    int groupStart;
+    int groupEnd;
+    public bool IsHoleMove() { return shift != null || shifts != null; }
+    public int FindingsBefore() { return groupStart; }
+    public int FindingsAfter() { return groupEnd; }
+    public bool IsHoleGroup() { return shifts != null; }
+    public int MoveFinding() { return shift == null ? -1 : shift.Finding(); }
+    public P2 MoveOrigin(int i) { return shifts[i].Origin(); }
+    public static DesignPlan GroupMoves(Document doc, List<DesignPlan> choices, out string reason) {
+        reason = "Drawing changed. Run the preview again.";
+        if (choices == null || choices.Count == 0) { return null; }
+        if (choices.Count > HoleMove.MaxBatch) { reason = "Choose up to 16 moves."; return null; }
+        DesignPlan plan = new DesignPlan(doc); plan.shifts = new List<HoleMove>();
+        string ids = ""; double distance = 0.0;
+        for (int i = 0; i < choices.Count; i = i+1) {
+            DesignPlan choice = choices[i];
+            if (choice == null || choice.shift == null || !choice.Current(doc)) { return null; }
+            HoleMove move = choice.shift;
+            plan.shifts.Add(move); plan.Append(move.Result()); plan.Bounds.AddBox(move.SourceBounds());
+            ids = ids + (i == 0 ? "#" : ", #") + Convert.ToString(choice.Preview[0].Id);
+            distance = distance+move.Travel();
+        }
+        int start = 0; int end = 0;
+        if (!HoleMove.CheckGroup(doc,plan.shifts,plan.Preview,out start,out end,out reason)) { return null; }
+        plan.groupStart = start; plan.groupEnd = end;
+        plan.Summary = I18n.T("Selected moves") + " " + Convert.ToString(choices.Count) + "  ·  " + ids;
+        plan.CompactSummary = I18n.T("Layer findings") + " " + Convert.ToString(start) + " → " + Convert.ToString(end)
+            + "  ·  " + I18n.T("Total travel") + " " + Geo.FmtPrec(distance,6);
+        return plan;
+    }
+    public int MoveChoice() { return shift == null ? -1 : shift.Choice(); }
+    public int MoveCount() { return shift == null ? 0 : shift.Count(); }
+    public bool MovesSecond() { return shift != null && shift.Second(); }
+    public string MoveComparison() { return shift == null ? "" : shift.Comparison(); }
+    public static DesignPlan MoveHole(Document doc, DesignReview report, int index, bool second, out string reason, int option = -1, HolePositions probe = null) {
+        HoleMove move = HoleMove.Propose(doc,report,index,second,out reason,option,probe);
+        return DesignPlan.FromMove(doc,move);
+    }
+    public static DesignPlan FromMove(Document doc, HoleMove move) {
+        if (move == null) { return null; }
+        DesignPlan plan = new DesignPlan(doc); plan.shift = move;
+        plan.Append(move.Result()); plan.Bounds.AddBox(move.SourceBounds()); plan.Summary = move.Label();
+        return plan;
+    }
+    int selection;
+    public bool IsRemoval() { return removals != null; }
+    public int RemovalCount() { return removals == null ? 0 : removals.Count; }
+    public string RemovalLabel(int index) { return removals[index].Label(); }
+    bool CopiesCurrent(Document doc) {
+        if (doc.SelectionVersion != selection) { return false; }
+        for (int i = 0; i < removals.Count; i = i+1) {
+            if (!removals[i].Current(doc)) { return false; }
+        }
+        return true;
+    }
+    string RemovalBlock(Document doc) {
+        if (doc.Constraints.Count != 0) { return "Review only. This drawing has constraints."; }
+        List<int> ids = new List<int>();
+        for (int i = 0; i < removals.Count; i = i+1) {
+            int id = removals[i].Target().Id;
+            if (doc.PlateFor(id) != null) { return "Review only. The copy is referenced."; }
+            ids.Add(id);
+        }
+        if (doc.HasPlateReferences(ids)) { return "Review only. The copy is referenced."; }
+        if (FieldEvaluator.HasDynamicFields(doc)) { return "Review only. This drawing has dynamic fields."; }
+        return "";
+    }
+    public static DesignPlan RemoveCopy(Document doc, DesignReview report, int index, out string reason) {
+        List<int> indices = new List<int>(); indices.Add(index);
+        return DesignPlan.RemoveCopies(doc,report,indices,out reason);
+    }
+    public static DesignPlan RemoveCopies(Document doc, DesignReview report, List<int> indices, out string reason) {
+        reason = "Drawing changed. Run the preview again.";
+        if (report == null || indices == null || indices.Count == 0 || report.Scene != doc.SceneVersion
+            || report.SelectionVersion != doc.SelectionVersion) { return null; }
+        DesignPlan plan = new DesignPlan(doc);
+        plan.removals = new List<CopyRemoval>(); plan.selection = doc.SelectionVersion;
+        Dictionary<int,bool> kept = new Dictionary<int,bool>(); Dictionary<int,bool> removed = new Dictionary<int,bool>();
+        for (int i = 0; i < indices.Count; i = i+1) {
+            int index = indices[i];
+            if (index < 0 || index >= report.Issues.Count) { return null; }
+            DesignIssue pair = report.Issues[index];
+            if (!pair.Duplicate() || pair.Second == null || !DesignReview.Coincident(pair.First,pair.Second)) { return null; }
+            if (!CopyRemoval.MatchingStyle(pair.First,pair.Second)) { reason = "Review only. Object properties differ."; return null; }
+            int first = pair.First.Id; int second = pair.Second.Id;
+            if (first == second || removed.ContainsKey(first) || removed.ContainsKey(second) || kept.ContainsKey(second)) { return null; }
+            removed.Add(second,true);
+            plan.removals.Add(new CopyRemoval(pair.First,pair.Second));
+            if (!kept.ContainsKey(first)) {
+                kept.Add(first,true); plan.Preview.Add(pair.First.Clone()); plan.Bounds.AddBox(pair.First.Bounds());
+            }
+        }
+        if (!plan.Current(doc)) { reason = "Requires WCS and an editable active layer."; return null; }
+        reason = plan.RemovalBlock(doc);
+        if (reason != "") { return null; }
+        if (indices.Count == 1) { plan.Summary = plan.RemovalLabel(0) + "  ·  " + I18n.T("2 → 1, same geometry"); }
+        else {
+            plan.Summary = I18n.T("Objects") + " " + Convert.ToString(doc.Entities.Count) + " → " + Convert.ToString(doc.Entities.Count-indices.Count)
+                + "  ·  " + I18n.T("Copies to remove") + " " + Convert.ToString(indices.Count) + "  ·  " + I18n.T("One undo step");
+        }
+        return plan;
+    }
+    public bool Current(Document doc) {
+        if (doc != owner || scene != doc.SceneVersion || done || layer != doc.CurrentLayer || !doc.IsWorldUcs()) { return false; }
+        if (shift != null && (Preview.Count != 1 || !shift.Current(doc,Preview[0]))) { return false; }
+        if (shifts != null) {
+            if (Preview.Count != shifts.Count) { return false; }
+            for (int i = 0; i < shifts.Count; i = i+1) {
+                if (!shifts[i].Current(doc,Preview[i])) { return false; }
+            }
+        }
+        if (IsRemoval() && !CopiesCurrent(doc)) { return false; }
+        if (Edit != null && !Edit.Current(doc)) { return false; }
+        CadLayer l = doc.FindLayer(layer);
+        return l != null && l.Visible && !l.Frozen && !l.Locked && Preview.Count > 0;
+    }
+    public bool Apply(Document doc) {
+        if (!Current(doc) || (Edit != null && (Edit.Constrained() || doc.HasPlateReferences(Retired)))) { return false; }
+        if (IsRemoval() && RemovalBlock(doc) != "") { return false; }
+        if (shifts != null) {
+            if (!HoleMove.CommitGroup(doc,shifts,Preview,groupStart,groupEnd)) { return false; }
+            done = true; return true;
+        }
+        if (shift != null) {
+            if (!shift.CommitChecked(doc,Preview[0])) { return false; }
+            done = true; return true;
+        }
+        done = true;
+        doc.Checkpoint();
+        if (IsRemoval()) {
+            for (int i = 0; i < removals.Count; i = i+1) { doc.Remove(removals[i].Target()); }
+            doc.Commit(); return true;
+        }
+        if (Edit != null && !AddDimensions) { Edit.CommitChanges(doc, this); }
+        else { for (int i = 0; i < Preview.Count; i = i + 1) { doc.Add(Preview[i].Clone()); } }
+        if (PlateRules != null) { doc.CommitPlateEdit(); } else { doc.Commit(); }
+        return true;
+    }
+    // Do not move endpoints or join unrelated objects. Offer a separate segment only.
+    public static DesignPlan Bridge(Document doc, DesignReview review, int idx) {
+        if (review == null || review.Scene != doc.SceneVersion || idx < 0 || idx >= review.Issues.Count) { return null; }
+        DesignIssue issue = review.Issues[idx];
+        if (issue.Kind != "Possible gap" || issue.Second == null || issue.First == issue.Second
+            || doc.FindById(issue.First.Id) != issue.First || doc.FindById(issue.Second.Id) != issue.Second
+            || issue.First.Layer != doc.CurrentLayer || issue.Second.Layer != doc.CurrentLayer
+            || issue.A.DistTo(issue.B) < 1e-6 || issue.A.DistTo(issue.B) > review.GapLimit) { return null; }
+        DesignPlan plan = new DesignPlan(doc);
+        plan.Append(new LineEnt(issue.A, issue.B));
+        plan.Summary = I18n.T("Bridge with one line") + "  ·  " + issue.Summary();
+        return plan.Current(doc) ? plan : null;
+    }
+
+    // Both offline and model plans go through the same numeric and geometry checks.
+    public static DesignPlan Local(Document doc, string text) {
+        string reason = "";
+        return DesignPlan.LocalChecked(doc, text, out reason);
+    }
+    public static DesignPlan LocalChecked(Document doc, string text, out string reason) {
+        reason = "Check the shape name and parameter order.";
+        if (text == null || text.Length > 1024) { return null; }
+        List<string> fields = text.Trim().ToLower().Replace("×", " ").Replace(",", " ").Replace("，", " ").Split(' ');
+        List<string> parts = new List<string>();
+        for (int i = 0; i < fields.Count; i = i + 1) { if (fields[i] != "") { parts.Add(fields[i]); } }
+        if (parts.Count == 0) { return null; }
+        string op = parts[0];
+        if (op == "圆") { op = "circle"; }
+        if (op == "矩形") { op = "rect"; }
+        if (op == "安装板") { op = "plate"; }
+        if (op == "圆角矩形") { op = "roundrect"; }
+        if (op == "圆角安装板") { op = "roundplate"; }
+        if (op == "长圆孔" || op == "腰形孔" || op == "横槽") { op = "slot"; }
+        if (op == "竖槽" || op == "竖向长圆孔") { op = "vslot"; }
+        if (op == "长圆孔板") { op = "slotplate"; }
+        if (op == "竖槽板") { op = "vslotplate"; }
+        if (op == "斜槽") { op = "aslot"; }
+        if (op == "斜槽板") { op = "aslotplate"; }
+        bool slotted = op == "aslotplate" || op == "slotplate" || op == "vslotplate";
+        int n = 0;
+        if (op == "circle") { n = 1; }
+        if (op == "rect" || op == "slot" || op == "vslot") { n = 2; }
+        if (op == "roundrect") { n = 3; }
+        if (op == "plate") { n = 4; }
+        if (op == "roundplate" || slotted) { n = 5; }
+        if (op == "aslot") { n = 3; }
+        if (op == "aslotplate") { n = 6; }
+        if (n == 0 || (parts.Count != n + 1 && parts.Count != n + 3)) { return null; }
+        double[] args = new double[8];
+        for (int i = 1; i < parts.Count; i = i + 1) {
+            double v = 0.0;
+            if (!double.TryParse(parts[i], out v) || !(Math.Abs(v) <= 100000000.0)) { return null; }
+            args[i-1] = v;
+        }
+        PlateGrid tilted = null;
+        if (op == "aslot" || op == "aslotplate") {
+            if (Math.Abs(args[n-1]) > 360.0) { reason = "Enter an angle from -360 to 360 degrees."; return null; }
+            tilted = new PlateGrid(2,2,1,args[n-1]);
+            if (op == "aslot") { op = tilted.Axis == 2 ? "vslot" : "slot"; }
+        }
+        JsonValue o = JsonValue.NewObject(); o.PutStr("op", op);
+        o.PutDouble("x", args[n]); o.PutDouble("y", args[n+1]);
+        if (op == "slot" || op == "vslot") {
+            o.PutDouble("length",args[0]); o.PutDouble("diameter",args[1]);
+            return DesignPlan.ParseGrid(doc,o.ToJson(),tilted,out reason);
+        }
+        if (n == 1) { o.PutDouble("r", args[0]); }
+        if (n >= 2) { o.PutDouble("w", args[0]); o.PutDouble("h", args[1]); }
+        if (n >= 4) { o.PutDouble("diameter", args[2]); o.PutDouble("margin", args[3]); }
+        if (slotted) {
+            o.Set("op",JsonValue.NewStr("plate")); o.PutDouble("length",args[4]);
+            return DesignPlan.ParseGrid(doc,o.ToJson(),tilted != null ? tilted : new PlateGrid(2,2,op == "slotplate" ? 1 : 2),out reason);
+        }
+        if (n == 3 || n == 5) { o.PutDouble("corner", args[n-1]); }
+        return DesignPlan.ParseChecked(doc, o.ToJson(), out reason);
+    }
+
+    static bool HasNumber(JsonValue o, string name) {
+        return o.Has(name) && o.Get(name) != null && o.Get(name).IsNumber();
+    }
+    static bool Length(double value) { return value >= 0.00001 && value <= 1000000.0; }
+    public static DesignPlan Parse(Document doc, string raw) {
+        string reason = "";
+        return DesignPlan.ParseChecked(doc, raw, out reason);
+    }
+    public static DesignPlan ParseChecked(Document doc, string raw, out string reason) {
+        return DesignPlan.ParseGrid(doc,raw,null,out reason);
+    }
+    public static DesignPlan ParseGrid(Document doc, string raw, PlateGrid grid, out string reason) {
+        reason = "Invalid plan. Check dimensions, WCS and the active layer.";
+        if (raw == null || raw.Length > 2048) { return null; }
+        JsonValue o = null;
+        try { o = JsonValue.Parse(raw); } catch (Exception) { return null; }
+        if (o == null || !o.IsObject() || !DesignPlan.HasNumber(o, "x") || !DesignPlan.HasNumber(o, "y")) { return null; }
+        string op = o.Str("op", "");
+        double x = o.Double("x", 0.0); double y = o.Double("y", 0.0);
+        if (!(Math.Abs(x) <= 100000000.0 && Math.Abs(y) <= 100000000.0)) { return null; }
+        DesignPlan plan = new DesignPlan(doc);
+        string origin = "  ·  WCS (" + Geo.Num(x) + ", " + Geo.Num(y) + ")";
+        bool singleSlot = op == "slot" || op == "vslot";
+        int axis = singleSlot ? (op == "slot" ? 1 : 2) : (grid == null ? 0 : grid.Axis);
+        double angle = grid == null ? (axis == 2 ? 90.0 : 0.0) : grid.Angle;
+        double length = 0.0;
+        if (axis != 0) {
+            if (!DesignPlan.HasNumber(o,"length") || !DesignPlan.HasNumber(o,"diameter")) { return null; }
+            length = o.Double("length",0.0); double width = o.Double("diameter",0.0);
+            if (!DesignPlan.Length(length) || !DesignPlan.Length(width) || length-width < 0.000001) {
+                reason = "Slot length must exceed width by at least 0.000001. Check both dimensions."; return null;
+            }
+        }
+        if (singleSlot && o.Count() == 5) {
+            double width = o.Double("diameter",0.0);
+            plan.Append(SlotShape.Make(new P2(x,y),length,width,axis,angle));
+            plan.Summary = SlotShape.Name(axis,angle) + " " + Geo.Num(length) + " × " + Geo.Num(width) + origin;
+        } else if (op == "circle" && o.Count() == 4 && DesignPlan.HasNumber(o, "r")) {
+            double radius = o.Double("r", 0.0);
+            if (!DesignPlan.Length(radius)) { return null; }
+            plan.Append(new CircleEnt(new P2(x, y), radius));
+            plan.Summary = I18n.T("Circle") + " R" + Geo.Num(radius) + origin;
+        } else {
+            bool plate = op == "plate" || op == "roundplate";
+            bool rounded = op == "roundrect" || op == "roundplate";
+            if (!plate && op != "rect" && op != "roundrect") { return null; }
+            int fields = (plate ? 7 : 5) + (rounded ? 1 : 0) + (plate && axis != 0 ? 1 : 0);
+            if (o.Count() != fields || !DesignPlan.HasNumber(o, "w") || !DesignPlan.HasNumber(o, "h")) { return null; }
+            double w = o.Double("w", 0.0); double h = o.Double("h", 0.0);
+            if (!DesignPlan.Length(w) || !DesignPlan.Length(h)) { return null; }
+            double corner = 0.0;
+            P2 a = new P2(x, y); P2 b = new P2(x+w, y+h);
+            if (rounded) {
+                if (!DesignPlan.HasNumber(o, "corner")) { return null; }
+                corner = o.Double("corner", 0.0);
+                if (!DesignPlan.Length(corner) || Math.Min(w,h) - 2.0*corner < 1e-6) {
+                    reason = "Check corner radius. Leave at least 0.000001 of straight edge."; return null;
+                }
+                plan.Append(PolyEnt.RoundedRect(a, b, corner));
+            } else { plan.Append(PolyEnt.Rect(a, b)); }
+            plan.Summary = I18n.T("Rectangle") + " " + Geo.Num(w) + " × " + Geo.Num(h);
+            if (rounded) { plan.Summary = plan.Summary + "  ·  R" + Geo.Num(corner); }
+            plan.Summary = plan.Summary + origin;
+            if (plate) {
+                if (!DesignPlan.HasNumber(o, "diameter") || !DesignPlan.HasNumber(o, "margin")) { return null; }
+                double dia = o.Double("diameter", 0.0); double m = o.Double("margin", 0.0);
+                if (!DesignPlan.Length(dia) || !DesignPlan.Length(m)) { return null; }
+                if (grid == null) { grid = new PlateGrid(2,2); }
+                plan.Grid = grid;
+                double dx = (w-2.0*m)/(grid.Columns-1);
+                double dy = (h-2.0*m)/(grid.Rows-1);
+                double between = grid.MinBetween(dx,dy,length,dia);
+                double tolerance = grid.Oblique() ? 1e-9 : 0.0;
+                if (between <= tolerance) {
+                    reason = axis == 0 ? "Holes touch or overlap. Reduce diameter or margin." : "Slots overlap or touch. Reduce length, width or count."; return null;
+                }
+                double web = grid.MinEdge(m,corner,length,dia);
+                if (web <= tolerance && axis != 0) { reason = "Slot touches the outline. Increase margin or reduce slot length or corner radius."; return null; }
+                if (web <= 0.0) { reason = "Hole meets the outline. Increase margin or reduce diameter or corner radius."; return null; }
+                for (int i = 1; i < grid.Cells.Count; i = i + 1) {
+                    int col = grid.Cells[i] % grid.Columns; int row = grid.Cells[i] / grid.Columns;
+                    double cx = col == grid.Columns-1 ? w-m : m+col*dx;
+                    double cy = row == grid.Rows-1 ? h-m : m+row*dy;
+                    if (axis == 0) { plan.Append(new CircleEnt(new P2(x+cx,y+cy),dia/2.0)); }
+                    else { plan.Append(SlotShape.Make(new P2(x+cx,y+cy),length,dia,axis,angle)); }
+                }
+                plan.SmallestWeb = Math.Min(web,between);
+                plan.Clearances = "  ·  " + I18n.T("Edge clearance") + " " + Geo.Num(web)
+                    + "  ·  " + I18n.T("Hole clearance") + " " + Geo.Num(between);
+                string size = axis == 0 ? "Ø" + Geo.Num(dia) : SlotShape.Name(axis,angle) + " " + Geo.Num(length) + " × " + Geo.Num(dia);
+                string holes = Convert.ToString(grid.Rows*grid.Columns) + " × " + size + "  ·  " + I18n.T("Margin") + " " + Geo.Num(m);
+                string pitch = "  ·  " + I18n.T("Pitch X/Y") + " " + Geo.Num(dx) + " / " + Geo.Num(dy);
+                plan.GridSummary = Geo.Num(w) + " × " + Geo.Num(h) + (rounded ? " R" + Geo.Num(corner) : "") + "  ·  " + holes + pitch + plan.Clearances;
+                plan.Summary = plan.Summary + "  ·  " + holes + (grid.Cells.Count > 5 ? pitch : "") + plan.Clearances;
+            }
+        }
+        if (!plan.Current(doc)) { reason = "Use WCS and a visible unlocked layer."; return null; }
+        reason = "";
+        return plan;
+    }
+}

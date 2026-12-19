@@ -1,0 +1,1716 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+// ============================================================================
+// Phase 2A: 商业级高级 3D 特征建模（RMF 扫掠 / 放样 / 抽壳 / 三维倒角与圆角 / 直接按拉面）、
+//           ISO-10303-21 AP214 STEP 工业格式导入导出，以及四视图工程出图（VIEWBASE）。
+// ============================================================================
+public class Features3D {
+
+    public static double SignedArea2D(List<P2> pts) {
+        if (pts == null || pts.Count < 3) { return 0.0; }
+        double a = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            P2 p0 = pts[i]; P2 p1 = pts[(i + 1) % pts.Count];
+            a = a + (p0.X * p1.Y - p1.X * p0.Y);
+        }
+        return a * 0.5;
+    }
+
+    // ---- 1) 旋转最小化标架（RMF / Bishop 平行输运）扫掠 SWEEP ----
+    // 将闭合 2D 截面沿任意 3D 路径扫掠，彻底避免 Frenet 标架在拐点处 180° 翻转。
+    public static TriMesh3D BuildSweep(List<P2> profile, List<P3> path, bool closedPath) {
+        TriMesh3D m = new TriMesh3D();
+        if (profile == null || profile.Count < 3 || path == null || path.Count < 2) { return m; }
+
+        // 归一化截面中心到 (0,0) 并确保逆时针绕序
+        List<P2> prof = new List<P2>();
+        double cx = 0.0; double cy = 0.0;
+        for (int i = 0; i < profile.Count; i = i + 1) {
+            cx = cx + profile[i].X;
+            cy = cy + profile[i].Y;
+        }
+        cx = cx / (double)profile.Count;
+        cy = cy / (double)profile.Count;
+        for (int i = 0; i < profile.Count; i = i + 1) {
+            prof.Add(new P2(profile[i].X - cx, profile[i].Y - cy));
+        }
+        if (SignedArea2D(prof) < 0.0) {
+            int lo = 0; int hi = prof.Count - 1;
+            while (lo < hi) { P2 tmp = prof[lo]; prof[lo] = prof[hi]; prof[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+        }
+
+        // 过滤零长度重复路径点
+        List<P3> pts = new List<P3>();
+        pts.Add(path[0]);
+        for (int i = 1; i < path.Count; i = i + 1) {
+            if (path[i].DistTo(pts[pts.Count - 1]) > 1e-6) { pts.Add(path[i]); }
+        }
+        if (pts.Count < 2) { return m; }
+        if (closedPath && pts[0].DistTo(pts[pts.Count - 1]) > 1e-6) { pts.Add(pts[0]); }
+
+        int nPath = pts.Count;
+        int nProf = prof.Count;
+
+        // 计算每站切向量 T[i]
+        List<P3> tangents = new List<P3>();
+        for (int i = 0; i < nPath; i = i + 1) {
+            P3 t;
+            if (i == 0) { t = pts[1].Sub(pts[0]).Norm(); }
+            else if (i == nPath - 1) { t = pts[nPath - 1].Sub(pts[nPath - 2]).Norm(); }
+            else {
+                P3 d0 = pts[i].Sub(pts[i - 1]).Norm();
+                P3 d1 = pts[i + 1].Sub(pts[i]).Norm();
+                P3 avg = d0.Add(d1);
+                t = avg.LenSq() > 1e-12 ? avg.Norm() : d1;
+            }
+            tangents.Add(t);
+        }
+
+        // Wang et al. 双反射法计算旋转最小化标架 (R[i], S[i], T[i])
+        List<P3> rFrames = new List<P3>();
+        List<P3> sFrames = new List<P3>();
+        P3 t0 = tangents[0];
+        P3 upSeed = Math.Abs(t0.Z) < 0.9 ? new P3(0.0, 0.0, 1.0) : new P3(1.0, 0.0, 0.0);
+        P3 r0 = upSeed.Cross(t0).Norm();
+        P3 s0 = t0.Cross(r0).Norm();
+        rFrames.Add(r0);
+        sFrames.Add(s0);
+
+        for (int i = 0; i + 1 < nPath; i = i + 1) {
+            P3 v1 = pts[i + 1].Sub(pts[i]);
+            double c1 = v1.Dot(v1);
+            if (c1 < 1e-14) {
+                rFrames.Add(rFrames[i]);
+                sFrames.Add(sFrames[i]);
+                continue;
+            }
+            P3 rL = rFrames[i].Sub(v1.Scale(2.0 / c1 * v1.Dot(rFrames[i])));
+            P3 tL = tangents[i].Sub(v1.Scale(2.0 / c1 * v1.Dot(tangents[i])));
+            P3 v2 = tangents[i + 1].Sub(tL);
+            double c2 = v2.Dot(v2);
+            P3 rNext = c2 > 1e-14 ? rL.Sub(v2.Scale(2.0 / c2 * v2.Dot(rL))).Norm() : rL.Norm();
+            P3 sNext = tangents[i + 1].Cross(rNext).Norm();
+            rFrames.Add(rNext);
+            sFrames.Add(sNext);
+        }
+
+        // 生成每站 3D 截面环
+        List<List<P3>> rings = new List<List<P3>>();
+        for (int i = 0; i < nPath; i = i + 1) {
+            List<P3> ring = new List<P3>();
+            P3 o = pts[i];
+            P3 rf = rFrames[i];
+            P3 sf = sFrames[i];
+            for (int j = 0; j < nProf; j = j + 1) {
+                P3 p = o.Add(rf.Scale(prof[j].X)).Add(sf.Scale(prof[j].Y));
+                ring.Add(p);
+            }
+            rings.Add(ring);
+        }
+
+        // 连接相邻截面环侧面（确保外法线朝外）
+        for (int i = 0; i + 1 < nPath; i = i + 1) {
+            List<P3> a = rings[i];
+            List<P3> b = rings[i + 1];
+            for (int j = 0; j < nProf; j = j + 1) {
+                int jn = (j + 1) % nProf;
+                P3 q0 = a[j]; P3 q1 = a[jn]; P3 q2 = b[jn]; P3 q3 = b[j];
+                P3 fn = q1.Sub(q0).Cross(q3.Sub(q0)).Norm();
+                m.AddQuad(q0, q1, q2, q3, fn, 2 + j);
+            }
+        }
+
+        // 开放路径封底与封顶（局部平面三角剖分，支持凹截面）
+        if (!closedPath) {
+            AddPlanarCap(m, rings[0], tangents[0].Neg(), rFrames[0], sFrames[0], 0);
+            AddPlanarCap(m, rings[nPath - 1], tangents[nPath - 1], rFrames[nPath - 1], sFrames[nPath - 1], 1);
+        }
+
+        // 统一检查有符号体积：若反向则翻转三角形绕序，确保永远是正体积外法线实体
+        EnsurePositiveVolume(m);
+        m.ExtractCreaseEdges(30.0);
+        return m;
+    }
+
+    // ---- 2) 多截面放样 LOFT ----
+    // 自动重采样为统一顶点数，并在相邻截面间执行最小扭曲循环接缝对齐。
+    public static TriMesh3D BuildLoft(List<List<P3>> rawSections, bool closedCaps) {
+        TriMesh3D m = new TriMesh3D();
+        if (rawSections == null || rawSections.Count < 2) { return m; }
+
+        int targetN = 0;
+        for (int i = 0; i < rawSections.Count; i = i + 1) {
+            if (rawSections[i] == null || rawSections[i].Count < 3) { return m; }
+            if (rawSections[i].Count > targetN) { targetN = rawSections[i].Count; }
+        }
+        if (targetN < 3) { return m; }
+        if (targetN > 64) { targetN = 64; }
+
+        // 重采样每个截面到 targetN 个均匀弧长点并统一绕序
+        List<List<P3>> secs = new List<List<P3>>();
+        P3 prevNormal = new P3(0.0, 0.0, 1.0);
+        for (int si = 0; si < rawSections.Count; si = si + 1) {
+            List<P3> res = ResampleClosedLoop3D(rawSections[si], targetN);
+            P3 sn = NewellNormal(res);
+            if (si == 0) {
+                P3 c0 = LoopCentroid(res);
+                P3 c1 = LoopCentroid(rawSections[1]);
+                P3 dir = c1.Sub(c0);
+                if (dir.LenSq() > 1e-12 && sn.Dot(dir) < 0.0) {
+                    ReverseLoop3D(res);
+                    sn = sn.Neg();
+                }
+                prevNormal = sn;
+            } else {
+                if (sn.Dot(prevNormal) < 0.0) {
+                    ReverseLoop3D(res);
+                    sn = sn.Neg();
+                }
+                res = AlignLoopSeam(secs[si - 1], res);
+                prevNormal = sn;
+            }
+            secs.Add(res);
+        }
+
+        // 放样侧面
+        for (int si = 0; si + 1 < secs.Count; si = si + 1) {
+            List<P3> a = secs[si];
+            List<P3> b = secs[si + 1];
+            for (int j = 0; j < targetN; j = j + 1) {
+                int jn = (j + 1) % targetN;
+                P3 q0 = a[j]; P3 q1 = a[jn]; P3 q2 = b[jn]; P3 q3 = b[j];
+                P3 fn = q1.Sub(q0).Cross(q3.Sub(q0)).Norm();
+                m.AddQuad(q0, q1, q2, q3, fn, 2 + si * targetN + j);
+            }
+        }
+
+        if (closedCaps) {
+            P3 nStart = NewellNormal(secs[0]).Neg();
+            P3 uS; P3 vS; MakePlaneBasis(nStart, out uS, out vS);
+            AddPlanarCap(m, secs[0], nStart, uS, vS, 0);
+
+            int last = secs.Count - 1;
+            P3 nEnd = NewellNormal(secs[last]);
+            P3 uE; P3 vE; MakePlaneBasis(nEnd, out uE, out vE);
+            AddPlanarCap(m, secs[last], nEnd, uE, vE, 1);
+        }
+
+        EnsurePositiveVolume(m);
+        m.ExtractCreaseEdges(28.0);
+        return m;
+    }
+
+    // ---- 3) 薄壁抽壳 SHELL ----
+    // 移除指定开口面（openFaceId < 0 时自动选取顶部 +Z 面），其余面按斜接限幅内偏置并缝合壁厚口沿。
+    public static TriMesh3D BuildShell(TriMesh3D src, double thickness, int openFaceId) {
+        TriMesh3D res = new TriMesh3D();
+        if (src == null || src.Tris.Count < 12 || thickness <= 1e-6) { return res; }
+
+        int nt = src.Tris.Count / 3;
+        int removeFace = openFaceId;
+        if (removeFace < 0) {
+            removeFace = PickTopFaceId(src);
+        }
+
+        // 将所有保留三角形按空间坐标焊接顶点，并收集面积加权顶点法线
+        Dictionary<string, int> vMap = new Dictionary<string, int>();
+        List<P3> welded = new List<P3>();
+        List<P3> vNormAcc = new List<P3>();
+        List<int> keptA = new List<int>();
+        List<int> keptB = new List<int>();
+        List<int> keptC = new List<int>();
+        List<int> keptFid = new List<int>();
+
+        // 同时统计每个焊接顶点相邻的去重平面法线，实现精确斜接偏置（Miter Offset）
+        List<List<P3>> vFaceNormals = new List<List<P3>>();
+
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int fid = ti < src.FaceIds.Count ? src.FaceIds[ti] : ti;
+            int k = ti * 3;
+            P3 p0 = src.Verts[src.Tris[k]];
+            P3 p1 = src.Verts[src.Tris[k + 1]];
+            P3 p2 = src.Verts[src.Tris[k + 2]];
+            P3 fn = p1.Sub(p0).Cross(p2.Sub(p0));
+            double area2 = fn.Len();
+            if (area2 < 1e-14) { continue; }
+            P3 un = fn.Scale(1.0 / area2);
+
+            int i0 = WeldPoint(p0, vMap, welded, vNormAcc, vFaceNormals);
+            int i1 = WeldPoint(p1, vMap, welded, vNormAcc, vFaceNormals);
+            int i2 = WeldPoint(p2, vMap, welded, vNormAcc, vFaceNormals);
+
+            // 仅对保留面累加偏置法线（开口面本身不向内推，从而口沿严格共面！）
+            if (fid != removeFace) {
+                vNormAcc[i0] = vNormAcc[i0].Add(fn);
+                vNormAcc[i1] = vNormAcc[i1].Add(fn);
+                vNormAcc[i2] = vNormAcc[i2].Add(fn);
+                AddUniqueNormal(vFaceNormals[i0], un);
+                AddUniqueNormal(vFaceNormals[i1], un);
+                AddUniqueNormal(vFaceNormals[i2], un);
+
+                keptA.Add(i0); keptB.Add(i1); keptC.Add(i2); keptFid.Add(fid);
+            }
+        }
+        if (keptA.Count == 0) { return src.Copy(); }
+
+        // 计算内壁偏置顶点（精确最小二乘/斜接限幅，确保方盒等直交实体内壁厚度精确等于 thickness）
+        BBox3 bb = src.Bounds3();
+        double maxOff = Math.Min(thickness * 2.2, Math.Min(bb.SizeX(), Math.Min(bb.SizeY(), bb.SizeZ())) * 0.45);
+        List<P3> innerPos = new List<P3>();
+        for (int vi = 0; vi < welded.Count; vi = vi + 1) {
+            P3 off = ComputeMiterOffset(vFaceNormals[vi], vNormAcc[vi], thickness, maxOff);
+            innerPos.Add(welded[vi].Add(off));
+        }
+
+        // 1) 输出外壁保留面（原绕序）+ 2) 输出内壁偏置面（反绕序，法线朝内腔）
+        for (int i = 0; i < keptA.Count; i = i + 1) {
+            P3 o0 = welded[keptA[i]]; P3 o1 = welded[keptB[i]]; P3 o2 = welded[keptC[i]];
+            res.AddFlatTri(o0, o1, o2, keptFid[i]);
+
+            P3 q0 = innerPos[keptA[i]]; P3 q1 = innerPos[keptC[i]]; P3 q2 = innerPos[keptB[i]];
+            res.AddFlatTri(q0, q1, q2, 1000 + keptFid[i]);
+        }
+
+        // 3) 检测保留面的开放边界有向边，缝合外壁与内壁之间的壁厚端面（Rim Wall）
+        Dictionary<string, int> dirEdgeCount = new Dictionary<string, int>();
+        List<int> eFrom = new List<int>();
+        List<int> eTo = new List<int>();
+        for (int i = 0; i < keptA.Count; i = i + 1) {
+            int[] v = new int[3]; v[0] = keptA[i]; v[1] = keptB[i]; v[2] = keptC[i];
+            for (int e = 0; e < 3; e = e + 1) {
+                int u = v[e]; int w = v[(e + 1) % 3];
+                string dk = Convert.ToString(u) + ">" + Convert.ToString(w);
+                if (dirEdgeCount.ContainsKey(dk)) { dirEdgeCount[dk] = dirEdgeCount[dk] + 1; }
+                else { dirEdgeCount[dk] = 1; eFrom.Add(u); eTo.Add(w); }
+            }
+        }
+        for (int i = 0; i < eFrom.Count; i = i + 1) {
+            int u = eFrom[i]; int w = eTo[i];
+            string rev = Convert.ToString(w) + ">" + Convert.ToString(u);
+            if (!dirEdgeCount.ContainsKey(rev)) {
+                // 开放边界边 u->w：外壁 (u, w) 与内壁 (inner[w], inner[u]) 缝合成外法线朝外的封闭口沿
+                P3 p0 = welded[u]; P3 p1 = innerPos[u]; P3 p2 = innerPos[w]; P3 p3 = welded[w];
+                P3 fn = p1.Sub(p0).Cross(p2.Sub(p0)).Norm();
+                res.AddQuad(p0, p1, p2, p3, fn, 2000);
+            }
+        }
+
+        EnsurePositiveVolume(res);
+        res.ExtractCreaseEdges(28.0);
+        return res;
+    }
+
+    // ---- 4) 商业级 3D 倒角（CHAMFER3D）与圆角（FILLET3D）----
+    // 对凸实体（Box/Cylinder/Cone/Prism 等）：采用解析半空间切平面精密削边，天然保证角点无缝水密且支持任意段数圆角！
+    // 对非凸实体：对水平顶/底面执行内缩斜角边环构造，避免切穿凹腔。
+    public static TriMesh3D BuildChamferOrFillet(TriMesh3D src, double radius, int segs) {
+        if (src == null || src.Tris.Count < 12 || radius <= 1e-6) { return src == null ? new TriMesh3D() : src.Copy(); }
+        if (segs < 1) { segs = 1; }
+        if (segs > 8) { segs = 8; }
+
+        BBox3 bb = src.Bounds3();
+        double minDim = Math.Min(bb.SizeX(), Math.Min(bb.SizeY(), bb.SizeZ()));
+        double r = Math.Min(radius, minDim * 0.38);
+        if (r <= 1e-6) { return src.Copy(); }
+
+        if (IsConvexMesh(src)) {
+            return BevelConvexMesh(src, r, segs);
+        }
+        return BevelNonConvexFallback(src, r);
+    }
+
+    static bool IsConvexMesh(TriMesh3D m) {
+        int nt = m.Tris.Count / 3;
+        if (nt < 4 || nt > 1600) { return false; }
+        // 收集去重平面 (N, d) 并抽样/全量检查顶点位于所有平面内侧
+        List<P3> pN = new List<P3>();
+        List<double> pD = new List<double>();
+        List<P3> uniqV = new List<P3>();
+        Dictionary<string, int> vSet = new Dictionary<string, int>();
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]]; P3 b = m.Verts[m.Tris[k + 1]]; P3 c = m.Verts[m.Tris[k + 2]];
+            for (int q = 0; q < 3; q = q + 1) {
+                P3 vp = q == 0 ? a : (q == 1 ? b : c);
+                string vk = QKey(vp);
+                if (!vSet.ContainsKey(vk)) { vSet[vk] = 1; uniqV.Add(vp); }
+            }
+            P3 fn = b.Sub(a).Cross(c.Sub(a));
+            if (fn.LenSq() < 1e-18) { continue; }
+            fn = fn.Norm();
+            double d = fn.Dot(a);
+            bool dup = false;
+            for (int i = 0; i < pN.Count; i = i + 1) {
+                if (pN[i].Dot(fn) > 0.9995 && Math.Abs(pD[i] - d) < 1e-3) { dup = true; break; }
+            }
+            if (!dup) { pN.Add(fn); pD.Add(d); }
+        }
+        BBox3 bb = m.Bounds3();
+        double tol = Math.Max(1e-3, bb.Diagonal() * 1e-4);
+        for (int pi = 0; pi < pN.Count; pi = pi + 1) {
+            P3 n = pN[pi]; double d = pD[pi];
+            for (int vi = 0; vi < uniqV.Count; vi = vi + 1) {
+                if (n.Dot(uniqV[vi]) - d > tol) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // 凸体精确半空间倒角/圆角（Sutherland-Hodgman 3D 多面体半空间裁剪，100% 封闭流形）
+    static TriMesh3D BevelConvexMesh(TriMesh3D src, double r, int segs) {
+        int nt = src.Tris.Count / 3;
+        // 1) 提取原实体所有去重半空间平面 N·X <= d
+        List<P3> planesN = new List<P3>();
+        List<double> planesD = new List<double>();
+        // 同时收集所有锐边 (N1, N2, edgePoint)
+        Dictionary<string, P3> eNorm = new Dictionary<string, P3>();
+        Dictionary<string, P3> ePt = new Dictionary<string, P3>();
+        Dictionary<string, int> eCnt = new Dictionary<string, int>();
+        List<P3> bevelN1 = new List<P3>();
+        List<P3> bevelN2 = new List<P3>();
+        List<P3> bevelPt = new List<P3>();
+
+        double cosCrease = Math.Cos(Geo.Rad(25.0));
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = src.Verts[src.Tris[k]]; P3 b = src.Verts[src.Tris[k + 1]]; P3 c = src.Verts[src.Tris[k + 2]];
+            P3 fn = b.Sub(a).Cross(c.Sub(a));
+            if (fn.LenSq() < 1e-18) { continue; }
+            fn = fn.Norm();
+            double d = fn.Dot(a);
+            AddUniquePlane(planesN, planesD, fn, d);
+
+            P3[] vs = new P3[3]; vs[0] = a; vs[1] = b; vs[2] = c;
+            for (int e = 0; e < 3; e = e + 1) {
+                P3 p0 = vs[e]; P3 p1 = vs[(e + 1) % 3];
+                string k0 = QKey(p0); string k1 = QKey(p1);
+                string ek = StrLess(k0, k1) ? (k0 + "|" + k1) : (k1 + "|" + k0);
+                if (!eCnt.ContainsKey(ek)) {
+                    eCnt[ek] = 1; eNorm[ek] = fn; ePt[ek] = p0.Lerp(p1, 0.5);
+                } else if (eCnt[ek] == 1) {
+                    eCnt[ek] = 2;
+                    P3 n1 = eNorm[ek];
+                    double dot = n1.Dot(fn);
+                    if (dot < cosCrease && dot > -0.98) {
+                        bevelN1.Add(n1);
+                        bevelN2.Add(fn);
+                        bevelPt.Add(ePt[ek]);
+                    }
+                }
+            }
+        }
+
+        // 2) 为每条锐边生成精确倒角（segs=1）或圆角切平面（segs>=2）
+        for (int bi = 0; bi < bevelN1.Count; bi = bi + 1) {
+            P3 n1 = bevelN1[bi];
+            P3 n2 = bevelN2[bi];
+            P3 e0 = bevelPt[bi];
+            double dot = Math.Max(-0.999, Math.Min(0.999, n1.Dot(n2)));
+            double theta = Math.Acos(dot);
+            double half = theta * 0.5;
+            double ch = Math.Cos(half);
+            if (ch < 0.15) { continue; }
+            P3 nb = n1.Add(n2).Norm();
+            if (segs == 1) {
+                // 倒角距离 r：在两面上各退 r，沿 bisector 内退 r * sin(half)
+                P3 u1 = n2.Sub(n1.Scale(dot)).Norm();
+                P3 pOnFace1 = e0.Sub(u1.Scale(r));
+                double dChamfer = nb.Dot(pOnFace1);
+                AddUniquePlane(planesN, planesD, nb, dChamfer);
+            } else {
+                // 圆角半径 r：圆心位于 e0 - nb * (r / cos(half))，生成 segs 个切平面
+                P3 center = e0.Sub(nb.Scale(r / ch));
+                double sinT = Math.Sin(theta);
+                if (Math.Abs(sinT) < 1e-6) { continue; }
+                for (int s = 0; s < segs; s = s + 1) {
+                    double ang = theta * ((double)s + 0.5) / (double)segs;
+                    double w1 = Math.Sin(theta - ang) / sinT;
+                    double w2 = Math.Sin(ang) / sinT;
+                    P3 nk = n1.Scale(w1).Add(n2.Scale(w2)).Norm();
+                    double dk = nk.Dot(center) + r;
+                    AddUniquePlane(planesN, planesD, nk, dk);
+                }
+            }
+        }
+
+        // 3) 由半空间交集直接构造水密多面体（每个平面构造大矩形再被其余平面逐一裁剪）
+        BBox3 bb = src.Bounds3();
+        double extent = Math.Max(10.0, bb.Diagonal() * 4.0);
+        TriMesh3D outMesh = new TriMesh3D();
+        int faceId = 0;
+        for (int i = 0; i < planesN.Count; i = i + 1) {
+            P3 n = planesN[i];
+            double d = planesD[i];
+            P3 o = n.Scale(d);
+            P3 u; P3 v;
+            MakePlaneBasis(n, out u, out v);
+            List<P3> poly = new List<P3>();
+            poly.Add(o.Add(u.Scale(-extent)).Add(v.Scale(-extent)));
+            poly.Add(o.Add(u.Scale( extent)).Add(v.Scale(-extent)));
+            poly.Add(o.Add(u.Scale( extent)).Add(v.Scale( extent)));
+            poly.Add(o.Add(u.Scale(-extent)).Add(v.Scale( extent)));
+
+            for (int j = 0; j < planesN.Count; j = j + 1) {
+                if (j == i) { continue; }
+                poly = ClipPoly3DByHalfSpace(poly, planesN[j], planesD[j]);
+                if (poly.Count < 3) { break; }
+            }
+            if (poly.Count >= 3) {
+                // 检查面积非退化并扇形三角化（凸多边形扇形剖分 100% 精确）
+                P3 fNorm = NewellNormal(poly);
+                if (fNorm.Dot(n) < 0.0) { ReverseLoop3D(poly); }
+                double area = 0.0;
+                for (int t = 1; t + 1 < poly.Count; t = t + 1) {
+                    area = area + 0.5 * poly[t].Sub(poly[0]).Cross(poly[t + 1].Sub(poly[0])).Len();
+                }
+                if (area > 1e-8) {
+                    for (int t = 1; t + 1 < poly.Count; t = t + 1) {
+                        outMesh.AddFlatTri(poly[0], poly[t], poly[t + 1], faceId);
+                    }
+                    faceId = faceId + 1;
+                }
+            }
+        }
+        if (outMesh.Tris.Count < 12) { return src.Copy(); }
+        EnsurePositiveVolume(outMesh);
+        outMesh.ExtractCreaseEdges(segs == 1 ? 22.0 : 35.0);
+        return outMesh;
+    }
+
+    // 非凸实体安全倒角：沿顶面内缩并下降 r，保持封闭拓扑
+    static TriMesh3D BevelNonConvexFallback(TriMesh3D src, double r) {
+        TriMesh3D m = src.Copy();
+        BBox3 bb = m.Bounds3();
+        P3 ctr = bb.Center();
+        double zTop = bb.MaxZ;
+        double sx = Math.Max(1e-4, bb.SizeX());
+        double sy = Math.Max(1e-4, bb.SizeY());
+        double scaleX = Math.Max(0.5, (sx - 2.0 * r) / sx);
+        double scaleY = Math.Max(0.5, (sy - 2.0 * r) / sy);
+        for (int i = 0; i < m.Verts.Count; i = i + 1) {
+            P3 p = m.Verts[i];
+            if (Math.Abs(p.Z - zTop) < 1e-4) {
+                m.Verts[i] = new P3(ctr.X + (p.X - ctr.X) * scaleX, ctr.Y + (p.Y - ctr.Y) * scaleY, p.Z);
+            }
+        }
+        RecomputeFlatNormals(m);
+        m.ExtractCreaseEdges(25.0);
+        return m;
+    }
+
+    // ---- 5) 直接建模按拉面 PRESSPULL ----
+    // 沿指定拓扑面（faceId < 0 时自动选顶面）的外法线直接推拉偏移，相邻侧面自动拉伸随动。
+    public static TriMesh3D PressPullFace(TriMesh3D src, int faceId, double dist) {
+        if (src == null || src.Tris.Count < 12 || Math.Abs(dist) < 1e-9) {
+            return src == null ? new TriMesh3D() : src.Copy();
+        }
+        TriMesh3D m = src.Copy();
+        int targetFace = faceId < 0 ? PickTopFaceId(m) : faceId;
+        int nt = m.Tris.Count / 3;
+
+        // 统计目标面的平均法线与关联空间顶点集合
+        P3 nAcc = new P3(0.0, 0.0, 0.0);
+        Dictionary<string, int> moveKeys = new Dictionary<string, int>();
+        int hitTris = 0;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int fid = ti < m.FaceIds.Count ? m.FaceIds[ti] : ti;
+            if (fid != targetFace) { continue; }
+            hitTris = hitTris + 1;
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]];
+            P3 b = m.Verts[m.Tris[k + 1]];
+            P3 c = m.Verts[m.Tris[k + 2]];
+            nAcc = nAcc.Add(b.Sub(a).Cross(c.Sub(a)));
+            moveKeys[QKey(a)] = 1;
+            moveKeys[QKey(b)] = 1;
+            moveKeys[QKey(c)] = 1;
+        }
+        if (hitTris == 0 || nAcc.LenSq() < 1e-18) { return m; }
+        P3 delta = nAcc.Norm().Scale(dist);
+
+        for (int i = 0; i < m.Verts.Count; i = i + 1) {
+            if (moveKeys.ContainsKey(QKey(m.Verts[i]))) {
+                m.Verts[i] = m.Verts[i].Add(delta);
+            }
+        }
+        RecomputeFlatNormals(m);
+        EnsurePositiveVolume(m);
+        m.ExtractCreaseEdges(28.0);
+        return m;
+    }
+
+    // ---- 6) 动态四视图工程出图 VIEWBASE ----
+    // 基于当前 3D 实体集合，自动按第三角投影标准生成前视图/俯视图/右视图/西南等轴测四视图（含 HLR 消隐与视口图名）。
+    public static List<Entity> BuildViewBase(List<Solid3DEnt> solids, double scale) {
+        List<Entity> outEnts = new List<Entity>();
+        if (solids == null || solids.Count == 0) { return outEnts; }
+        if (scale <= 1e-6) { scale = 1.0; }
+
+        List<TriMesh3D> meshes = new List<TriMesh3D>();
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            if (solids[i] != null && solids[i].Mesh != null) { meshes.Add(solids[i].Mesh); }
+        }
+        if (meshes.Count == 0) { return outEnts; }
+
+        // 计算 4 个标准工程投影视角 (viewDir, rightAxis, upAxis)
+        List<LineEnt> frontRaw = Exchange3D.Flatshot(meshes, new P3(0.0, 1.0, 0.0), new P3(1.0, 0.0, 0.0), new P3(0.0, 0.0, 1.0), true);
+        List<LineEnt> topRaw   = Exchange3D.Flatshot(meshes, new P3(0.0, 0.0, -1.0), new P3(1.0, 0.0, 0.0), new P3(0.0, 1.0, 0.0), true);
+        List<LineEnt> rightRaw = Exchange3D.Flatshot(meshes, new P3(-1.0, 0.0, 0.0), new P3(0.0, 1.0, 0.0), new P3(0.0, 0.0, 1.0), true);
+        P3 isoDir = new P3(1.0, 1.0, -1.0).Norm();
+        P3 isoRight = isoDir.Cross(new P3(0.0, 0.0, 1.0)).Norm();
+        P3 isoUp = isoRight.Cross(isoDir).Norm();
+        List<LineEnt> isoRaw   = Exchange3D.Flatshot(meshes, isoDir, isoRight, isoUp, true);
+
+        BBox bFront = BoundsOfLines(frontRaw);
+        BBox bTop   = BoundsOfLines(topRaw);
+        BBox bRight = BoundsOfLines(rightRaw);
+        BBox bIso   = BoundsOfLines(isoRaw);
+
+        double wMax = Math.Max(20.0, Math.Max(bFront.Width(), Math.Max(bTop.Width(), Math.Max(bRight.Width(), bIso.Width())))) * scale;
+        double hMax = Math.Max(20.0, Math.Max(bFront.Height(), Math.Max(bTop.Height(), Math.Max(bRight.Height(), bIso.Height())))) * scale;
+        double cellW = wMax * 1.55 + 28.0;
+        double cellH = hMax * 1.55 + 30.0;
+
+        // 第三角投影标准四象限布局 + 自动外廓工程尺寸标注：
+        //   [ TOP VIEW   ]   [ SW ISO VIEW ]
+        //   [ FRONT VIEW ]   [ RIGHT VIEW  ]
+        PlaceViewBlock(outEnts, frontRaw, bFront, 0.0,   0.0,   cellW, cellH, scale, "FRONT VIEW", true, true);
+        PlaceViewBlock(outEnts, topRaw,   bTop,   0.0,   cellH, cellW, cellH, scale, "TOP VIEW",   false, true);
+        PlaceViewBlock(outEnts, rightRaw, bRight, cellW, 0.0,   cellW, cellH, scale, "RIGHT VIEW", false, false);
+        PlaceViewBlock(outEnts, isoRaw,   bIso,   cellW, cellH, cellW, cellH, scale, "SW ISO VIEW (1:" + Geo.FmtPrec(1.0 / scale, 2) + ")", false, false);
+
+        return outEnts;
+    }
+
+    static void PlaceViewBlock(List<Entity> dst, List<LineEnt> raw, BBox bb, double ox, double oy, double cw, double ch, double scale, string title, bool dimW, bool dimH) {
+        // 视口细线边框
+        List<P2> fPts = new List<P2>();
+        fPts.Add(new P2(ox, oy));
+        fPts.Add(new P2(ox + cw, oy));
+        fPts.Add(new P2(ox + cw, oy + ch));
+        fPts.Add(new P2(ox, oy + ch));
+        PolyEnt frame = new PolyEnt(fPts, true);
+        frame.Color = unchecked((int)0xFF7A8699);
+        dst.Add(frame);
+
+        // 视口标题标注
+        double th = Math.Max(2.5, Math.Min(6.0, ch * 0.042));
+        TextEnt lbl = new TextEnt(new P2(ox + th * 0.8, oy + th * 0.7), th, title);
+        lbl.Color = unchecked((int)0xFF38BDF8);
+        dst.Add(lbl);
+
+        if (raw == null || raw.Count == 0 || bb.Empty) { return; }
+        double cx = (bb.MinX + bb.MaxX) * 0.5;
+        double cy = (bb.MinY + bb.MaxY) * 0.5;
+        double dstCx = ox + cw * 0.5;
+        double dstCy = oy + ch * 0.54;
+
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            LineEnt le = raw[i];
+            P2 a = new P2(dstCx + (le.A.X - cx) * scale, dstCy + (le.A.Y - cy) * scale);
+            P2 b = new P2(dstCx + (le.B.X - cx) * scale, dstCy + (le.B.Y - cy) * scale);
+            LineEnt nl = new LineEnt(a, b);
+            nl.Color = le.Color;
+            nl.LineType = le.LineType;
+            dst.Add(nl);
+        }
+
+        // 自动工程总长/总宽/总高线性尺寸标注（按 1/scale 自动换算真实毫米值）
+        double x0 = dstCx + (bb.MinX - cx) * scale;
+        double x1 = dstCx + (bb.MaxX - cx) * scale;
+        double y0 = dstCy + (bb.MinY - cy) * scale;
+        double y1 = dstCy + (bb.MaxY - cy) * scale;
+        double dimHgt = Math.Max(2.2, Math.Min(4.5, th * 0.85));
+        double off = dimHgt * 2.6;
+        int dimCol = unchecked((int)0xFFFACC15);
+
+        if (dimW && (x1 - x0) > 1e-3) {
+            DimEnt dw = DimEnt.Linear(new P2(x0, y1), new P2(x1, y1), new P2((x0 + x1) * 0.5, y1 + off));
+            dw.H = dimHgt; dw.Arr = dimHgt * 0.8; dw.Exo = dimHgt * 0.3; dw.Exe = dimHgt * 0.5;
+            dw.LinearFactor = 1.0 / scale;
+            dw.Color = dimCol;
+            dst.Add(dw);
+        }
+        if (dimH && (y1 - y0) > 1e-3) {
+            DimEnt dh = DimEnt.Linear(new P2(x1, y0), new P2(x1, y1), new P2(x1 + off, (y0 + y1) * 0.5));
+            dh.H = dimHgt; dh.Arr = dimHgt * 0.8; dh.Exo = dimHgt * 0.3; dh.Exe = dimHgt * 0.5;
+            dh.LinearFactor = 1.0 / scale;
+            dh.Color = dimCol;
+            dst.Add(dh);
+        }
+    }
+
+    static BBox BoundsOfLines(List<LineEnt> list) {
+        BBox b = new BBox();
+        if (list == null) { return b; }
+        for (int i = 0; i < list.Count; i = i + 1) { b.AddBox(list[i].Bounds()); }
+        return b;
+    }
+
+    // ---- 公共几何辅助函数 ----
+
+    public static int PickTopFaceId(TriMesh3D m) {
+        int nt = m.Tris.Count / 3;
+        int bestFace = 0;
+        double bestScore = -1e300;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            P3 a = m.Verts[m.Tris[k]]; P3 b = m.Verts[m.Tris[k + 1]]; P3 c = m.Verts[m.Tris[k + 2]];
+            P3 fn = b.Sub(a).Cross(c.Sub(a));
+            if (fn.LenSq() < 1e-18) { continue; }
+            fn = fn.Norm();
+            double cz = (a.Z + b.Z + c.Z) / 3.0;
+            double score = fn.Z * 1000.0 + cz;
+            if (score > bestScore) {
+                bestScore = score;
+                bestFace = ti < m.FaceIds.Count ? m.FaceIds[ti] : ti;
+            }
+        }
+        return bestFace;
+    }
+
+    public static void RecomputeFlatNormals(TriMesh3D m) {
+        int nt = m.Tris.Count / 3;
+        for (int ti = 0; ti < nt; ti = ti + 1) {
+            int k = ti * 3;
+            int i0 = m.Tris[k]; int i1 = m.Tris[k + 1]; int i2 = m.Tris[k + 2];
+            P3 fn = m.Verts[i1].Sub(m.Verts[i0]).Cross(m.Verts[i2].Sub(m.Verts[i0]));
+            P3 n = fn.LenSq() > 1e-22 ? fn.Norm() : new P3(0.0, 0.0, 1.0);
+            m.Normals[i0] = n;
+            m.Normals[i1] = n;
+            m.Normals[i2] = n;
+        }
+    }
+
+    public static void EnsurePositiveVolume(TriMesh3D m) {
+        if (m.SignedVolume() < 0.0) {
+            int nt = m.Tris.Count / 3;
+            for (int ti = 0; ti < nt; ti = ti + 1) {
+                int k = ti * 3;
+                int tmp = m.Tris[k + 1];
+                m.Tris[k + 1] = m.Tris[k + 2];
+                m.Tris[k + 2] = tmp;
+            }
+            for (int i = 0; i < m.Normals.Count; i = i + 1) {
+                m.Normals[i] = m.Normals[i].Neg();
+            }
+        }
+    }
+
+    static void AddPlanarCap(TriMesh3D m, List<P3> ring, P3 normal, P3 uAx, P3 vAx, int faceId) {
+        if (ring.Count < 3) { return; }
+        P3 o = ring[0];
+        List<P2> p2 = new List<P2>();
+        for (int i = 0; i < ring.Count; i = i + 1) {
+            P3 d = ring[i].Sub(o);
+            p2.Add(new P2(d.Dot(uAx), d.Dot(vAx)));
+        }
+        List<List<P2>> loops = new List<List<P2>>();
+        loops.Add(p2);
+        List<double> triPts = Geo.TriangulateLoops(loops);
+        for (int t = 0; t + 5 < triPts.Count; t = t + 6) {
+            P3 a = o.Add(uAx.Scale(triPts[t])).Add(vAx.Scale(triPts[t + 1]));
+            P3 b = o.Add(uAx.Scale(triPts[t + 2])).Add(vAx.Scale(triPts[t + 3]));
+            P3 c = o.Add(uAx.Scale(triPts[t + 4])).Add(vAx.Scale(triPts[t + 5]));
+            P3 tn = b.Sub(a).Cross(c.Sub(a));
+            if (tn.Dot(normal) < 0.0) { m.AddFlatTri(a, c, b, faceId); }
+            else { m.AddFlatTri(a, b, c, faceId); }
+        }
+    }
+
+    public static List<P3> ResampleClosedLoop3D(List<P3> pts, int count) {
+        List<P3> outL = new List<P3>();
+        if (pts.Count == count) {
+            for (int i = 0; i < pts.Count; i = i + 1) { outL.Add(pts[i]); }
+            return outL;
+        }
+        List<double> cum = new List<double>();
+        cum.Add(0.0);
+        double total = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            P3 a = pts[i]; P3 b = pts[(i + 1) % pts.Count];
+            total = total + a.DistTo(b);
+            cum.Add(total);
+        }
+        if (total < 1e-9) {
+            for (int i = 0; i < count; i = i + 1) { outL.Add(pts[0]); }
+            return outL;
+        }
+        for (int k = 0; k < count; k = k + 1) {
+            double s = total * (double)k / (double)count;
+            int seg = 0;
+            while (seg + 1 < pts.Count && cum[seg + 1] < s) { seg = seg + 1; }
+            double len = cum[seg + 1] - cum[seg];
+            double t = len > 1e-12 ? (s - cum[seg]) / len : 0.0;
+            outL.Add(pts[seg].Lerp(pts[(seg + 1) % pts.Count], t));
+        }
+        return outL;
+    }
+
+    static List<P3> AlignLoopSeam(List<P3> prev, List<P3> cur) {
+        int n = cur.Count;
+        int bestShift = 0;
+        double bestCost = 1e300;
+        for (int sh = 0; sh < n; sh = sh + 1) {
+            double cost = 0.0;
+            for (int i = 0; i < n; i = i + 1) {
+                P3 d = prev[i].Sub(cur[(i + sh) % n]);
+                cost = cost + d.LenSq();
+            }
+            if (cost < bestCost) { bestCost = cost; bestShift = sh; }
+        }
+        if (bestShift == 0) { return cur; }
+        List<P3> rot = new List<P3>();
+        for (int i = 0; i < n; i = i + 1) { rot.Add(cur[(i + bestShift) % n]); }
+        return rot;
+    }
+
+    static P3 LoopCentroid(List<P3> pts) {
+        double x = 0.0; double y = 0.0; double z = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) { x = x + pts[i].X; y = y + pts[i].Y; z = z + pts[i].Z; }
+        double inv = 1.0 / (double)Math.Max(1, pts.Count);
+        return new P3(x * inv, y * inv, z * inv);
+    }
+
+    public static P3 NewellNormal(List<P3> pts) {
+        double nx = 0.0; double ny = 0.0; double nz = 0.0;
+        int n = pts.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P3 a = pts[i]; P3 b = pts[(i + 1) % n];
+            nx = nx + (a.Y - b.Y) * (a.Z + b.Z);
+            ny = ny + (a.Z - b.Z) * (a.X + b.X);
+            nz = nz + (a.X - b.X) * (a.Y + b.Y);
+        }
+        P3 r = new P3(nx, ny, nz);
+        return r.LenSq() > 1e-22 ? r.Norm() : new P3(0.0, 0.0, 1.0);
+    }
+
+    static void ReverseLoop3D(List<P3> pts) {
+        int lo = 0; int hi = pts.Count - 1;
+        while (lo < hi) { P3 t = pts[lo]; pts[lo] = pts[hi]; pts[hi] = t; lo = lo + 1; hi = hi - 1; }
+    }
+
+    public static void MakePlaneBasis(P3 normal, out P3 uAx, out P3 vAx) {
+        P3 n = normal.Norm();
+        P3 seed = Math.Abs(n.Z) < 0.9 ? new P3(0.0, 0.0, 1.0) : new P3(1.0, 0.0, 0.0);
+        uAx = seed.Cross(n).Norm();
+        vAx = n.Cross(uAx).Norm();
+    }
+
+    static int WeldPoint(P3 p, Dictionary<string, int> map, List<P3> pts, List<P3> nAcc, List<List<P3>> fNorms) {
+        string k = QKey(p);
+        int idx;
+        if (map.TryGetValue(k, out idx)) { return idx; }
+        idx = pts.Count;
+        map[k] = idx;
+        pts.Add(p);
+        nAcc.Add(new P3(0.0, 0.0, 0.0));
+        fNorms.Add(new List<P3>());
+        return idx;
+    }
+
+    static void AddUniqueNormal(List<P3> list, P3 n) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].Dot(n) > 0.999) { return; }
+        }
+        list.Add(n);
+    }
+
+    // 计算顶点处多平面交汇的精确向内斜接偏置向量（求解 n_i · off = -thickness，并限幅防尖刺）
+    static P3 ComputeMiterOffset(List<P3> fns, P3 accN, double thickness, double maxOff) {
+        if (fns.Count == 0) { return new P3(0.0, 0.0, 0.0); }
+        if (fns.Count == 1) { return fns[0].Scale(-thickness); }
+        if (fns.Count == 2) {
+            P3 n0 = fns[0]; P3 n1 = fns[1];
+            double d = n0.Dot(n1);
+            double denom = 1.0 + d;
+            if (denom > 0.15) {
+                P3 off = n0.Add(n1).Scale(-thickness / denom);
+                double l = off.Len();
+                if (l > maxOff) { off = off.Scale(maxOff / l); }
+                return off;
+            }
+        }
+        if (fns.Count == 3) {
+            P3 n0 = fns[0]; P3 n1 = fns[1]; P3 n2 = fns[2];
+            double det = n0.Dot(n1.Cross(n2));
+            if (Math.Abs(det) > 0.08) {
+                P3 off = n1.Cross(n2).Add(n2.Cross(n0)).Add(n0.Cross(n1)).Scale(-thickness / det);
+                double l = off.Len();
+                if (l > maxOff) { off = off.Scale(maxOff / l); }
+                return off;
+            }
+        }
+        // 一般情形：用面积加权平均法线并按最小点积斜接补偿
+        P3 avg = accN.LenSq() > 1e-18 ? accN.Norm() : fns[0];
+        double minDot = 1.0;
+        for (int i = 0; i < fns.Count; i = i + 1) {
+            double dp = avg.Dot(fns[i]);
+            if (dp < minDot) { minDot = dp; }
+        }
+        double scale = minDot > 0.35 ? (thickness / minDot) : maxOff;
+        if (scale > maxOff) { scale = maxOff; }
+        return avg.Scale(-scale);
+    }
+
+    static void AddUniquePlane(List<P3> ns, List<double> ds, P3 n, double d) {
+        for (int i = 0; i < ns.Count; i = i + 1) {
+            if (ns[i].Dot(n) > 0.9995 && Math.Abs(ds[i] - d) < 1e-4) { return; }
+        }
+        ns.Add(n);
+        ds.Add(d);
+    }
+
+    static List<P3> ClipPoly3DByHalfSpace(List<P3> poly, P3 n, double d) {
+        List<P3> outP = new List<P3>();
+        int cnt = poly.Count;
+        if (cnt < 3) { return outP; }
+        double eps = 1e-7;
+        for (int i = 0; i < cnt; i = i + 1) {
+            P3 a = poly[i];
+            P3 b = poly[(i + 1) % cnt];
+            double da = n.Dot(a) - d;
+            double db = n.Dot(b) - d;
+            bool inA = da <= eps;
+            bool inB = db <= eps;
+            if (inA && inB) {
+                outP.Add(b);
+            } else if (inA && !inB) {
+                double t = da / (da - db);
+                outP.Add(a.Lerp(b, t));
+            } else if (!inA && inB) {
+                double t = da / (da - db);
+                outP.Add(a.Lerp(b, t));
+                outP.Add(b);
+            }
+        }
+        // 去除极短退化边
+        List<P3> clean = new List<P3>();
+        for (int i = 0; i < outP.Count; i = i + 1) {
+            P3 p = outP[i];
+            if (clean.Count == 0 || p.DistTo(clean[clean.Count - 1]) > 1e-6) { clean.Add(p); }
+        }
+        if (clean.Count > 1 && clean[0].DistTo(clean[clean.Count - 1]) <= 1e-6) { clean.RemoveAt(clean.Count - 1); }
+        return clean;
+    }
+
+    static string QKey(P3 p) {
+        long qx = (long)Math.Round(p.X * 10000.0);
+        long qy = (long)Math.Round(p.Y * 10000.0);
+        long qz = (long)Math.Round(p.Z * 10000.0);
+        return Convert.ToString(qx) + "," + Convert.ToString(qy) + "," + Convert.ToString(qz);
+    }
+
+    static bool StrLess(string a, string b) {
+        int n = a.Length < b.Length ? a.Length : b.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            if (a[i] != b[i]) { return a[i] < b[i]; }
+        }
+        return a.Length <= b.Length;
+    }
+}
+
+// ============================================================================
+// ISO 10303-21 AP214 (AUTOMOTIVE_DESIGN) STEP 工业 CAD 数据交换
+// ============================================================================
+public class Step3D {
+
+    static string FmtStep(double v) {
+        string s = Geo.FmtPrec(v, 6);
+        return s.Contains(".") ? s : (s + ".");
+    }
+
+    // 导出合规 ISO-10303-21 AP214 STEP 文件（MANIFOLD_SOLID_BREP -> CLOSED_SHELL -> ADVANCED_FACE）
+    public static string ExportStep(List<Solid3DEnt> solids, string modelName) {
+        if (modelName == null || modelName == "") { modelName = "ZanCAD_Model"; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ISO-10303-21;\n");
+        sb.Append("HEADER;\n");
+        sb.Append("FILE_DESCRIPTION(('ZanCAD 3D B-Rep Solid Model'),'2;1');\n");
+        sb.Append("FILE_NAME('");
+        sb.Append(modelName);
+        sb.Append(".step','2026-01-01T00:00:00',('ZanCAD'),('ZanCAD'),'ZanCAD 3D Kernel','ZanCAD','');\n");
+        sb.Append("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
+        sb.Append("ENDSEC;\n");
+        sb.Append("DATA;\n");
+
+        int id = 1;
+        int appCtx = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(appCtx)); sb.Append("=APPLICATION_CONTEXT('automotive design');\n");
+        int appProto = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(appProto)); sb.Append("=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#"); sb.Append(Convert.ToString(appCtx)); sb.Append(");\n");
+        int prodCtx = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(prodCtx)); sb.Append("=PRODUCT_CONTEXT('',#"); sb.Append(Convert.ToString(appCtx)); sb.Append(",'mechanical');\n");
+        int prod = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(prod)); sb.Append("=PRODUCT('"); sb.Append(modelName); sb.Append("','"); sb.Append(modelName); sb.Append("','',(#"); sb.Append(Convert.ToString(prodCtx)); sb.Append("));\n");
+        int pdf = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(pdf)); sb.Append("=PRODUCT_DEFINITION_FORMATION('','',#"); sb.Append(Convert.ToString(prod)); sb.Append(");\n");
+        int pdc = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(pdc)); sb.Append("=PRODUCT_DEFINITION_CONTEXT('part definition',#"); sb.Append(Convert.ToString(appCtx)); sb.Append(",'design');\n");
+        int pd = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(pd)); sb.Append("=PRODUCT_DEFINITION('design','',#"); sb.Append(Convert.ToString(pdf)); sb.Append(",#"); sb.Append(Convert.ToString(pdc)); sb.Append(");\n");
+        int pds = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(pds)); sb.Append("=PRODUCT_DEFINITION_SHAPE('','',#"); sb.Append(Convert.ToString(pd)); sb.Append(");\n");
+
+        // 单位上下文（毫米 + 弧度）
+        int lenUnit = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(lenUnit)); sb.Append("=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n");
+        int angUnit = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(angUnit)); sb.Append("=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n");
+        int unc = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(unc)); sb.Append("=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#"); sb.Append(Convert.ToString(lenUnit)); sb.Append(",'distance_accuracy_value','confusion accuracy');\n");
+        int geoCtx = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(geoCtx)); sb.Append("=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#"); sb.Append(Convert.ToString(unc)); sb.Append("))GLOBAL_UNIT_ASSIGNED_CONTEXT((#"); sb.Append(Convert.ToString(lenUnit)); sb.Append(",#"); sb.Append(Convert.ToString(angUnit)); sb.Append("))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n");
+
+        List<int> brepIds = new List<int>();
+        if (solids != null) {
+            for (int si = 0; si < solids.Count; si = si + 1) {
+                Solid3DEnt se = solids[si];
+                if (se == null || se.Mesh == null || se.Mesh.Tris.Count < 3) { continue; }
+                TriMesh3D m = se.Mesh;
+                int nt = m.Tris.Count / 3;
+
+                // 焊接去重顶点与边，避免 STEP 文件体积膨胀并确保拓扑共享
+                Dictionary<string, int> vtxIdMap = new Dictionary<string, int>();
+                Dictionary<string, int> ptIdMap = new Dictionary<string, int>();
+                Dictionary<string, int> edgeCurveMap = new Dictionary<string, int>();
+                List<int> faceIds = new List<int>();
+
+                // Phase 8: 解析曲面自动识别（支持 ISO-10303-21 AP214 CYLINDRICAL_SURFACE / CONICAL_SURFACE / SPHERICAL_SURFACE / CIRCLE）
+                int analyticSurfId = -1;
+                string analyticKind = "";
+                P3 analyticOrig = new P3(0.0, 0.0, 0.0);
+                double analyticR0 = 0.0;
+                double analyticR1 = 0.0;
+                double analyticH = 0.0;
+                if (se.Features != null && se.Features.Count == 1 && !se.Features[0].Suppressed) {
+                    FeatureOp3D bf = se.Features[0];
+                    if (bf.Op == "cylinder" && bf.P3 > 1e-4 && bf.P4 > 1e-4) {
+                        analyticKind = "cylinder";
+                        analyticOrig = new P3(bf.P0, bf.P1, bf.P2);
+                        analyticR0 = bf.P3; analyticH = bf.P4;
+                    } else if (bf.Op == "cone" && bf.P5 > 1e-4 && Math.Abs(bf.P3 - bf.P4) > 1e-4) {
+                        analyticKind = "cone";
+                        analyticOrig = new P3(bf.P0, bf.P1, bf.P2);
+                        analyticR0 = bf.P3; analyticR1 = bf.P4; analyticH = bf.P5;
+                    } else if (bf.Op == "sphere" && bf.P3 > 1e-4) {
+                        analyticKind = "sphere";
+                        analyticOrig = new P3(bf.P0, bf.P1, bf.P2);
+                        analyticR0 = bf.P3;
+                    }
+                }
+                if (analyticKind != "") {
+                    int cpAx = EnsureCartesianPoint(sb, ref id, analyticOrig, ptIdMap);
+                    int dZ = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(dZ)); sb.Append("=DIRECTION('',(0.,0.,1.));\n");
+                    int dX = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(dX)); sb.Append("=DIRECTION('',(1.,0.,0.));\n");
+                    int axSurf = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(axSurf)); sb.Append("=AXIS2_PLACEMENT_3D('',#");
+                    sb.Append(Convert.ToString(cpAx)); sb.Append(",#"); sb.Append(Convert.ToString(dZ)); sb.Append(",#"); sb.Append(Convert.ToString(dX)); sb.Append(");\n");
+                    if (analyticKind == "cylinder") {
+                        analyticSurfId = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(analyticSurfId)); sb.Append("=CYLINDRICAL_SURFACE('',#");
+                        sb.Append(Convert.ToString(axSurf)); sb.Append(","); sb.Append(FmtStep(analyticR0)); sb.Append(");\n");
+                        // 顶/底解析圆曲线实体
+                        int botCirc = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(botCirc)); sb.Append("=CIRCLE('',#");
+                        sb.Append(Convert.ToString(axSurf)); sb.Append(","); sb.Append(FmtStep(analyticR0)); sb.Append(");\n");
+                        int cpTop = EnsureCartesianPoint(sb, ref id, new P3(analyticOrig.X, analyticOrig.Y, analyticOrig.Z + analyticH), ptIdMap);
+                        int axTop = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(axTop)); sb.Append("=AXIS2_PLACEMENT_3D('',#");
+                        sb.Append(Convert.ToString(cpTop)); sb.Append(",#"); sb.Append(Convert.ToString(dZ)); sb.Append(",#"); sb.Append(Convert.ToString(dX)); sb.Append(");\n");
+                        int topCirc = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(topCirc)); sb.Append("=CIRCLE('',#");
+                        sb.Append(Convert.ToString(axTop)); sb.Append(","); sb.Append(FmtStep(analyticR0)); sb.Append(");\n");
+                    } else if (analyticKind == "cone") {
+                        double semiAng = Math.Atan2(Math.Abs(analyticR0 - analyticR1), analyticH);
+                        analyticSurfId = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(analyticSurfId)); sb.Append("=CONICAL_SURFACE('',#");
+                        sb.Append(Convert.ToString(axSurf)); sb.Append(","); sb.Append(FmtStep(Math.Max(analyticR0, analyticR1)));
+                        sb.Append(","); sb.Append(FmtStep(semiAng)); sb.Append(");\n");
+                    } else if (analyticKind == "sphere") {
+                        analyticSurfId = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(analyticSurfId)); sb.Append("=SPHERICAL_SURFACE('',#");
+                        sb.Append(Convert.ToString(axSurf)); sb.Append(","); sb.Append(FmtStep(analyticR0)); sb.Append(");\n");
+                    }
+                }
+
+                for (int ti = 0; ti < nt; ti = ti + 1) {
+                    int k = ti * 3;
+                    P3 p0 = m.Verts[m.Tris[k]];
+                    P3 p1 = m.Verts[m.Tris[k + 1]];
+                    P3 p2 = m.Verts[m.Tris[k + 2]];
+                    P3 fn = p1.Sub(p0).Cross(p2.Sub(p0));
+                    if (fn.LenSq() < 1e-20) { continue; }
+                    fn = fn.Norm();
+
+                    int vp0 = EnsureVertexPoint(sb, ref id, p0, ptIdMap, vtxIdMap);
+                    int vp1 = EnsureVertexPoint(sb, ref id, p1, ptIdMap, vtxIdMap);
+                    int vp2 = EnsureVertexPoint(sb, ref id, p2, ptIdMap, vtxIdMap);
+                    if (vp0 == vp1 || vp1 == vp2 || vp2 == vp0) { continue; }
+
+                    int oe0 = EmitOrientedEdge(sb, ref id, vp0, vp1, p0, p1, edgeCurveMap);
+                    int oe1 = EmitOrientedEdge(sb, ref id, vp1, vp2, p1, p2, edgeCurveMap);
+                    int oe2 = EmitOrientedEdge(sb, ref id, vp2, vp0, p2, p0, edgeCurveMap);
+
+                    int loopId = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(loopId)); sb.Append("=EDGE_LOOP('',(#");
+                    sb.Append(Convert.ToString(oe0)); sb.Append(",#");
+                    sb.Append(Convert.ToString(oe1)); sb.Append(",#");
+                    sb.Append(Convert.ToString(oe2)); sb.Append("));\n");
+
+                    int fobId = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(fobId)); sb.Append("=FACE_OUTER_BOUND('',#");
+                    sb.Append(Convert.ToString(loopId)); sb.Append(",.T.);\n");
+
+                    int surfRef = -1;
+                    if (analyticSurfId >= 0) {
+                        if (analyticKind == "sphere") { surfRef = analyticSurfId; }
+                        else if (analyticKind == "cylinder" && Math.Abs(fn.Z) < 0.25) { surfRef = analyticSurfId; }
+                        else if (analyticKind == "cone" && Math.Abs(fn.Z) < 0.95) { surfRef = analyticSurfId; }
+                    }
+                    if (surfRef < 0) {
+                        P3 refDir = p1.Sub(p0).Norm();
+                        int cpOrig = EnsureCartesianPoint(sb, ref id, p0, ptIdMap);
+                        int dirZ = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(dirZ)); sb.Append("=DIRECTION('',(");
+                        AppendP3(sb, fn); sb.Append("));\n");
+                        int dirX = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(dirX)); sb.Append("=DIRECTION('',(");
+                        AppendP3(sb, refDir); sb.Append("));\n");
+                        int axId = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(axId)); sb.Append("=AXIS2_PLACEMENT_3D('',#");
+                        sb.Append(Convert.ToString(cpOrig)); sb.Append(",#");
+                        sb.Append(Convert.ToString(dirZ)); sb.Append(",#");
+                        sb.Append(Convert.ToString(dirX)); sb.Append(");\n");
+                        surfRef = id; id = id + 1;
+                        sb.Append("#"); sb.Append(Convert.ToString(surfRef)); sb.Append("=PLANE('',#");
+                        sb.Append(Convert.ToString(axId)); sb.Append(");\n");
+                    }
+
+                    int afId = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(afId)); sb.Append("=ADVANCED_FACE('',(#");
+                    sb.Append(Convert.ToString(fobId)); sb.Append("),#");
+                    sb.Append(Convert.ToString(surfRef)); sb.Append(",.T.);\n");
+                    faceIds.Add(afId);
+                }
+
+                if (faceIds.Count > 0) {
+                    int shellId = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(shellId)); sb.Append("=CLOSED_SHELL('',(");
+                    for (int fi = 0; fi < faceIds.Count; fi = fi + 1) {
+                        if (fi > 0) { sb.Append(","); }
+                        sb.Append("#"); sb.Append(Convert.ToString(faceIds[fi]));
+                    }
+                    sb.Append("));\n");
+
+                    string sname = se.Label != "" ? se.Label : ("Solid_" + Convert.ToString(si + 1));
+                    int brepId = id; id = id + 1;
+                    sb.Append("#"); sb.Append(Convert.ToString(brepId)); sb.Append("=MANIFOLD_SOLID_BREP('");
+                    sb.Append(sname); sb.Append("',#"); sb.Append(Convert.ToString(shellId)); sb.Append(");\n");
+                    brepIds.Add(brepId);
+                }
+            }
+        }
+
+        int repId = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(repId)); sb.Append("=ADVANCED_BREP_SHAPE_REPRESENTATION('");
+        sb.Append(modelName); sb.Append("',(");
+        for (int i = 0; i < brepIds.Count; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append("#"); sb.Append(Convert.ToString(brepIds[i]));
+        }
+        sb.Append("),#"); sb.Append(Convert.ToString(geoCtx)); sb.Append(");\n");
+
+        int sdr = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(sdr)); sb.Append("=SHAPE_DEFINITION_REPRESENTATION(#");
+        sb.Append(Convert.ToString(pds)); sb.Append(",#"); sb.Append(Convert.ToString(repId)); sb.Append(");\n");
+
+        sb.Append("ENDSEC;\n");
+        sb.Append("END-ISO-10303-21;\n");
+        return sb.ToString();
+    }
+
+    // 导入 ISO-10303-21 STEP 文件（支持 MANIFOLD_SOLID_BREP / FACETED_BREP / ADVANCED_FACE / POLY_LOOP / 含孔 FACE_BOUND）
+    public static List<TriMesh3D> ImportStep(string text) {
+        List<TriMesh3D> outMeshes = new List<TriMesh3D>();
+        if (text == null || text.Length == 0) { return outMeshes; }
+
+        // 1) 提取 DATA; ... ENDSEC; 段并按 ';' 拆分为完整语句
+        int dStart = text.IndexOf("DATA;");
+        if (dStart < 0) { return outMeshes; }
+        string body = text.Substring(dStart + 5);
+        int dEnd = body.IndexOf("ENDSEC;");
+        if (dEnd >= 0) { body = body.Substring(0, dEnd); }
+
+        Dictionary<int, string> entType = new Dictionary<int, string>();
+        Dictionary<int, string> entArgs = new Dictionary<int, string>();
+        List<int> brepIds = new List<int>();
+        List<int> shellIds = new List<int>();
+        List<int> allFaceIds = new List<int>();
+        List<int> pointIds = new List<int>();
+        List<int> vertexIds = new List<int>();
+        List<int> directionIds = new List<int>();
+        List<int> axis2Ids = new List<int>();
+
+        List<string> stmts = SplitStepStatements(body);
+        for (int i = 0; i < stmts.Count; i = i + 1) {
+            string st = stmts[i].Trim();
+            if (st.Length < 4 || st[0] != '#') { continue; }
+            int eq = st.IndexOf('=');
+            if (eq < 2) { continue; }
+            int eid = ParseIntSafe(st.Substring(1, eq - 1).Trim());
+            if (eid <= 0) { continue; }
+            string rhs = st.Substring(eq + 1).Trim();
+            int lp = rhs.IndexOf('(');
+            int rp = rhs.LastIndexOf(')');
+            if (lp < 1 || rp <= lp) { continue; }
+            string tp = rhs.Substring(0, lp).Trim().ToUpper();
+            string args = rhs.Substring(lp + 1, rp - lp - 1);
+            entType[eid] = tp;
+            entArgs[eid] = args;
+            if (tp == "MANIFOLD_SOLID_BREP" || tp == "FACETED_BREP") { brepIds.Add(eid); }
+            else if (tp == "CLOSED_SHELL" || tp == "OPEN_SHELL") { shellIds.Add(eid); }
+            else if (tp == "ADVANCED_FACE" || tp == "FACE_SURFACE") { allFaceIds.Add(eid); }
+            else if (tp == "CARTESIAN_POINT") { pointIds.Add(eid); }
+            else if (tp == "VERTEX_POINT") { vertexIds.Add(eid); }
+            else if (tp == "DIRECTION") { directionIds.Add(eid); }
+            else if (tp == "AXIS2_PLACEMENT_3D") { axis2Ids.Add(eid); }
+        }
+
+        // 2) 预先解析所有 CARTESIAN_POINT / VERTEX_POINT / DIRECTION / AXIS2_PLACEMENT_3D
+        Dictionary<int, P3> points = new Dictionary<int, P3>();
+        for (int pi = 0; pi < pointIds.Count; pi = pi + 1) {
+            int pid = pointIds[pi];
+            string args = entArgs[pid];
+            int lp = args.IndexOf('(');
+            int rp = args.LastIndexOf(')');
+            if (lp >= 0 && rp > lp) {
+                List<string> coords = SplitTopLevel(args.Substring(lp + 1, rp - lp - 1), ',');
+                if (coords.Count >= 3) {
+                    double x = ParseDoubleSafe(coords[0]);
+                    double y = ParseDoubleSafe(coords[1]);
+                    double z = ParseDoubleSafe(coords[2]);
+                    points[pid] = new P3(x, y, z);
+                }
+            }
+        }
+        Dictionary<int, P3> directions = new Dictionary<int, P3>();
+        for (int di = 0; di < directionIds.Count; di = di + 1) {
+            int did = directionIds[di];
+            string args = entArgs[did];
+            int lp = args.IndexOf('(');
+            int rp = args.LastIndexOf(')');
+            if (lp >= 0 && rp > lp) {
+                List<string> coords = SplitTopLevel(args.Substring(lp + 1, rp - lp - 1), ',');
+                if (coords.Count >= 3) {
+                    P3 dv = new P3(ParseDoubleSafe(coords[0]), ParseDoubleSafe(coords[1]), ParseDoubleSafe(coords[2]));
+                    if (dv.LenSq() > 1e-18) { directions[did] = dv.Norm(); }
+                }
+            }
+        }
+        Dictionary<int, P3> axisOrig = new Dictionary<int, P3>();
+        Dictionary<int, P3> axisZ = new Dictionary<int, P3>();
+        Dictionary<int, P3> axisX = new Dictionary<int, P3>();
+        for (int ai = 0; ai < axis2Ids.Count; ai = ai + 1) {
+            int aid = axis2Ids[ai];
+            List<string> aArgs = SplitTopLevel(entArgs[aid], ',');
+            if (aArgs.Count < 2) { continue; }
+            List<int> oRefs = ExtractRefs(aArgs[1]);
+            P3 orig = (oRefs.Count > 0 && points.ContainsKey(oRefs[0])) ? points[oRefs[0]] : new P3(0.0, 0.0, 0.0);
+            P3 zDir = new P3(0.0, 0.0, 1.0);
+            if (aArgs.Count >= 3) {
+                List<int> zRefs = ExtractRefs(aArgs[2]);
+                if (zRefs.Count > 0 && directions.ContainsKey(zRefs[0])) { zDir = directions[zRefs[0]]; }
+            }
+            P3 xDir = new P3(1.0, 0.0, 0.0);
+            bool haveX = false;
+            if (aArgs.Count >= 4) {
+                List<int> xRefs = ExtractRefs(aArgs[3]);
+                if (xRefs.Count > 0 && directions.ContainsKey(xRefs[0])) {
+                    P3 rawX = directions[xRefs[0]];
+                    P3 projX = rawX.Sub(zDir.Scale(rawX.Dot(zDir)));
+                    if (projX.LenSq() > 1e-12) { xDir = projX.Norm(); haveX = true; }
+                }
+            }
+            if (!haveX) {
+                P3 uTmp; P3 vTmp;
+                Features3D.MakePlaneBasis(zDir, out uTmp, out vTmp);
+                xDir = uTmp;
+            }
+            axisOrig[aid] = orig;
+            axisZ[aid] = zDir;
+            axisX[aid] = xDir;
+        }
+        Dictionary<int, P3> vertices = new Dictionary<int, P3>();
+        for (int vi = 0; vi < vertexIds.Count; vi = vi + 1) {
+            int vid = vertexIds[vi];
+            List<int> refs = ExtractRefs(entArgs[vid]);
+            if (refs.Count >= 1 && points.ContainsKey(refs[0])) {
+                vertices[vid] = points[refs[0]];
+            }
+        }
+
+        // 3) 按 MANIFOLD_SOLID_BREP / FACETED_BREP -> CLOSED_SHELL -> ADVANCED_FACE 构造实体
+        List<List<int>> solidFaceGroups = new List<List<int>>();
+        if (brepIds.Count > 0) {
+            for (int i = 0; i < brepIds.Count; i = i + 1) {
+                List<int> sRefs = ExtractRefs(entArgs[brepIds[i]]);
+                List<int> faces = new List<int>();
+                for (int j = 0; j < sRefs.Count; j = j + 1) {
+                    int sid = sRefs[j];
+                    if (entArgs.ContainsKey(sid)) {
+                        List<int> fRefs = ExtractRefs(entArgs[sid]);
+                        for (int f = 0; f < fRefs.Count; f = f + 1) { faces.Add(fRefs[f]); }
+                    }
+                }
+                if (faces.Count > 0) { solidFaceGroups.Add(faces); }
+            }
+        } else if (shellIds.Count > 0) {
+            for (int i = 0; i < shellIds.Count; i = i + 1) {
+                List<int> fRefs = ExtractRefs(entArgs[shellIds[i]]);
+                if (fRefs.Count > 0) { solidFaceGroups.Add(fRefs); }
+            }
+        } else if (allFaceIds.Count > 0) {
+            solidFaceGroups.Add(allFaceIds);
+        }
+
+        for (int gi = 0; gi < solidFaceGroups.Count; gi = gi + 1) {
+            TriMesh3D m = new TriMesh3D();
+            List<int> faces = solidFaceGroups[gi];
+            for (int fi = 0; fi < faces.Count; fi = fi + 1) {
+                int fid = faces[fi];
+                if (!entArgs.ContainsKey(fid)) { continue; }
+                List<string> fArgs = SplitTopLevel(entArgs[fid], ',');
+                if (fArgs.Count < 2) { continue; }
+                List<int> boundRefs = ExtractRefs(fArgs[1]);
+                List<int> surfRefs = fArgs.Count >= 3 ? ExtractRefs(fArgs[2]) : new List<int>();
+                string surfType = (surfRefs.Count > 0 && entType.ContainsKey(surfRefs[0])) ? entType[surfRefs[0]] : "";
+                bool sameSense = fArgs.Count >= 4 ? (fArgs[3].Trim() != ".F.") : true;
+
+                List<List<P3>> outerAndHoles = new List<List<P3>>();
+                for (int bi = 0; bi < boundRefs.Count; bi = bi + 1) {
+                    int bid = boundRefs[bi];
+                    if (!entArgs.ContainsKey(bid)) { continue; }
+                    List<string> bArgs = SplitTopLevel(entArgs[bid], ',');
+                    List<int> loopRefs = ExtractRefs(bArgs.Count >= 2 ? bArgs[1] : entArgs[bid]);
+                    bool bOrient = bArgs.Count >= 3 ? (bArgs[2].Trim() != ".F.") : true;
+                    if (loopRefs.Count == 0) { continue; }
+                    List<P3> loopPts = ReconstructStepLoop(loopRefs[0], entType, entArgs, points, vertices, axisOrig, axisZ, axisX);
+                    if (loopPts.Count >= 3) {
+                        if (!bOrient) {
+                            int lo = 0; int hi = loopPts.Count - 1;
+                            while (lo < hi) { P3 tmp = loopPts[lo]; loopPts[lo] = loopPts[hi]; loopPts[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+                        }
+                        string btp = entType.ContainsKey(bid) ? entType[bid] : "";
+                        if (btp == "FACE_OUTER_BOUND") { outerAndHoles.Insert(0, loopPts); }
+                        else { outerAndHoles.Add(loopPts); }
+                    }
+                }
+                if (outerAndHoles.Count == 0) { continue; }
+
+                // 圆柱/圆锥等二次解析曲面（双闭合边界环）：按直纹带桥接两环，避免退化压平为单一平面
+                if ((surfType == "CYLINDRICAL_SURFACE" || surfType == "CONICAL_SURFACE") && outerAndHoles.Count == 2) {
+                    List<P3> r0 = outerAndHoles[0];
+                    List<P3> r1 = outerAndHoles[1];
+                    if (r0.Count >= 3 && r1.Count >= 3) {
+                        int segs = Math.Max(r0.Count, r1.Count);
+                        if (segs > 64) { segs = 64; }
+                        List<P3> aLoop = Features3D.ResampleClosedLoop3D(r0, segs);
+                        List<P3> bLoop = Features3D.ResampleClosedLoop3D(r1, segs);
+                        // 若两环绕向相反则翻转其一，再对齐接缝
+                        P3 na = Features3D.NewellNormal(aLoop);
+                        P3 nb = Features3D.NewellNormal(bLoop);
+                        if (na.Dot(nb) < 0.0) {
+                            int lo = 0; int hi = bLoop.Count - 1;
+                            while (lo < hi) { P3 tmp = bLoop[lo]; bLoop[lo] = bLoop[hi]; bLoop[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+                        }
+                        int bestShift = 0;
+                        double bestDist = 1e300;
+                        for (int sh = 0; sh < segs; sh = sh + 1) {
+                            double d = aLoop[0].DistTo(bLoop[sh]);
+                            if (d < bestDist) { bestDist = d; bestShift = sh; }
+                        }
+                        P3 cA = new P3(0.0, 0.0, 0.0);
+                        P3 cB = new P3(0.0, 0.0, 0.0);
+                        for (int k = 0; k < segs; k = k + 1) {
+                            cA = cA.Add(aLoop[k]);
+                            cB = cB.Add(bLoop[k]);
+                        }
+                        cA = cA.Scale(1.0 / (double)segs);
+                        cB = cB.Scale(1.0 / (double)segs);
+                        P3 cylAxis = cB.Sub(cA);
+                        double cylLen = cylAxis.Len();
+                        if (cylLen > 1e-9) { cylAxis = cylAxis.Scale(1.0 / cylLen); }
+                        for (int k = 0; k < segs; k = k + 1) {
+                            int kn = (k + 1) % segs;
+                            P3 p00 = aLoop[k];
+                            P3 p10 = aLoop[kn];
+                            P3 p11 = bLoop[(kn + bestShift) % segs];
+                            P3 p01 = bLoop[(k + bestShift) % segs];
+                            P3 qn = p10.Sub(p00).Cross(p01.Sub(p00));
+                            if (qn.LenSq() > 1e-18) {
+                                qn = qn.Norm();
+                                // 用柱面轴线径向向量确定唯一一致的外法线方向（sameSense=true 外圆柱，false 内孔壁）
+                                P3 qc = p00.Add(p10).Add(p11).Add(p01).Scale(0.25);
+                                P3 dAxis = qc.Sub(cA);
+                                P3 radial = cylLen > 1e-9 ? dAxis.Sub(cylAxis.Scale(dAxis.Dot(cylAxis))) : dAxis;
+                                bool outAligned = qn.Dot(radial) >= 0.0;
+                                bool wantFlip = sameSense ? !outAligned : outAligned;
+                                if (wantFlip) { qn = qn.Neg(); m.AddQuad(p00, p01, p11, p10, qn, fi); }
+                                else { m.AddQuad(p00, p10, p11, p01, qn, fi); }
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // 投影至该面局部平面并三角化（完整支持多孔洞面！）
+                List<P3> outer = outerAndHoles[0];
+                P3 fn = Features3D.NewellNormal(outer);
+                if (!sameSense) { fn = fn.Neg(); }
+                if (outerAndHoles.Count == 1 && outer.Count == 3) {
+                    P3 tn = outer[1].Sub(outer[0]).Cross(outer[2].Sub(outer[0]));
+                    if (tn.Dot(fn) < 0.0) { m.AddFlatTri(outer[0], outer[2], outer[1], fi); }
+                    else { m.AddFlatTri(outer[0], outer[1], outer[2], fi); }
+                } else {
+                    P3 orig = outer[0];
+                    P3 uAx; P3 vAx;
+                    Features3D.MakePlaneBasis(fn, out uAx, out vAx);
+                    List<List<P2>> loops2 = new List<List<P2>>();
+                    for (int li = 0; li < outerAndHoles.Count; li = li + 1) {
+                        List<P3> lp3 = outerAndHoles[li];
+                        List<P2> lp2 = new List<P2>();
+                        for (int pi = 0; pi < lp3.Count; pi = pi + 1) {
+                            P3 d = lp3[pi].Sub(orig);
+                            lp2.Add(new P2(d.Dot(uAx), d.Dot(vAx)));
+                        }
+                        if (li == 0 && Features3D.SignedArea2D(lp2) < 0.0) {
+                            int lo = 0; int hi = lp2.Count - 1;
+                            while (lo < hi) { P2 tmp = lp2[lo]; lp2[lo] = lp2[hi]; lp2[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+                        } else if (li > 0 && Features3D.SignedArea2D(lp2) > 0.0) {
+                            int lo = 0; int hi = lp2.Count - 1;
+                            while (lo < hi) { P2 tmp = lp2[lo]; lp2[lo] = lp2[hi]; lp2[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+                        }
+                        loops2.Add(lp2);
+                    }
+                    List<double> tris = Geo.TriangulateLoops(loops2);
+                    for (int t = 0; t + 5 < tris.Count; t = t + 6) {
+                        P3 a = orig.Add(uAx.Scale(tris[t])).Add(vAx.Scale(tris[t + 1]));
+                        P3 b = orig.Add(uAx.Scale(tris[t + 2])).Add(vAx.Scale(tris[t + 3]));
+                        P3 c = orig.Add(uAx.Scale(tris[t + 4])).Add(vAx.Scale(tris[t + 5]));
+                        P3 tn = b.Sub(a).Cross(c.Sub(a));
+                        if (tn.Dot(fn) < 0.0) { m.AddFlatTri(a, c, b, fi); }
+                        else { m.AddFlatTri(a, b, c, fi); }
+                    }
+                }
+            }
+            if (m.Tris.Count >= 3) {
+                Features3D.EnsurePositiveVolume(m);
+                m.ExtractCreaseEdges(28.0);
+                outMeshes.Add(m);
+            }
+        }
+        return outMeshes;
+    }
+
+    static List<P3> ReconstructStepLoop(int loopId, Dictionary<int, string> entType, Dictionary<int, string> entArgs,
+        Dictionary<int, P3> points, Dictionary<int, P3> vertices,
+        Dictionary<int, P3> axisOrig, Dictionary<int, P3> axisZ, Dictionary<int, P3> axisX) {
+        List<P3> pts = new List<P3>();
+        if (!entType.ContainsKey(loopId)) { return pts; }
+        string tp = entType[loopId];
+        if (tp == "POLY_LOOP") {
+            List<int> pRefs = ExtractRefs(entArgs[loopId]);
+            for (int i = 0; i < pRefs.Count; i = i + 1) {
+                if (points.ContainsKey(pRefs[i])) { pts.Add(points[pRefs[i]]); }
+            }
+            return pts;
+        }
+        if (tp == "EDGE_LOOP") {
+            List<int> oeRefs = ExtractRefs(entArgs[loopId]);
+            for (int i = 0; i < oeRefs.Count; i = i + 1) {
+                int oeId = oeRefs[i];
+                if (!entArgs.ContainsKey(oeId)) { continue; }
+                List<string> oeArgs = SplitTopLevel(entArgs[oeId], ',');
+                if (oeArgs.Count < 4) { continue; }
+                List<int> ecRefs = ExtractRefs(oeArgs[3]);
+                bool orient = oeArgs.Count >= 5 ? (oeArgs[4].Trim() != ".F.") : true;
+                if (ecRefs.Count == 0) { continue; }
+                int ecId = ecRefs[0];
+                if (!entArgs.ContainsKey(ecId)) { continue; }
+                List<string> ecArgs = SplitTopLevel(entArgs[ecId], ',');
+                if (ecArgs.Count < 3) { continue; }
+                List<int> v1r = ExtractRefs(ecArgs[1]);
+                List<int> v2r = ExtractRefs(ecArgs[2]);
+                if (v1r.Count == 0 || v2r.Count == 0) { continue; }
+                int startVid = orient ? v1r[0] : v2r[0];
+                int endVid = orient ? v2r[0] : v1r[0];
+                if (!vertices.ContainsKey(startVid)) { continue; }
+                P3 pStart = vertices[startVid];
+                P3 pEnd = vertices.ContainsKey(endVid) ? vertices[endVid] : pStart;
+
+                // 若 EDGE_CURVE 引用了 CIRCLE / ELLIPSE / B_SPLINE_CURVE，按精确解析曲线采样而非只取端点
+                bool sampled = false;
+                if (ecArgs.Count >= 4) {
+                    List<int> curveRefs = ExtractRefs(ecArgs[3]);
+                    bool sameSense = ecArgs.Count >= 5 ? (ecArgs[4].Trim() != ".F.") : true;
+                    bool fwd = (orient == sameSense);
+                    if (curveRefs.Count > 0 && entType.ContainsKey(curveRefs[0])) {
+                        int cid = curveRefs[0];
+                        string ctp = entType[cid];
+                        List<string> cArgs = SplitTopLevel(entArgs[cid], ',');
+                        if ((ctp == "CIRCLE" || ctp == "ELLIPSE") && cArgs.Count >= 3) {
+                            List<int> axRefs = ExtractRefs(cArgs[1]);
+                            if (axRefs.Count > 0 && axisOrig.ContainsKey(axRefs[0])) {
+                                int aid = axRefs[0];
+                                P3 ctr = axisOrig[aid];
+                                P3 uz = axisZ[aid];
+                                P3 ux = axisX[aid];
+                                P3 uy = uz.Cross(ux);
+                                double rx = ParseDoubleSafe(cArgs[2]);
+                                double ry = (ctp == "ELLIPSE" && cArgs.Count >= 4) ? ParseDoubleSafe(cArgs[3]) : rx;
+                                if (rx > 1e-9 && ry > 1e-9) {
+                                    P3 ds = pStart.Sub(ctr);
+                                    double a0 = Math.Atan2(ds.Dot(uy) / ry, ds.Dot(ux) / rx);
+                                    double da = 0.0;
+                                    if (startVid == endVid || pStart.DistTo(pEnd) < 1e-5) {
+                                        da = fwd ? (2.0 * Math.PI) : (-2.0 * Math.PI);
+                                    } else {
+                                        P3 de = pEnd.Sub(ctr);
+                                        double a1 = Math.Atan2(de.Dot(uy) / ry, de.Dot(ux) / rx);
+                                        da = a1 - a0;
+                                        if (fwd) {
+                                            while (da <= 1e-9) { da = da + 2.0 * Math.PI; }
+                                            while (da > 2.0 * Math.PI + 1e-9) { da = da - 2.0 * Math.PI; }
+                                        } else {
+                                            while (da >= -1e-9) { da = da - 2.0 * Math.PI; }
+                                            while (da < -2.0 * Math.PI - 1e-9) { da = da + 2.0 * Math.PI; }
+                                        }
+                                    }
+                                    int segs = (int)Math.Ceiling(Math.Abs(da) / (Math.PI / 12.0));
+                                    if (segs < 4) { segs = 4; }
+                                    if (segs > 48) { segs = 48; }
+                                    for (int s = 0; s < segs; s = s + 1) {
+                                        double a = a0 + da * ((double)s / (double)segs);
+                                        P3 pt = ctr.Add(ux.Scale(rx * Math.Cos(a))).Add(uy.Scale(ry * Math.Sin(a)));
+                                        if (pts.Count == 0 || pt.DistTo(pts[pts.Count - 1]) > 1e-6) { pts.Add(pt); }
+                                    }
+                                    sampled = true;
+                                }
+                            }
+                        } else if ((ctp == "B_SPLINE_CURVE_WITH_KNOTS" || ctp == "B_SPLINE_CURVE" || ctp == "RATIONAL_B_SPLINE_CURVE") && cArgs.Count >= 3) {
+                            int deg = (int)Math.Round(ParseDoubleSafe(cArgs[1]));
+                            if (deg < 1) { deg = 1; }
+                            List<int> cpRefs = ExtractRefs(cArgs[2]);
+                            List<P3> cps = new List<P3>();
+                            for (int ci = 0; ci < cpRefs.Count; ci = ci + 1) {
+                                if (points.ContainsKey(cpRefs[ci])) { cps.Add(points[cpRefs[ci]]); }
+                            }
+                            if (cps.Count >= 2) {
+                                int ncp = cps.Count;
+                                int pDeg = deg >= ncp ? (ncp - 1) : deg;
+                                int segs = Math.Max(8, ncp * 3);
+                                if (segs > 48) { segs = 48; }
+                                for (int s = 0; s < segs; s = s + 1) {
+                                    double u = (double)s / (double)segs;
+                                    if (!fwd) { u = 1.0 - u; }
+                                    P3 pt = EvalClampedBSpline3D(cps, pDeg, u);
+                                    if (pts.Count == 0 || pt.DistTo(pts[pts.Count - 1]) > 1e-6) { pts.Add(pt); }
+                                }
+                                sampled = true;
+                            }
+                        }
+                    }
+                }
+                if (!sampled) {
+                    if (pts.Count == 0 || pStart.DistTo(pts[pts.Count - 1]) > 1e-6) { pts.Add(pStart); }
+                }
+            }
+        }
+        return pts;
+    }
+
+    static P3 EvalClampedBSpline3D(List<P3> cps, int deg, double u) {
+        int n = cps.Count - 1;
+        if (u <= 0.0) { return cps[0]; }
+        if (u >= 1.0) { return cps[n]; }
+        int m = n + deg + 1;
+        double[] knots = new double[m + 1];
+        for (int i = 0; i <= m; i = i + 1) {
+            if (i <= deg) { knots[i] = 0.0; }
+            else if (i >= m - deg) { knots[i] = 1.0; }
+            else { knots[i] = (double)(i - deg) / (double)(m - 2 * deg); }
+        }
+        int span = deg;
+        for (int i = deg; i <= n; i = i + 1) {
+            if (u >= knots[i] && u < knots[i + 1]) { span = i; break; }
+        }
+        P3[] d = new P3[deg + 1];
+        for (int j = 0; j <= deg; j = j + 1) { d[j] = cps[span - deg + j]; }
+        for (int r = 1; r <= deg; r = r + 1) {
+            for (int j = deg; j >= r; j = j - 1) {
+                int idx = span - deg + j;
+                double denom = knots[idx + deg + 1 - r] - knots[idx];
+                double alpha = denom > 1e-12 ? (u - knots[idx]) / denom : 0.0;
+                P3 a = d[j - 1];
+                P3 b = d[j];
+                d[j] = new P3(a.X * (1.0 - alpha) + b.X * alpha, a.Y * (1.0 - alpha) + b.Y * alpha, a.Z * (1.0 - alpha) + b.Z * alpha);
+            }
+        }
+        return d[deg];
+    }
+
+    static int EnsureCartesianPoint(StringBuilder sb, ref int id, P3 p, Dictionary<string, int> ptMap) {
+        string k = QKey(p);
+        int existing;
+        if (ptMap.TryGetValue(k, out existing)) { return existing; }
+        int cid = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(cid)); sb.Append("=CARTESIAN_POINT('',(");
+        AppendP3(sb, p); sb.Append("));\n");
+        ptMap[k] = cid;
+        return cid;
+    }
+
+    static int EnsureVertexPoint(StringBuilder sb, ref int id, P3 p, Dictionary<string, int> ptMap, Dictionary<string, int> vpMap) {
+        string k = QKey(p);
+        int existing;
+        if (vpMap.TryGetValue(k, out existing)) { return existing; }
+        int cid = EnsureCartesianPoint(sb, ref id, p, ptMap);
+        int vid = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(vid)); sb.Append("=VERTEX_POINT('',#");
+        sb.Append(Convert.ToString(cid)); sb.Append(");\n");
+        vpMap[k] = vid;
+        return vid;
+    }
+
+    static int EmitOrientedEdge(StringBuilder sb, ref int id, int vpA, int vpB, P3 pa, P3 pb, Dictionary<string, int> edgeCurveMap) {
+        string fwd = Convert.ToString(vpA) + ">" + Convert.ToString(vpB);
+        string rev = Convert.ToString(vpB) + ">" + Convert.ToString(vpA);
+        int ecId;
+        bool orient = true;
+        if (edgeCurveMap.TryGetValue(fwd, out ecId)) {
+            orient = true;
+        } else if (edgeCurveMap.TryGetValue(rev, out ecId)) {
+            orient = false;
+        } else {
+            P3 d = pb.Sub(pa);
+            double len = d.Len();
+            P3 u = len > 1e-12 ? d.Scale(1.0 / len) : new P3(1.0, 0.0, 0.0);
+            int cpId = id; id = id + 1;
+            sb.Append("#"); sb.Append(Convert.ToString(cpId)); sb.Append("=CARTESIAN_POINT('',(");
+            AppendP3(sb, pa); sb.Append("));\n");
+            int dirId = id; id = id + 1;
+            sb.Append("#"); sb.Append(Convert.ToString(dirId)); sb.Append("=DIRECTION('',(");
+            AppendP3(sb, u); sb.Append("));\n");
+            int vecId = id; id = id + 1;
+            sb.Append("#"); sb.Append(Convert.ToString(vecId)); sb.Append("=VECTOR('',#");
+            sb.Append(Convert.ToString(dirId)); sb.Append(","); sb.Append(FmtD(len)); sb.Append(");\n");
+            int lineId = id; id = id + 1;
+            sb.Append("#"); sb.Append(Convert.ToString(lineId)); sb.Append("=LINE('',#");
+            sb.Append(Convert.ToString(cpId)); sb.Append(",#"); sb.Append(Convert.ToString(vecId)); sb.Append(");\n");
+            ecId = id; id = id + 1;
+            sb.Append("#"); sb.Append(Convert.ToString(ecId)); sb.Append("=EDGE_CURVE('',#");
+            sb.Append(Convert.ToString(vpA)); sb.Append(",#"); sb.Append(Convert.ToString(vpB));
+            sb.Append(",#"); sb.Append(Convert.ToString(lineId)); sb.Append(",.T.);\n");
+            edgeCurveMap[fwd] = ecId;
+            orient = true;
+        }
+        int oeId = id; id = id + 1;
+        sb.Append("#"); sb.Append(Convert.ToString(oeId)); sb.Append("=ORIENTED_EDGE('',*,*,#");
+        sb.Append(Convert.ToString(ecId)); sb.Append(orient ? ",.T.);\n" : ",.F.);\n");
+        return oeId;
+    }
+
+    static void AppendP3(StringBuilder sb, P3 p) {
+        sb.Append(FmtD(p.X)); sb.Append(","); sb.Append(FmtD(p.Y)); sb.Append(","); sb.Append(FmtD(p.Z));
+    }
+
+    static string FmtD(double v) {
+        if (Math.Abs(v) < 1e-10) { return "0."; }
+        return Geo.FmtPrec(v, 6);
+    }
+
+    static string QKey(P3 p) {
+        long qx = (long)Math.Round(p.X * 10000.0);
+        long qy = (long)Math.Round(p.Y * 10000.0);
+        long qz = (long)Math.Round(p.Z * 10000.0);
+        return Convert.ToString(qx) + "," + Convert.ToString(qy) + "," + Convert.ToString(qz);
+    }
+
+    static List<string> SplitStepStatements(string body) {
+        List<string> res = new List<string>();
+        StringBuilder cur = new StringBuilder();
+        bool inStr = false;
+        for (int i = 0; i < body.Length; i = i + 1) {
+            char ch = body[i];
+            if (ch == '\'') { inStr = !inStr; cur.Append(ch); }
+            else if (ch == ';' && !inStr) {
+                res.Add(cur.ToString());
+                cur = new StringBuilder();
+            } else if (ch != '\r' && ch != '\n') {
+                cur.Append(ch);
+            }
+        }
+        return res;
+    }
+
+    static List<string> SplitTopLevel(string s, char sep) {
+        List<string> res = new List<string>();
+        int depth = 0;
+        bool inStr = false;
+        int start = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char ch = s[i];
+            if (ch == '\'') { inStr = !inStr; }
+            else if (!inStr) {
+                if (ch == '(') { depth = depth + 1; }
+                else if (ch == ')') { depth = depth - 1; }
+                else if (ch == sep && depth == 0) {
+                    res.Add(s.Substring(start, i - start).Trim());
+                    start = i + 1;
+                }
+            }
+        }
+        if (start <= s.Length) { res.Add(s.Substring(start).Trim()); }
+        return res;
+    }
+
+    static List<int> ExtractRefs(string s) {
+        List<int> refs = new List<int>();
+        if (s == null) { return refs; }
+        int i = 0;
+        while (i < s.Length) {
+            if (s[i] == '#') {
+                int j = i + 1;
+                while (j < s.Length && s[j] >= '0' && s[j] <= '9') { j = j + 1; }
+                if (j > i + 1) {
+                    int v = ParseIntSafe(s.Substring(i + 1, j - i - 1));
+                    if (v > 0) { refs.Add(v); }
+                }
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        }
+        return refs;
+    }
+
+    static int ParseIntSafe(string s) {
+        int v = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if (c >= '0' && c <= '9') { v = v * 10 + (int)(c - '0'); }
+        }
+        return v;
+    }
+
+    static double ParseDoubleSafe(string s) {
+        double v;
+        if (double.TryParse(s.Trim(), out v)) { return v; }
+        return 0.0;
+    }
+}

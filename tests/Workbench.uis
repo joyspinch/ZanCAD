@@ -1,0 +1,49 @@
+redraw full
+dump tree initial.json
+clickid PropsButton
+wait 150
+dump tree properties.json
+clickid FocusButton
+wait 200
+dump tree focused.json
+clickid FocusButton
+wait 200
+dump tree restored.json
+clickid PropsButton
+wait 150
+clickid AssistButton
+wait 200
+dump tree assistant.json
+clickid InspectButton
+wait 150
+dump tree inspected.json
+clickid AssistPrompt
+type plate 300 180 14 25
+wait 150
+clickid LocalPlan
+wait 150
+dump tree preview.json
+clickid PlanCancel
+wait 150
+dump tree cancelled.json
+clickid LocalPlan
+wait 150
+clickid PlanApply
+wait 200
+dump tree applied.json
+clickid UndoButton
+wait 150
+dump tree undone.json
+clickid RedoButton
+wait 150
+dump tree redone.json
+clickid AssistClose
+wait 150
+clickid CmdInput
+type autosavenow
+keydown 13 0
+char 13
+keyup 13 0
+wait 1400
+dump tree saved.json
+quit

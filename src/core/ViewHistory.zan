@@ -1,0 +1,37 @@
+using System;
+
+// Session-only camera state. The drawing undo stack contains geometry edits only.
+public class ViewPosition {
+    public double X;
+    public double Y;
+    public double Scale;
+    public ViewPosition(double x, double y, double scale) { X = x; Y = y; Scale = scale; }
+    public bool Matches(double x, double y, double scale) {
+        return Scale == scale && X == x && Y == y;
+    }
+}
+
+public class ViewHistory {
+    List<ViewPosition> entries = new List<ViewPosition>();
+    long wheelAt = 0;
+
+    // A continuous burst of wheel events is one navigation step.
+    public void Remember(double x, double y, double scale, long wheelUs) {
+        bool merge = wheelAt > 0 && wheelUs >= wheelAt && wheelUs - wheelAt < 350000;
+        wheelAt = wheelUs;
+        if (merge || !(scale > 0.0)) { return; }
+        if (entries.Count > 0 && entries[entries.Count-1].Matches(x,y,scale)) { return; }
+        if (entries.Count >= 32) { entries.RemoveAt(0); }
+        entries.Add(new ViewPosition(x,y,scale));
+    }
+
+    public ViewPosition Previous(double x, double y, double scale) {
+        wheelAt = 0;
+        while (entries.Count > 0) {
+            ViewPosition v = entries[entries.Count-1];
+            entries.RemoveAt(entries.Count-1);
+            if (!v.Matches(x,y,scale)) { return v; }
+        }
+        return null;
+    }
+}

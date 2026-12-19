@@ -1,0 +1,1256 @@
+using System;
+using Zan.Drawing.Imaging;
+using System.IO;
+using Zan.Json;
+using System.Text;
+
+// 单行形位公差特征控制框数据（ToleranceEnt 的一行）。
+public class TolRow {
+    public string Sym = "pos"; // flat, straight, circ, cyl, prof_line, prof_surf, par, perp, ang, pos, conc, sym, runout, total_runout
+    public bool Dia1 = false;
+    public string Val1 = "0.05";
+    public string Mat1 = "";   // "", "M", "L", "S"
+    public bool Dia2 = false;
+    public string Val2 = "";
+    public string Mat2 = "";
+    public string Dat1 = "";
+    public string DatMat1 = "";
+    public string Dat2 = "";
+    public string DatMat2 = "";
+    public string Dat3 = "";
+    public string DatMat3 = "";
+
+    public TolRow Copy() {
+        TolRow r = new TolRow();
+        r.Sym = Sym; r.Dia1 = Dia1; r.Val1 = Val1; r.Mat1 = Mat1;
+        r.Dia2 = Dia2; r.Val2 = Val2; r.Mat2 = Mat2;
+        r.Dat1 = Dat1; r.DatMat1 = DatMat1;
+        r.Dat2 = Dat2; r.DatMat2 = DatMat2;
+        r.Dat3 = Dat3; r.DatMat3 = DatMat3;
+        return r;
+    }
+
+    public string FormatTol(bool first) {
+        bool dia = first ? Dia1 : Dia2;
+        string val = first ? Val1 : Val2;
+        string mat = first ? Mat1 : Mat2;
+        if (val == "") { return ""; }
+        string s = dia ? DxfText.FromCodePoint(0xD8) + val : val;
+        if (mat != "") { s = s + "(" + mat + ")"; }
+        return s;
+    }
+
+    public string FormatDatum(int idx) {
+        string d = idx == 0 ? Dat1 : (idx == 1 ? Dat2 : Dat3);
+        string m = idx == 0 ? DatMat1 : (idx == 1 ? DatMat2 : DatMat3);
+        if (d == "") { return ""; }
+        return m != "" ? d + "(" + m + ")" : d;
+    }
+}
+
+// GD&T 形位公差特征控制框实体（对应 DXF TOLERANCE）。
+// 几何特征符号以矢量线条直接绘制在第一格，保证画布/SVG/PDF 一致显示而不依赖系统冷门字形。
+public class ToleranceEnt : Entity {
+    public P2 P;
+    public double H = 3.5;
+    public double Rot = 0.0;
+    public List<TolRow> Rows;
+
+    public ToleranceEnt(P2 p, double h) {
+        P = p.Copy();
+        H = h > 0.1 ? h : 3.5;
+        Rows = new List<TolRow>();
+        Layer = "0"; Color = 0;
+    }
+
+    public static ToleranceEnt Simple(P2 p, double h, string sym, bool dia, string val, string mat, string d1, string d2, string d3) {
+        ToleranceEnt te = new ToleranceEnt(p, h);
+        TolRow r = new TolRow();
+        r.Sym = ToleranceEnt.CanonicalSym(sym);
+        r.Dia1 = dia; r.Val1 = val; r.Mat1 = mat.ToUpper();
+        r.Dat1 = d1; r.Dat2 = d2; r.Dat3 = d3;
+        te.Rows.Add(r);
+        return te;
+    }
+
+    public static string CanonicalSym(string s) {
+        if (s == null) { return "pos"; }
+        string k = s.Trim().ToLower();
+        if (k == "flat" || k == "flatness" || k == "c") { return "flat"; }
+        if (k == "straight" || k == "straightness" || k == "u") { return "straight"; }
+        if (k == "circ" || k == "circularity" || k == "round" || k == "e") { return "circ"; }
+        if (k == "cyl" || k == "cylindricity" || k == "g") { return "cyl"; }
+        if (k == "prof_line" || k == "profile_line" || k == "k") { return "prof_line"; }
+        if (k == "prof_surf" || k == "profile_surface" || k == "d") { return "prof_surf"; }
+        if (k == "par" || k == "para" || k == "parallel" || k == "parallelism" || k == "f") { return "par"; }
+        if (k == "perp" || k == "perpendicular" || k == "perpendicularity" || k == "b") { return "perp"; }
+        if (k == "ang" || k == "angular" || k == "angularity" || k == "a") { return "ang"; }
+        if (k == "pos" || k == "position" || k == "j") { return "pos"; }
+        if (k == "conc" || k == "concentric" || k == "concentricity" || k == "r") { return "conc"; }
+        if (k == "sym" || k == "symm" || k == "symmetry" || k == "i") { return "sym"; }
+        if (k == "runout" || k == "h") { return "runout"; }
+        if (k == "total_runout" || k == "totalrunout" || k == "t") { return "total_runout"; }
+        return "pos";
+    }
+
+    public static string GdtChar(string sym) {
+        string k = ToleranceEnt.CanonicalSym(sym);
+        if (k == "flat") { return "c"; }
+        if (k == "straight") { return "u"; }
+        if (k == "circ") { return "e"; }
+        if (k == "cyl") { return "g"; }
+        if (k == "prof_line") { return "k"; }
+        if (k == "prof_surf") { return "d"; }
+        if (k == "par") { return "f"; }
+        if (k == "perp") { return "b"; }
+        if (k == "ang") { return "a"; }
+        if (k == "pos") { return "j"; }
+        if (k == "conc") { return "r"; }
+        if (k == "sym") { return "i"; }
+        if (k == "runout") { return "h"; }
+        if (k == "total_runout") { return "t"; }
+        return "j";
+    }
+
+    public string ToDxfString() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Rows.Count; i = i + 1) {
+            if (i > 0) { sb.Append("\\P"); }
+            TolRow r = Rows[i];
+            sb.Append("{\\Fgdt;"); sb.Append(ToleranceEnt.GdtChar(r.Sym)); sb.Append("}");
+            sb.Append("%%v");
+            if (r.Dia1) { sb.Append("{\\Fgdt;n}"); }
+            sb.Append(r.Val1);
+            if (r.Mat1 != "") { sb.Append("{\\Fgdt;"); sb.Append(r.Mat1.ToLower() == "l" ? "l" : (r.Mat1.ToLower() == "s" ? "s" : "m")); sb.Append("}"); }
+            if (r.Val2 != "") {
+                sb.Append(" ");
+                if (r.Dia2) { sb.Append("{\\Fgdt;n}"); }
+                sb.Append(r.Val2);
+                if (r.Mat2 != "") { sb.Append("{\\Fgdt;"); sb.Append(r.Mat2.ToLower() == "l" ? "l" : (r.Mat2.ToLower() == "s" ? "s" : "m")); sb.Append("}"); }
+            }
+            for (int di = 0; di < 3; di = di + 1) {
+                string d = di == 0 ? r.Dat1 : (di == 1 ? r.Dat2 : r.Dat3);
+                string m = di == 0 ? r.DatMat1 : (di == 1 ? r.DatMat2 : r.DatMat3);
+                if (d == "" && di > 0) { continue; }
+                sb.Append("%%v");
+                sb.Append(d);
+                if (m != "") { sb.Append("{\\Fgdt;"); sb.Append(m.ToLower() == "l" ? "l" : (m.ToLower() == "s" ? "s" : "m")); sb.Append("}"); }
+            }
+        }
+        return sb.ToString();
+    }
+
+    static string ParseDxfCell(string raw, out bool hasDia, out string mat) {
+        hasDia = false;
+        mat = "";
+        if (raw == null) { return ""; }
+        string s = raw;
+        if (s.Contains("{\\Fgdt;n}") || s.Contains("{\\Fgdt;N}") || s.StartsWith("%%c") || s.StartsWith(DxfText.FromCodePoint(0xD8))) {
+            hasDia = true;
+            s = s.Replace("{\\Fgdt;n}", "").Replace("{\\Fgdt;N}", "").Replace("%%c", "").Replace(DxfText.FromCodePoint(0xD8), "");
+        }
+        if (s.Contains("{\\Fgdt;m}") || s.Contains("(M)")) { mat = "M"; s = s.Replace("{\\Fgdt;m}", "").Replace("(M)", ""); }
+        else if (s.Contains("{\\Fgdt;l}") || s.Contains("(L)")) { mat = "L"; s = s.Replace("{\\Fgdt;l}", "").Replace("(L)", ""); }
+        else if (s.Contains("{\\Fgdt;s}") || s.Contains("(S)")) { mat = "S"; s = s.Replace("{\\Fgdt;s}", "").Replace("(S)", ""); }
+        return DxfText.DecodeMText(s).Trim();
+    }
+
+    public static ToleranceEnt FromDxfString(P2 p, double h, double rotDeg, string dxfText) {
+        ToleranceEnt te = new ToleranceEnt(p, h);
+        te.Rot = Geo.NormDeg(rotDeg);
+        string src = dxfText == null ? "" : dxfText.Replace("\\P", "\n");
+        List<string> lines = src.Split("\n");
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            string ln = lines[li].Trim();
+            if (ln == "") { continue; }
+            List<string> cells = ln.Split("%%v");
+            TolRow r = new TolRow();
+            string s0 = cells.Count > 0 ? cells[0] : "";
+            int idx = s0.IndexOf("{\\Fgdt;");
+            if (idx >= 0 && idx + 7 < s0.Length) {
+                r.Sym = ToleranceEnt.CanonicalSym(s0.Substring(idx + 7, 1));
+            } else {
+                r.Sym = ToleranceEnt.CanonicalSym(s0);
+            }
+            if (cells.Count > 1) {
+                bool d1 = false; string m1 = "";
+                r.Val1 = ToleranceEnt.ParseDxfCell(cells[1], out d1, out m1);
+                r.Dia1 = d1; r.Mat1 = m1;
+            }
+            if (cells.Count > 2) {
+                bool dm = false; string mm = "";
+                r.Dat1 = ToleranceEnt.ParseDxfCell(cells[2], out dm, out mm);
+                r.DatMat1 = mm;
+            }
+            if (cells.Count > 3) {
+                bool dm = false; string mm = "";
+                r.Dat2 = ToleranceEnt.ParseDxfCell(cells[3], out dm, out mm);
+                r.DatMat2 = mm;
+            }
+            if (cells.Count > 4) {
+                bool dm = false; string mm = "";
+                r.Dat3 = ToleranceEnt.ParseDxfCell(cells[4], out dm, out mm);
+                r.DatMat3 = mm;
+            }
+            te.Rows.Add(r);
+        }
+        if (te.Rows.Count == 0) {
+            te.Rows.Add(new TolRow());
+        }
+        return te;
+    }
+
+    public override string Kind() { return "tolerance"; }
+
+    public override Entity Clone() {
+        ToleranceEnt e = new ToleranceEnt(P, H);
+        e.Rot = Rot;
+        for (int i = 0; i < Rows.Count; i = i + 1) { e.Rows.Add(Rows[i].Copy()); }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        double sf = t.ScaleFactor();
+        if (t.Mirrored()) {
+            double totalW = 0.0;
+            if (Rows.Count > 0) {
+                List<double> cw = new List<double>();
+                ComputeLayout(cw);
+                for (int i = 0; i < cw.Count; i = i + 1) { totalW = totalW + cw[i]; }
+            }
+            P = t.Apply(LocalToWorld(totalW, 0.0));
+            Rot = Geo.NormDeg(t.MapAngle(Rot) + 180.0);
+        } else {
+            P = t.Apply(P);
+            Rot = Geo.NormDeg(t.MapAngle(Rot));
+        }
+        H = Math.Max(0.1, H * sf);
+    }
+
+    P2 LocalToWorld(double lx, double ly) {
+        double r = Geo.Rad(Rot);
+        double c = Math.Cos(r);
+        double s = Math.Sin(r);
+        return new P2(P.X + lx * c - ly * s, P.Y + lx * s + ly * c);
+    }
+
+    void ComputeLayout(List<double> colWidths) {
+        double rowH = H * 2.0;
+        double pad = H * 1.2;
+        double symW = rowH;
+        double wTol1 = rowH * 1.4;
+        double wDat1 = 0.0;
+        double wDat2 = 0.0;
+        double wDat3 = 0.0;
+        for (int i = 0; i < Rows.Count; i = i + 1) {
+            TolRow r = Rows[i];
+            string t1 = r.FormatTol(true);
+            string t2 = r.FormatTol(false);
+            string tolText = t2 != "" ? t1 + " / " + t2 : t1;
+            double wt = TextEnt.MeasureApprox(tolText, H) * 1.22 + pad;
+            if (wt > wTol1) { wTol1 = wt; }
+            for (int di = 0; di < 3; di = di + 1) {
+                string dt = r.FormatDatum(di);
+                if (dt != "") {
+                    double wd = Math.Max(rowH * 1.0, TextEnt.MeasureApprox(dt, H) * 1.15 + pad);
+                    if (di == 0 && wd > wDat1) { wDat1 = wd; }
+                    if (di == 1 && wd > wDat2) { wDat2 = wd; }
+                    if (di == 2 && wd > wDat3) { wDat3 = wd; }
+                }
+            }
+        }
+        colWidths.Add(symW);
+        colWidths.Add(wTol1);
+        if (wDat1 > 0.0) { colWidths.Add(wDat1); }
+        if (wDat2 > 0.0) { colWidths.Add(wDat2); }
+        if (wDat3 > 0.0) { colWidths.Add(wDat3); }
+    }
+
+    void EmitSymbol(List<List<P2>> outp, string sym, double cx, double cy, double sz) {
+        double r = sz * 0.32;
+        if (sym == "pos") {
+            List<P2> circ = new List<P2>();
+            for (int i = 0; i <= 20; i = i + 1) {
+                double a = (double)i * Math.PI * 2.0 / 20.0;
+                circ.Add(LocalToWorld(cx + r * 0.72 * Math.Cos(a), cy + r * 0.72 * Math.Sin(a)));
+            }
+            outp.Add(circ);
+            AddSeg(outp, cx - r * 1.15, cy, cx + r * 1.15, cy);
+            AddSeg(outp, cx, cy - r * 1.15, cx, cy + r * 1.15);
+        } else if (sym == "perp") {
+            AddSeg(outp, cx - r, cy - r * 0.85, cx + r, cy - r * 0.85);
+            AddSeg(outp, cx, cy - r * 0.85, cx, cy + r);
+        } else if (sym == "par") {
+            AddSeg(outp, cx - r * 0.65, cy - r * 0.85, cx - r * 0.15, cy + r * 0.85);
+            AddSeg(outp, cx + r * 0.15, cy - r * 0.85, cx + r * 0.65, cy + r * 0.85);
+        } else if (sym == "flat") {
+            List<P2> pl = new List<P2>();
+            pl.Add(LocalToWorld(cx - r, cy - r * 0.55));
+            pl.Add(LocalToWorld(cx + r * 0.4, cy - r * 0.55));
+            pl.Add(LocalToWorld(cx + r, cy + r * 0.55));
+            pl.Add(LocalToWorld(cx - r * 0.4, cy + r * 0.55));
+            pl.Add(LocalToWorld(cx - r, cy - r * 0.55));
+            outp.Add(pl);
+        } else if (sym == "straight") {
+            AddSeg(outp, cx - r, cy, cx + r, cy);
+        } else if (sym == "circ") {
+            List<P2> circ = new List<P2>();
+            for (int i = 0; i <= 24; i = i + 1) {
+                double a = (double)i * Math.PI * 2.0 / 24.0;
+                circ.Add(LocalToWorld(cx + r * Math.Cos(a), cy + r * Math.Sin(a)));
+            }
+            outp.Add(circ);
+        } else if (sym == "cyl") {
+            List<P2> circ = new List<P2>();
+            for (int i = 0; i <= 20; i = i + 1) {
+                double a = (double)i * Math.PI * 2.0 / 20.0;
+                circ.Add(LocalToWorld(cx + r * 0.65 * Math.Cos(a), cy + r * 0.65 * Math.Sin(a)));
+            }
+            outp.Add(circ);
+            AddSeg(outp, cx - r * 0.95, cy - r * 0.8, cx - r * 0.35, cy + r * 0.8);
+            AddSeg(outp, cx + r * 0.35, cy - r * 0.8, cx + r * 0.95, cy + r * 0.8);
+        } else if (sym == "conc") {
+            for (int k = 0; k < 2; k = k + 1) {
+                double rr = k == 0 ? r : r * 0.52;
+                List<P2> circ = new List<P2>();
+                for (int i = 0; i <= 20; i = i + 1) {
+                    double a = (double)i * Math.PI * 2.0 / 20.0;
+                    circ.Add(LocalToWorld(cx + rr * Math.Cos(a), cy + rr * Math.Sin(a)));
+                }
+                outp.Add(circ);
+            }
+        } else if (sym == "sym") {
+            AddSeg(outp, cx - r, cy, cx + r, cy);
+            AddSeg(outp, cx - r * 0.55, cy + r * 0.45, cx + r * 0.55, cy + r * 0.45);
+            AddSeg(outp, cx - r * 0.55, cy - r * 0.45, cx + r * 0.55, cy - r * 0.45);
+        } else if (sym == "ang") {
+            List<P2> pl = new List<P2>();
+            pl.Add(LocalToWorld(cx + r * 0.9, cy + r * 0.75));
+            pl.Add(LocalToWorld(cx - r * 0.9, cy - r * 0.65));
+            pl.Add(LocalToWorld(cx + r * 0.9, cy - r * 0.65));
+            outp.Add(pl);
+        } else if (sym == "prof_line" || sym == "prof_surf") {
+            List<P2> arc = new List<P2>();
+            for (int i = 0; i <= 16; i = i + 1) {
+                double a = (double)i * Math.PI / 16.0;
+                arc.Add(LocalToWorld(cx + r * Math.Cos(a), cy - r * 0.35 + r * Math.Sin(a)));
+            }
+            if (sym == "prof_surf") {
+                arc.Add(LocalToWorld(cx - r, cy - r * 0.35));
+            }
+            outp.Add(arc);
+        } else if (sym == "runout" || sym == "total_runout") {
+            AddSeg(outp, cx - r * 0.85, cy - r * 0.8, cx + r * 0.35, cy + r * 0.75);
+            AddSeg(outp, cx + r * 0.35, cy + r * 0.75, cx - r * 0.1, cy + r * 0.65);
+            AddSeg(outp, cx + r * 0.35, cy + r * 0.75, cx + r * 0.35, cy + r * 0.25);
+            if (sym == "total_runout") {
+                AddSeg(outp, cx - r * 0.15, cy - r * 0.8, cx + r * 0.95, cy + r * 0.75);
+                AddSeg(outp, cx + r * 0.95, cy + r * 0.75, cx + r * 0.5, cy + r * 0.65);
+                AddSeg(outp, cx + r * 0.95, cy + r * 0.75, cx + r * 0.95, cy + r * 0.25);
+                AddSeg(outp, cx - r * 0.85, cy - r * 0.8, cx - r * 0.15, cy - r * 0.8);
+            }
+        }
+    }
+
+    void AddSeg(List<List<P2>> outp, double x0, double y0, double x1, double y1) {
+        List<P2> pl = new List<P2>();
+        pl.Add(LocalToWorld(x0, y0));
+        pl.Add(LocalToWorld(x1, y1));
+        outp.Add(pl);
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        if (Rows.Count == 0) { return; }
+        List<double> cw = new List<double>();
+        ComputeLayout(cw);
+        double rowH = H * 2.0;
+        double totalW = 0.0;
+        for (int i = 0; i < cw.Count; i = i + 1) { totalW = totalW + cw[i]; }
+        double totalH = rowH * (double)Rows.Count;
+        // 外框
+        List<P2> outer = new List<P2>();
+        outer.Add(LocalToWorld(0.0, 0.0));
+        outer.Add(LocalToWorld(totalW, 0.0));
+        outer.Add(LocalToWorld(totalW, -totalH));
+        outer.Add(LocalToWorld(0.0, -totalH));
+        outer.Add(LocalToWorld(0.0, 0.0));
+        outp.Add(outer);
+        // 行分隔线
+        for (int r = 1; r < Rows.Count; r = r + 1) {
+            double y = -(double)r * rowH;
+            AddSeg(outp, 0.0, y, totalW, y);
+        }
+        // 列分隔线
+        double x = 0.0;
+        for (int c = 0; c + 1 < cw.Count; c = c + 1) {
+            x = x + cw[c];
+            AddSeg(outp, x, 0.0, x, -totalH);
+        }
+        // 每行的几何特征矢量符号
+        for (int r = 0; r < Rows.Count; r = r + 1) {
+            double cy = -((double)r + 0.5) * rowH;
+            EmitSymbol(outp, Rows[r].Sym, cw[0] * 0.5, cy, rowH);
+        }
+    }
+
+    public List<TextEnt> LabelTexts() {
+        List<TextEnt> outp = new List<TextEnt>();
+        if (Rows.Count == 0) { return outp; }
+        List<double> cw = new List<double>();
+        ComputeLayout(cw);
+        double rowH = H * 2.0;
+        double rad = Geo.Rad(Rot);
+        double ca = Math.Cos(rad);
+        double sa = Math.Sin(rad);
+        for (int r = 0; r < Rows.Count; r = r + 1) {
+            TolRow row = Rows[r];
+            double cy = -((double)r + 0.5) * rowH;
+            double x = cw[0];
+            for (int c = 1; c < cw.Count; c = c + 1) {
+                string txt = "";
+                if (c == 1) {
+                    string t1 = row.FormatTol(true);
+                    string t2 = row.FormatTol(false);
+                    txt = t2 != "" ? t1 + " / " + t2 : t1;
+                } else {
+                    txt = row.FormatDatum(c - 2);
+                }
+                if (txt != "") {
+                    double tw = TextEnt.MeasureApprox(txt, H) * 1.18;
+                    double lx = x + Math.Max(H * 0.3, (cw[c] - tw) * 0.5);
+                    double ly = cy - H * 0.5;
+                    P2 wp = new P2(P.X + lx * ca - ly * sa, P.Y + lx * sa + ly * ca);
+                    TextEnt te = new TextEnt(wp, H, txt);
+                    te.Rot = Rot;
+                    CopyStyleTo(te);
+                    outp.Add(te);
+                }
+                x = x + cw[c];
+            }
+        }
+        return outp;
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.Insert));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.Put("p", Entity.PointJson(P));
+        o.PutDouble("h", H);
+        if (Math.Abs(Rot) > 1e-9) { o.PutDouble("rot", Rot); }
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Rows.Count; i = i + 1) {
+            TolRow r = Rows[i];
+            JsonValue ro = JsonValue.NewObject();
+            ro.PutStr("sym", r.Sym);
+            if (r.Dia1) { ro.PutBool("d1", true); }
+            ro.PutStr("v1", r.Val1);
+            if (r.Mat1 != "") { ro.PutStr("m1", r.Mat1); }
+            if (r.Val2 != "") {
+                if (r.Dia2) { ro.PutBool("d2", true); }
+                ro.PutStr("v2", r.Val2);
+                if (r.Mat2 != "") { ro.PutStr("m2", r.Mat2); }
+            }
+            if (r.Dat1 != "") { ro.PutStr("dat1", r.Dat1); }
+            if (r.DatMat1 != "") { ro.PutStr("dm1", r.DatMat1); }
+            if (r.Dat2 != "") { ro.PutStr("dat2", r.Dat2); }
+            if (r.DatMat2 != "") { ro.PutStr("dm2", r.DatMat2); }
+            if (r.Dat3 != "") { ro.PutStr("dat3", r.Dat3); }
+            if (r.DatMat3 != "") { ro.PutStr("dm3", r.DatMat3); }
+            arr.Append(ro);
+        }
+        o.Put("rows", arr);
+    }
+
+    public static ToleranceEnt FromJson(JsonValue o) {
+        ToleranceEnt te = new ToleranceEnt(Entity.ReadPoint(o, "p"), o.Double("h", 3.5));
+        te.Rot = o.Double("rot", 0.0);
+        JsonValue arr = o.Get("rows");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue ro = arr.At(i);
+                TolRow r = new TolRow();
+                r.Sym = ro.Str("sym", "pos");
+                r.Dia1 = ro.Bool("d1", false);
+                r.Val1 = ro.Str("v1", "");
+                r.Mat1 = ro.Str("m1", "");
+                r.Dia2 = ro.Bool("d2", false);
+                r.Val2 = ro.Str("v2", "");
+                r.Mat2 = ro.Str("m2", "");
+                r.Dat1 = ro.Str("dat1", "");
+                r.DatMat1 = ro.Str("dm1", "");
+                r.Dat2 = ro.Str("dat2", "");
+                r.DatMat2 = ro.Str("dm2", "");
+                r.Dat3 = ro.Str("dat3", "");
+                r.DatMat3 = ro.Str("dm3", "");
+                te.Rows.Add(r);
+            }
+        }
+        return te;
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Position|" + P.ToText());
+        outp.Add("Rows|" + Convert.ToString(Rows.Count));
+        if (Rows.Count > 0) {
+            outp.Add("Symbol|" + Rows[0].Sym);
+            outp.Add("Tolerance|" + Rows[0].FormatTol(true));
+        }
+        outp.Add("Text height|" + Geo.Fmt(H));
+    }
+}
+
+// 表格单元格。
+public class TableCell {
+    public string Text = "";
+    public string FieldExpr = "";
+    public int Align = 1;  // 0=左, 1=中, 2=右
+    public int SpanR = 1;  // >1 表示向右/向下合并主格
+    public int SpanC = 1;
+    public int MasterR = -1; // >=0 表示被 (MasterR, MasterC) 合并覆盖
+    public int MasterC = -1;
+
+    public TableCell Copy() {
+        TableCell c = new TableCell();
+        c.Text = Text; c.FieldExpr = FieldExpr; c.Align = Align;
+        c.SpanR = SpanR; c.SpanC = SpanC;
+        c.MasterR = MasterR; c.MasterC = MasterC;
+        return c;
+    }
+
+    public bool IsMergedChild() { return MasterR >= 0 && MasterC >= 0; }
+}
+
+// 原生工程表格（支持行列尺寸、合并单元格、CSV 互导、BOM 明细表自动生成、DXF ACAD_TABLE）。
+public class TableEnt : Entity {
+    public P2 P;
+    public int Rows;
+    public int Cols;
+    public double TextH = 3.0;
+    public double Rot = 0.0;
+    public List<double> ColWidths;
+    public List<double> RowHeights;
+    public List<TableCell> Cells;
+
+    public TableEnt(P2 p, int rows, int cols, double colW, double rowH, double textH) {
+        P = p.Copy();
+        Rows = rows < 1 ? 1 : rows;
+        Cols = cols < 1 ? 1 : cols;
+        TextH = textH > 0.1 ? textH : 3.0;
+        double cw = colW > 1.0 ? colW : TextH * 8.0;
+        double rh = rowH > 1.0 ? rowH : TextH * 2.2;
+        ColWidths = new List<double>();
+        RowHeights = new List<double>();
+        Cells = new List<TableCell>();
+        for (int c = 0; c < Cols; c = c + 1) { ColWidths.Add(cw); }
+        for (int r = 0; r < Rows; r = r + 1) { RowHeights.Add(rh); }
+        for (int i = 0; i < Rows * Cols; i = i + 1) { Cells.Add(new TableCell()); }
+        Layer = "0"; Color = 0;
+    }
+
+    public TableCell CellAt(int r, int c) {
+        if (r < 0 || r >= Rows || c < 0 || c >= Cols) { return null; }
+        return Cells[r * Cols + c];
+    }
+
+    public string CellText(int r, int c) {
+        TableCell cell = CellAt(r, c);
+        return cell != null ? cell.Text : "";
+    }
+
+    public void SetCell(int r, int c, string text) {
+        TableCell cell = CellAt(r, c);
+        if (cell == null) { return; }
+        cell.Text = text == null ? "" : text;
+        GeometryChanged();
+    }
+
+    public void SetCellAlign(int r, int c, int align) {
+        TableCell cell = CellAt(r, c);
+        if (cell == null) { return; }
+        cell.Align = align;
+        GeometryChanged();
+    }
+
+    public bool Merge(int r0, int c0, int r1, int c1) {
+        if (r0 > r1) { int t = r0; r0 = r1; r1 = t; }
+        if (c0 > c1) { int t = c0; c0 = c1; c1 = t; }
+        if (r0 < 0 || c0 < 0 || r1 >= Rows || c1 >= Cols) { return false; }
+        if (r0 == r1 && c0 == c1) { return false; }
+        TableCell master = CellAt(r0, c0);
+        if (master == null) { return false; }
+        master.MasterR = -1; master.MasterC = -1;
+        master.SpanR = r1 - r0 + 1;
+        master.SpanC = c1 - c0 + 1;
+        for (int r = r0; r <= r1; r = r + 1) {
+            for (int c = c0; c <= c1; c = c + 1) {
+                if (r == r0 && c == c0) { continue; }
+                TableCell ch = CellAt(r, c);
+                if (ch == null) { continue; }
+                ch.MasterR = r0; ch.MasterC = c0;
+                ch.SpanR = 1; ch.SpanC = 1;
+            }
+        }
+        GeometryChanged();
+        return true;
+    }
+
+    public string ToCsv() {
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r < Rows; r = r + 1) {
+            for (int c = 0; c < Cols; c = c + 1) {
+                if (c > 0) { sb.Append(","); }
+                string t = CellText(r, c);
+                if (t.Contains(",") || t.Contains("\"") || t.Contains("\n")) {
+                    sb.Append("\"");
+                    sb.Append(t.Replace("\"", "\"\""));
+                    sb.Append("\"");
+                } else {
+                    sb.Append(t);
+                }
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    public static TableEnt FromCsv(string csv, P2 origin, double colW, double rowH, double textH) {
+        List<List<string>> rows = new List<List<string>>();
+        string norm = csv == null ? "" : csv.Replace("\r\n", "\n").Replace("\r", "\n");
+        List<string> lines = norm.Split("\n");
+        int maxCols = 1;
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            string ln = lines[li];
+            if (ln.Trim() == "" && li == lines.Count - 1) { continue; }
+            List<string> cols = TableEnt.ParseCsvLine(ln);
+            if (cols.Count > maxCols) { maxCols = cols.Count; }
+            rows.Add(cols);
+        }
+        if (rows.Count == 0) { rows.Add(new List<string>()); }
+        TableEnt tb = new TableEnt(origin, rows.Count, maxCols, colW, rowH, textH);
+        for (int r = 0; r < rows.Count; r = r + 1) {
+            for (int c = 0; c < rows[r].Count; c = c + 1) {
+                tb.SetCell(r, c, rows[r][c]);
+            }
+        }
+        tb.AutoFitWidths();
+        return tb;
+    }
+
+    static List<string> ParseCsvLine(string ln) {
+        List<string> outp = new List<string>();
+        StringBuilder cur = new StringBuilder();
+        bool inQ = false;
+        int i = 0;
+        while (i < ln.Length) {
+            string ch = ln.Substring(i, 1);
+            if (inQ) {
+                if (ch == "\"") {
+                    if (i + 1 < ln.Length && ln.Substring(i + 1, 1) == "\"") {
+                        cur.Append("\"");
+                        i = i + 2;
+                        continue;
+                    }
+                    inQ = false;
+                } else {
+                    cur.Append(ch);
+                }
+            } else {
+                if (ch == "\"") { inQ = true; }
+                else if (ch == ",") { outp.Add(cur.ToString()); cur = new StringBuilder(); }
+                else { cur.Append(ch); }
+            }
+            i = i + 1;
+        }
+        outp.Add(cur.ToString());
+        return outp;
+    }
+
+    public void AutoFitWidths() {
+        for (int c = 0; c < Cols; c = c + 1) {
+            double best = TextH * 4.0;
+            for (int r = 0; r < Rows; r = r + 1) {
+                TableCell cell = CellAt(r, c);
+                if (cell == null || cell.IsMergedChild() || cell.SpanC > 1) { continue; }
+                double w = TextEnt.MeasureApprox(cell.Text, TextH) * 1.22 + TextH * 2.2;
+                if (w > best) { best = w; }
+            }
+            ColWidths[c] = best;
+        }
+        // 确保横向合并单元格（如标题行）总宽也不溢出
+        for (int r = 0; r < Rows; r = r + 1) {
+            for (int c = 0; c < Cols; c = c + 1) {
+                TableCell cell = CellAt(r, c);
+                if (cell == null || cell.IsMergedChild() || cell.SpanC <= 1) { continue; }
+                double need = TextEnt.MeasureApprox(cell.Text, TextH) * 1.22 + TextH * 2.2;
+                double cur = 0.0;
+                int span = 0;
+                for (int cc = c; cc < c + cell.SpanC && cc < Cols; cc = cc + 1) { cur = cur + ColWidths[cc]; span = span + 1; }
+                if (span > 0 && need > cur) {
+                    double add = (need - cur) / (double)span;
+                    for (int cc = c; cc < c + cell.SpanC && cc < Cols; cc = cc + 1) { ColWidths[cc] = ColWidths[cc] + add; }
+                }
+            }
+        }
+        GeometryChanged();
+    }
+
+    // 根据当前文档里的块插入或图层统计生成 BOM 明细表。
+    public static TableEnt BuildBom(Document doc, P2 origin, double textH) {
+        Dictionary<string, int> counts = new Dictionary<string, int>();
+        List<string> keys = new List<string>();
+        List<string> kinds = new List<string>();
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (!doc.IsVisible(e)) { continue; }
+            if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                string k = "BLK:" + ins.Def.Name;
+                if (!counts.ContainsKey(k)) {
+                    counts.Add(k, 1);
+                    keys.Add(k);
+                    kinds.Add(ins.Def.Name);
+                } else {
+                    counts[k] = counts[k] + 1;
+                }
+            }
+        }
+        if (keys.Count == 0) {
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                Entity e = doc.Entities[i];
+                if (!doc.IsVisible(e)) { continue; }
+                string k = e.Kind() + "@" + e.Layer;
+                if (!counts.ContainsKey(k)) {
+                    counts.Add(k, 1);
+                    keys.Add(k);
+                    kinds.Add(e.Kind() + " (" + e.Layer + ")");
+                } else {
+                    counts[k] = counts[k] + 1;
+                }
+            }
+        }
+        int nRows = keys.Count + 2; // Title + Header + items
+        double th = textH > 0.1 ? textH : 3.0;
+        TableEnt tb = new TableEnt(origin, nRows, 3, th * 10.0, th * 2.2, th);
+        tb.SetCell(0, 0, "BOM / PART LIST");
+        tb.Merge(0, 0, 0, 2);
+        tb.SetCell(1, 0, "NO.");
+        tb.SetCell(1, 1, "ITEM / LAYER");
+        tb.SetCell(1, 2, "QTY");
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            tb.SetCell(i + 2, 0, Convert.ToString(i + 1));
+            tb.SetCell(i + 2, 1, kinds[i]);
+            tb.SetCellAlign(i + 2, 1, 0);
+            tb.SetCell(i + 2, 2, Convert.ToString(counts[keys[i]]));
+        }
+        tb.AutoFitWidths();
+        return tb;
+    }
+
+    public override string Kind() { return "table"; }
+
+    public override Entity Clone() {
+        TableEnt t = new TableEnt(P, Rows, Cols, 10.0, 5.0, TextH);
+        t.Rot = Rot;
+        for (int c = 0; c < Cols; c = c + 1) { t.ColWidths[c] = ColWidths[c]; }
+        for (int r = 0; r < Rows; r = r + 1) { t.RowHeights[r] = RowHeights[r]; }
+        for (int i = 0; i < Cells.Count; i = i + 1) { t.Cells[i] = Cells[i].Copy(); }
+        CopyBaseTo(t);
+        return t;
+    }
+
+    protected override void DoTransform(Xform t) {
+        double sf = t.ScaleFactor();
+        if (t.Mirrored()) {
+            P = t.Apply(LocalToWorld(TotalW(), 0.0));
+            Rot = Geo.NormDeg(t.MapAngle(Rot) + 180.0);
+        } else {
+            P = t.Apply(P);
+            Rot = Geo.NormDeg(t.MapAngle(Rot));
+        }
+        TextH = Math.Max(0.1, TextH * sf);
+        for (int c = 0; c < Cols; c = c + 1) { ColWidths[c] = ColWidths[c] * sf; }
+        for (int r = 0; r < Rows; r = r + 1) { RowHeights[r] = RowHeights[r] * sf; }
+    }
+
+    P2 LocalToWorld(double lx, double ly) {
+        double r = Geo.Rad(Rot);
+        double c = Math.Cos(r);
+        double s = Math.Sin(r);
+        return new P2(P.X + lx * c - ly * s, P.Y + lx * s + ly * c);
+    }
+
+    double TotalW() {
+        double w = 0.0;
+        for (int c = 0; c < Cols; c = c + 1) { w = w + ColWidths[c]; }
+        return w;
+    }
+
+    double TotalH() {
+        double h = 0.0;
+        for (int r = 0; r < Rows; r = r + 1) { h = h + RowHeights[r]; }
+        return h;
+    }
+
+    double ColX(int col) {
+        double x = 0.0;
+        for (int c = 0; c < col && c < Cols; c = c + 1) { x = x + ColWidths[c]; }
+        return x;
+    }
+
+    double RowY(int row) {
+        double y = 0.0;
+        for (int r = 0; r < row && r < Rows; r = r + 1) { y = y - RowHeights[r]; }
+        return y;
+    }
+
+    bool SameMaster(int r1, int c1, int r2, int c2) {
+        TableCell a = CellAt(r1, c1);
+        TableCell b = CellAt(r2, c2);
+        if (a == null || b == null) { return false; }
+        int mr1 = a.IsMergedChild() ? a.MasterR : r1;
+        int mc1 = a.IsMergedChild() ? a.MasterC : c1;
+        int mr2 = b.IsMergedChild() ? b.MasterR : r2;
+        int mc2 = b.IsMergedChild() ? b.MasterC : c2;
+        return mr1 == mr2 && mc1 == mc2;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        double tw = TotalW();
+        double th = TotalH();
+        List<P2> outer = new List<P2>();
+        outer.Add(LocalToWorld(0.0, 0.0));
+        outer.Add(LocalToWorld(tw, 0.0));
+        outer.Add(LocalToWorld(tw, -th));
+        outer.Add(LocalToWorld(0.0, -th));
+        outer.Add(LocalToWorld(0.0, 0.0));
+        outp.Add(outer);
+        // 内部水平格线（跳过同一合并块内部）
+        for (int r = 1; r < Rows; r = r + 1) {
+            double y = RowY(r);
+            for (int c = 0; c < Cols; c = c + 1) {
+                if (SameMaster(r - 1, c, r, c)) { continue; }
+                List<P2> seg = new List<P2>();
+                seg.Add(LocalToWorld(ColX(c), y));
+                seg.Add(LocalToWorld(ColX(c) + ColWidths[c], y));
+                outp.Add(seg);
+            }
+        }
+        // 内部竖直格线（跳过同一合并块内部）
+        for (int c = 1; c < Cols; c = c + 1) {
+            double x = ColX(c);
+            for (int r = 0; r < Rows; r = r + 1) {
+                if (SameMaster(r, c - 1, r, c)) { continue; }
+                List<P2> seg = new List<P2>();
+                seg.Add(LocalToWorld(x, RowY(r)));
+                seg.Add(LocalToWorld(x, RowY(r) - RowHeights[r]));
+                outp.Add(seg);
+            }
+        }
+    }
+
+    public List<TextEnt> LabelTexts() {
+        List<TextEnt> outp = new List<TextEnt>();
+        double rad = Geo.Rad(Rot);
+        double ca = Math.Cos(rad);
+        double sa = Math.Sin(rad);
+        for (int r = 0; r < Rows; r = r + 1) {
+            for (int c = 0; c < Cols; c = c + 1) {
+                TableCell cell = CellAt(r, c);
+                if (cell == null || cell.IsMergedChild() || cell.Text == "") { continue; }
+                double x0 = ColX(c);
+                double y0 = RowY(r);
+                double w = 0.0;
+                for (int cc = c; cc < c + cell.SpanC && cc < Cols; cc = cc + 1) { w = w + ColWidths[cc]; }
+                double h = 0.0;
+                for (int rr = r; rr < r + cell.SpanR && rr < Rows; rr = rr + 1) { h = h + RowHeights[rr]; }
+                double tw = TextEnt.MeasureApprox(cell.Text, TextH) * 1.18;
+                double pad = TextH * 0.5;
+                double lx = x0 + pad;
+                if (cell.Align == 1) { lx = x0 + Math.Max(pad, (w - tw) * 0.5); }
+                else if (cell.Align == 2) { lx = x0 + Math.Max(pad, w - tw - pad); }
+                double ly = y0 - h * 0.5 - TextH * 0.5;
+                P2 wp = new P2(P.X + lx * ca - ly * sa, P.Y + lx * sa + ly * ca);
+                TextEnt te = new TextEnt(wp, TextH, cell.Text);
+                te.Rot = Rot;
+                CopyStyleTo(te);
+                outp.Add(te);
+            }
+        }
+        return outp;
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.End));
+        outp.Add(new SnapPoint(LocalToWorld(TotalW(), -TotalH()), SnapKind.End));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.Put("p", Entity.PointJson(P));
+        o.PutInt("rows", Rows);
+        o.PutInt("cols", Cols);
+        o.PutDouble("th", TextH);
+        if (Math.Abs(Rot) > 1e-9) { o.PutDouble("rot", Rot); }
+        JsonValue cw = JsonValue.NewArray();
+        for (int c = 0; c < Cols; c = c + 1) { cw.AppendDouble(ColWidths[c]); }
+        o.Put("cw", cw);
+        JsonValue rh = JsonValue.NewArray();
+        for (int r = 0; r < Rows; r = r + 1) { rh.AppendDouble(RowHeights[r]); }
+        o.Put("rh", rh);
+        JsonValue ca = JsonValue.NewArray();
+        for (int i = 0; i < Cells.Count; i = i + 1) {
+            TableCell cell = Cells[i];
+            JsonValue co = JsonValue.NewObject();
+            if (cell.Text != "") { co.PutStr("t", cell.Text); }
+            if (cell.FieldExpr != "") { co.PutStr("f", cell.FieldExpr); }
+            if (cell.Align != 1) { co.PutInt("a", cell.Align); }
+            if (cell.SpanR != 1) { co.PutInt("sr", cell.SpanR); }
+            if (cell.SpanC != 1) { co.PutInt("sc", cell.SpanC); }
+            if (cell.MasterR >= 0) { co.PutInt("mr", cell.MasterR); }
+            if (cell.MasterC >= 0) { co.PutInt("mc", cell.MasterC); }
+            ca.Append(co);
+        }
+        o.Put("cells", ca);
+    }
+
+    public static TableEnt FromJson(JsonValue o) {
+        int r = o.Int("rows", 1);
+        int c = o.Int("cols", 1);
+        TableEnt tb = new TableEnt(Entity.ReadPoint(o, "p"), r, c, 20.0, 6.0, o.Double("th", 3.0));
+        tb.Rot = o.Double("rot", 0.0);
+        JsonValue cw = o.Get("cw");
+        if (cw != null && cw.IsArray()) {
+            for (int i = 0; i < cw.Count() && i < tb.Cols; i = i + 1) { tb.ColWidths[i] = cw.At(i).AsDouble(tb.ColWidths[i]); }
+        }
+        JsonValue rh = o.Get("rh");
+        if (rh != null && rh.IsArray()) {
+            for (int i = 0; i < rh.Count() && i < tb.Rows; i = i + 1) { tb.RowHeights[i] = rh.At(i).AsDouble(tb.RowHeights[i]); }
+        }
+        JsonValue ca = o.Get("cells");
+        if (ca != null && ca.IsArray()) {
+            for (int i = 0; i < ca.Count() && i < tb.Cells.Count; i = i + 1) {
+                JsonValue co = ca.At(i);
+                TableCell cell = tb.Cells[i];
+                cell.Text = co.Str("t", "");
+                cell.FieldExpr = co.Str("f", "");
+                cell.Align = co.Int("a", 1);
+                cell.SpanR = co.Int("sr", 1);
+                cell.SpanC = co.Int("sc", 1);
+                cell.MasterR = co.Int("mr", -1);
+                cell.MasterC = co.Int("mc", -1);
+            }
+        }
+        return tb;
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Origin|" + P.ToText());
+        outp.Add("Rows|" + Convert.ToString(Rows));
+        outp.Add("Columns|" + Convert.ToString(Cols));
+        outp.Add("Text height|" + Geo.Fmt(TextH));
+    }
+}
+
+// 区域覆盖遮罩（WIPEOUT）：多边形内部使用背景色/纸白遮挡下方图形，可选显示边框。
+public class WipeoutEnt : Entity {
+    public List<P2> Pts;
+    public bool ShowFrame = true;
+
+    public WipeoutEnt(List<P2> pts, bool showFrame) {
+        Pts = new List<P2>();
+        for (int i = 0; i < pts.Count; i = i + 1) { Pts.Add(pts[i].Copy()); }
+        ShowFrame = showFrame;
+        Layer = "0"; Color = 0;
+    }
+
+    public override string Kind() { return "wipeout"; }
+
+    public override Entity Clone() {
+        WipeoutEnt e = new WipeoutEnt(Pts, ShowFrame);
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        for (int i = 0; i < Pts.Count; i = i + 1) { Pts[i] = t.Apply(Pts[i]); }
+    }
+
+    public bool ContainsPoint(P2 p) {
+        if (Pts.Count < 3) { return false; }
+        bool inside = false;
+        int n = Pts.Count;
+        int j = n - 1;
+        for (int i = 0; i < n; i = i + 1) {
+            double xi = Pts[i].X; double yi = Pts[i].Y;
+            double xj = Pts[j].X; double yj = Pts[j].Y;
+            if (((yi > p.Y) != (yj > p.Y)) && (p.X < (xj - xi) * (p.Y - yi) / ((yj - yi) + 1e-30) + xi)) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        return inside;
+    }
+
+    public override void AddExtraBounds(BBox b) {
+        for (int i = 0; i < Pts.Count; i = i + 1) { b.AddPoint(Pts[i]); }
+    }
+
+    public override double Distance(P2 p, double tol) {
+        if (ContainsPoint(p)) { return 0.0; }
+        double best = 1e300;
+        for (int i = 0; i < Pts.Count; i = i + 1) {
+            P2 a = Pts[i];
+            P2 b = Pts[(i + 1) % Pts.Count];
+            double d = Geo.DistToSegment(p.X, p.Y, a.X, a.Y, b.X, b.Y);
+            if (d < best) { best = d; }
+        }
+        return best;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        if (!ShowFrame || Pts.Count < 3) { return; }
+        List<P2> pl = new List<P2>();
+        for (int i = 0; i < Pts.Count; i = i + 1) { pl.Add(Pts[i].Copy()); }
+        pl.Add(Pts[0].Copy());
+        outp.Add(pl);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        for (int i = 0; i < Pts.Count; i = i + 1) { outp.Add(new SnapPoint(Pts[i], SnapKind.End)); }
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.PutBool("frame", ShowFrame);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Pts.Count; i = i + 1) { arr.Append(Entity.PointJson(Pts[i])); }
+        o.Put("pts", arr);
+    }
+
+    public static WipeoutEnt FromJson(JsonValue o) {
+        List<P2> pts = new List<P2>();
+        JsonValue arr = o.Get("pts");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue pa = arr.At(i);
+                if (pa != null && pa.IsArray() && pa.Count() >= 2) {
+                    pts.Add(new P2(pa.At(0).AsDouble(0.0), pa.At(1).AsDouble(0.0)));
+                }
+            }
+        }
+        return new WipeoutEnt(pts, o.Bool("frame", true));
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Vertices|" + Convert.ToString(Pts.Count));
+        outp.Add("Frame|" + (ShowFrame ? "On" : "Off"));
+    }
+}
+
+// 光栅参考底图实体（对应 DXF IMAGE + IMAGEDEF）。
+public class ImageEnt : Entity {
+    public P2 P;
+    public double W = 100.0;
+    public double H = 100.0;
+    public double Rot = 0.0;
+    public string FilePath = "";
+    public int PixelW = 0;
+    public int PixelH = 0;
+    public int Fade = 0;          // 0..90 淡显百分比
+    public bool ShowFrame = true;
+    public bool Clipped = false;
+    public List<P2> ClipPts;      // 归一化局部裁剪边界 (0..1)
+
+    public ImageEnt(P2 p, double w, double h, string path) {
+        P = p.Copy();
+        W = w > 1e-6 ? w : 100.0;
+        H = h;
+        FilePath = path == null ? "" : path;
+        ClipPts = new List<P2>();
+        Layer = "0"; Color = 0;
+        EnsureMetrics();
+        if (H <= 1e-6) { H = PixelW > 0 && PixelH > 0 ? W * (double)PixelH / (double)PixelW : W; }
+    }
+
+    public void EnsureMetrics() {
+        if ((PixelW <= 0 || PixelH <= 0) && FilePath != "" && File.Exists(FilePath)) {
+            int pw = ImageCodec.Width(FilePath);
+            int ph = ImageCodec.Height(FilePath);
+            if (pw > 0 && ph > 0) {
+                PixelW = pw;
+                PixelH = ph;
+            }
+        }
+    }
+
+    public override string Kind() { return "image"; }
+
+    public override Entity Clone() {
+        ImageEnt e = new ImageEnt(P, W, H, FilePath);
+        e.Rot = Rot;
+        e.PixelW = PixelW;
+        e.PixelH = PixelH;
+        e.Fade = Fade;
+        e.ShowFrame = ShowFrame;
+        e.Clipped = Clipped;
+        for (int i = 0; i < ClipPts.Count; i = i + 1) { e.ClipPts.Add(ClipPts[i].Copy()); }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        double sf = t.ScaleFactor();
+        if (t.Mirrored()) {
+            P = t.Apply(LocalToWorld(W, 0.0));
+            Rot = Geo.NormDeg(t.MapAngle(Rot) + 180.0);
+            for (int i = 0; i < ClipPts.Count; i = i + 1) {
+                ClipPts[i] = new P2(1.0 - ClipPts[i].X, ClipPts[i].Y);
+            }
+        } else {
+            P = t.Apply(P);
+            Rot = Geo.NormDeg(t.MapAngle(Rot));
+        }
+        W = Math.Max(1e-6, W * sf);
+        H = Math.Max(1e-6, H * sf);
+    }
+
+    public P2 LocalToWorld(double lx, double ly) {
+        double r = Geo.Rad(Rot);
+        double ca = Math.Cos(r);
+        double sa = Math.Sin(r);
+        return new P2(P.X + lx * ca - ly * sa, P.Y + lx * sa + ly * ca);
+    }
+
+    public bool HasClip() {
+        return Clipped && ClipPts != null && ClipPts.Count >= 3;
+    }
+
+    public List<P2> Corners() {
+        List<P2> pts = new List<P2>();
+        pts.Add(LocalToWorld(0.0, 0.0));
+        pts.Add(LocalToWorld(W, 0.0));
+        pts.Add(LocalToWorld(W, H));
+        pts.Add(LocalToWorld(0.0, H));
+        return pts;
+    }
+
+    // 完整未裁剪矩形的世界外包框（供渲染器保持完整图像 UV 空间对齐）。
+    public BBox FrameBounds() {
+        BBox b = new BBox();
+        List<P2> cs = Corners();
+        for (int i = 0; i < cs.Count; i = i + 1) { b.AddPoint(cs[i]); }
+        return b;
+    }
+
+    // 可见外框世界多边形：启用裁剪时为 ClipPts 映射结果，否则为四角矩形。
+    public List<P2> BoundaryWorld() {
+        if (!HasClip()) { return Corners(); }
+        List<P2> pts = new List<P2>();
+        for (int i = 0; i < ClipPts.Count; i = i + 1) {
+            pts.Add(LocalToWorld(ClipPts[i].X * W, ClipPts[i].Y * H));
+        }
+        return pts;
+    }
+
+    public bool ContainsPoint(P2 q) {
+        double dx = q.X - P.X;
+        double dy = q.Y - P.Y;
+        double r = Geo.Rad(Rot);
+        double ca = Math.Cos(r);
+        double sa = Math.Sin(r);
+        double lx = dx * ca + dy * sa;
+        double ly = -dx * sa + dy * ca;
+        if (lx < 0.0 || lx > W || ly < 0.0 || ly > H) { return false; }
+        if (HasClip()) {
+            return Geo.PointInPoly(new P2(lx / W, ly / H), ClipPts);
+        }
+        return true;
+    }
+
+    public override void AddExtraBounds(BBox b) {
+        List<P2> cs = BoundaryWorld();
+        for (int i = 0; i < cs.Count; i = i + 1) { b.AddPoint(cs[i]); }
+    }
+
+    public override double Distance(P2 q, double tol) {
+        if (ContainsPoint(q)) { return 0.0; }
+        List<P2> cs = BoundaryWorld();
+        double best = 1e300;
+        for (int i = 0; i < cs.Count; i = i + 1) {
+            P2 a = cs[i];
+            P2 b = cs[(i + 1) % cs.Count];
+            double d = Geo.DistToSegment(q.X, q.Y, a.X, a.Y, b.X, b.Y);
+            if (d < best) { best = d; }
+        }
+        return best;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        if (!ShowFrame) { return; }
+        List<P2> cs = BoundaryWorld();
+        if (cs.Count >= 3) {
+            cs.Add(cs[0].Copy());
+            outp.Add(cs);
+        }
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        List<P2> cs = BoundaryWorld();
+        for (int i = 0; i < cs.Count; i = i + 1) { outp.Add(new SnapPoint(cs[i], SnapKind.End)); }
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.Put("p", Entity.PointJson(P));
+        o.PutDouble("w", W);
+        o.PutDouble("h", H);
+        o.PutDouble("rot", Rot);
+        o.PutStr("path", FilePath);
+        o.PutInt("pw", PixelW);
+        o.PutInt("ph", PixelH);
+        o.PutInt("fade", Fade);
+        o.PutBool("frame", ShowFrame);
+        o.PutBool("clip", Clipped);
+        if (ClipPts.Count > 0) {
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < ClipPts.Count; i = i + 1) { arr.Append(Entity.PointJson(ClipPts[i])); }
+            o.Put("cpts", arr);
+        }
+    }
+
+    public static ImageEnt FromJson(JsonValue o) {
+        P2 p = Entity.ReadPoint(o, "p");
+        double w = o.Double("w", 100.0);
+        double h = o.Double("h", 100.0);
+        string path = o.Str("path", "");
+        ImageEnt e = new ImageEnt(p, w, h, path);
+        e.Rot = o.Double("rot", 0.0);
+        if (e.PixelW <= 0) { e.PixelW = o.Int("pw", 0); }
+        if (e.PixelH <= 0) { e.PixelH = o.Int("ph", 0); }
+        e.Fade = Math.Max(0, Math.Min(90, o.Int("fade", 0)));
+        e.ShowFrame = o.Bool("frame", true);
+        e.Clipped = o.Bool("clip", false);
+        JsonValue arr = o.Get("cpts");
+        if (arr != null && arr.IsArray()) {
+            for (int i = 0; i < arr.Count(); i = i + 1) {
+                JsonValue pa = arr.At(i);
+                if (pa != null && pa.IsArray() && pa.Count() >= 2) {
+                    e.ClipPts.Add(new P2(pa.At(0).AsDouble(0.0), pa.At(1).AsDouble(0.0)));
+                }
+            }
+        }
+        return e;
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Origin|" + P.ToText());
+        outp.Add("Size|" + Geo.Fmt(W) + " x " + Geo.Fmt(H));
+        outp.Add("Pixels|" + Convert.ToString(PixelW) + " x " + Convert.ToString(PixelH));
+        outp.Add("Fade|" + Convert.ToString(Fade) + "%");
+        outp.Add("File|" + FilePath);
+    }
+}

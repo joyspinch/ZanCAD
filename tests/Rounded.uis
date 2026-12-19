@@ -1,0 +1,33 @@
+redraw full
+clickid AssistButton
+wait 200
+clickid AssistPrompt
+type roundplate 300 180 14 25 12
+clickid LocalPlan
+wait 200
+dump tree first.json
+clickid AssistPrompt
+keydown 65 1
+keyup 65 1
+type roundplate 100 100 10 6 20
+wait 150
+dump tree stale.json
+clickid LocalPlan
+wait 150
+dump tree rejected.json
+clickid AssistPrompt
+keydown 65 1
+keyup 65 1
+type roundplate 100 100 10 15 8
+char 13
+wait 200
+dump tree revised.json
+clickid LocalPlan
+wait 150
+clickid PlanApply
+wait 200
+dump tree applied.json
+clickid UndoButton
+wait 150
+dump tree undone.json
+quit

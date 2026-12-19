@@ -1,0 +1,82 @@
+redraw full
+wait 4300
+redraw full
+clickid AssistButton
+wait 320
+clickid RoundCheck
+wait 320
+clickid IssueNext
+wait 320
+dump tree first.json
+clickid MoveFirst
+wait 360
+dump tree left.json
+redraw full
+dump pixels left.raw
+clickid MoveBack
+wait 320
+dump tree back.json
+clickid MoveSecond
+wait 350
+dump tree right.json
+redraw full
+dump pixels right.raw
+clickid RoundLimit
+wait 180
+keydown 65 1
+keyup 65 1
+type 1.0
+wait 320
+dump tree changed.json
+char 13
+wait 350
+clickid IssueNext
+wait 320
+clickid MoveSecond
+wait 330
+keydown 27 0
+keyup 27 0
+wait 350
+dump tree cancel.json
+clickid RoundCheck
+wait 320
+clickid IssueNext
+wait 320
+dump tree restored.json
+clickid MoveSecond
+wait 350
+clickid MoveConfirm
+wait 380
+dump tree applied.json
+clickid IssueNext
+wait 330
+dump tree edge.json
+clickid MoveFirst
+wait 340
+dump tree inward.json
+redraw full
+dump pixels inward.raw
+clickid MoveConfirm
+wait 400
+dump tree moved.json
+clickid RoundBack
+wait 320
+clickid UndoButton
+wait 350
+clickid RoundCheck
+wait 330
+dump tree undo.json
+clickid RoundBack
+wait 310
+clickid RedoButton
+wait 350
+clickid RoundCheck
+wait 330
+dump tree redo.json
+clickid RoundBack
+wait 290
+clickid CmdInput
+type autosavenow
+char 13
+wait 1200
+quit

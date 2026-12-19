@@ -1,0 +1,1177 @@
+using System;
+using Zan.Json;
+
+// 命名标注样式（文档样式表项）：支持多套命名样式、4 种箭头类型、线性换算因子与样式联动刷新。
+// 默认样式 ISO-25：字高 2.5、箭头 2.5、尺寸界线偏移 0.625、超出 1.25、两位小数。
+public class DimStyle {
+    public const int ArrowClosed = 0;   // 闭合实心箭头（机械/ISO 常用）
+    public const int ArrowOpen = 1;     // 开口箭头（默认，兼容历史图纸）
+    public const int ArrowTick = 2;     // 建筑 45° 斜线（建筑制图常用）
+    public const int ArrowDot = 3;      // 实心/双环圆点
+
+    public string Name = "ISO-25";
+    public double TextH = 2.5;
+    public double Arrow = 2.5;
+    public int ArrowStyle = 1;
+    public double Exo = 0.625;
+    public double Exe = 1.25;
+    public int Dec = 2;
+    public double Scale = 1.0;          // 全局比例（DIMSCALE）：所有尺寸参数都乘以它，按出图比例设置
+    public double LinearFactor = 1.0;   // 线性换算因子（DIMLFAC）：测量值乘以此系数
+    public int TolMode = 0;             // 0=无公差, 1=对称(±), 2=极限偏差(+up/-low), 3=极限尺寸(max/min), 4=理论正确尺寸([x])
+    public double TolUpper = 0.0;
+    public double TolLower = 0.0;
+    public int TolDec = 2;
+
+    public static string ArrowStyleName(int s) {
+        if (s == DimStyle.ArrowClosed) { return "closed"; }
+        if (s == DimStyle.ArrowTick) { return "tick"; }
+        if (s == DimStyle.ArrowDot) { return "dot"; }
+        return "open";
+    }
+
+    public static int ParseArrowStyle(string s, int fallback) {
+        if (s == null) { return fallback; }
+        string k = s.Trim().ToLower();
+        if (k == "closed" || k == "filled" || k == "solid" || k == "0") { return DimStyle.ArrowClosed; }
+        if (k == "open" || k == "1") { return DimStyle.ArrowOpen; }
+        if (k == "tick" || k == "arch" || k == "archtick" || k == "oblique" || k == "2") { return DimStyle.ArrowTick; }
+        if (k == "dot" || k == "3") { return DimStyle.ArrowDot; }
+        return fallback;
+    }
+
+    public DimStyle Copy() {
+        DimStyle d = new DimStyle();
+        d.Name = Name;
+        d.TextH = TextH; d.Arrow = Arrow; d.ArrowStyle = ArrowStyle;
+        d.Exo = Exo; d.Exe = Exe; d.Dec = Dec; d.Scale = Scale;
+        d.LinearFactor = LinearFactor;
+        d.TolMode = TolMode; d.TolUpper = TolUpper; d.TolLower = TolLower; d.TolDec = TolDec;
+        return d;
+    }
+
+    public void Write(JsonValue o) {
+        if (Name != "" && Name != "ISO-25") { o.PutStr("name", Name); }
+        o.PutDouble("txt", TextH); o.PutDouble("asz", Arrow);
+        if (ArrowStyle != DimStyle.ArrowOpen) { o.PutInt("arrStyle", ArrowStyle); }
+        o.PutDouble("exo", Exo); o.PutDouble("exe", Exe); o.PutInt("dec", Dec);
+        o.PutDouble("scale", Scale);
+        if (Math.Abs(LinearFactor - 1.0) > 1e-9) { o.PutDouble("lfac", LinearFactor); }
+        if (TolMode != 0) {
+            o.PutInt("tmode", TolMode);
+            o.PutDouble("tup", TolUpper);
+            o.PutDouble("tlo", TolLower);
+            o.PutInt("tdec", TolDec);
+        }
+    }
+
+    public void Read(JsonValue o) {
+        Name = o.Str("name", Name != "" ? Name : "ISO-25");
+        if (Name.Trim() == "") { Name = "ISO-25"; }
+        TextH = o.Double("txt", TextH); Arrow = o.Double("asz", Arrow);
+        ArrowStyle = o.Int("arrStyle", ArrowStyle);
+        Exo = o.Double("exo", Exo); Exe = o.Double("exe", Exe); Dec = o.Int("dec", Dec);
+        Scale = o.Double("scale", 1.0);
+        if (Scale <= 0.0) { Scale = 1.0; }
+        LinearFactor = o.Double("lfac", 1.0);
+        if (LinearFactor <= 0.0) { LinearFactor = 1.0; }
+        TolMode = o.Int("tmode", 0);
+        TolUpper = o.Double("tup", 0.0);
+        TolLower = o.Double("tlo", 0.0);
+        TolDec = o.Int("tdec", Dec);
+    }
+}
+
+// 标注公共部分：样式参数、标注文字、文字位置与角度、多类型箭头、关联对象引用、公差格式。
+public abstract class DimBase : Entity {
+    public const int TolNone = 0;
+    public const int TolSym = 1;
+    public const int TolDev = 2;
+    public const int TolLimits = 3;
+    public const int TolBasic = 4;
+
+    public string StyleName = "ISO-25";
+    public double H;
+    public double Arr;
+    public int ArrowStyle = 1;
+    public double Exo;
+    public double Exe;
+    public int Dec;
+    public double LinearFactor = 1.0;
+    public int TolMode = 0;
+    public double TolUpper = 0.0;
+    public double TolLower = 0.0;
+    public int TolDec = 2;
+    public string Prefix = "";
+    public string Suffix = "";
+    public string TextOverride = "";
+    public bool HasTextPos = false;
+    public P2 TextPos = null;
+    public int RefId1 = -1;
+    public int RefParam1 = 0;
+    public int RefId2 = -1;
+    public int RefParam2 = 0;
+    public bool IsDriving = false;
+    public string Expr = "";
+
+    public void ApplyStyle(DimStyle st) {
+        if (st == null) { return; }
+        double k = st.Scale > 0.0 ? st.Scale : 1.0;
+        StyleName = st.Name != "" ? st.Name : "ISO-25";
+        H = st.TextH * k; Arr = st.Arrow * k; ArrowStyle = st.ArrowStyle;
+        Exo = st.Exo * k; Exe = st.Exe * k; Dec = st.Dec;
+        LinearFactor = st.LinearFactor > 0.0 ? st.LinearFactor : 1.0;
+        TolMode = st.TolMode; TolUpper = st.TolUpper; TolLower = st.TolLower; TolDec = st.TolDec;
+    }
+
+    public void CopyDimTo(DimBase d) {
+        d.StyleName = StyleName;
+        d.H = H; d.Arr = Arr; d.ArrowStyle = ArrowStyle;
+        d.Exo = Exo; d.Exe = Exe; d.Dec = Dec; d.LinearFactor = LinearFactor;
+        d.TolMode = TolMode; d.TolUpper = TolUpper; d.TolLower = TolLower; d.TolDec = TolDec;
+        d.Prefix = Prefix; d.Suffix = Suffix; d.TextOverride = TextOverride;
+        d.HasTextPos = HasTextPos;
+        d.TextPos = TextPos != null ? TextPos.Copy() : null;
+        d.RefId1 = RefId1; d.RefParam1 = RefParam1;
+        d.RefId2 = RefId2; d.RefParam2 = RefParam2;
+        d.IsDriving = IsDriving;
+        d.Expr = Expr;
+        CopyBaseTo(d);
+    }
+
+    public bool HasRefs() { return RefId1 >= 0 || RefId2 >= 0; }
+
+    public virtual bool UpdateFromRefs(Document doc) { return false; }
+
+    // 将点绑定到最近几何图元的锚点（端点/中点/圆心/象限点/顶点），用于关联标注自动更新。
+    public static bool BindPoint(Document doc, P2 pt, double tol, out int refId, out int refParam) {
+        refId = -1;
+        refParam = 0;
+        if (doc == null || pt == null) { return false; }
+        double r = Math.Max(tol, 1e-4);
+        List<Entity> near = doc.Query(BBox.FromCorners(pt.X - r, pt.Y - r, pt.X + r, pt.Y + r));
+        double best = r;
+        for (int i = 0; i < near.Count; i = i + 1) {
+            Entity e = near[i];
+            if (e is DimBase || e is HatchEnt) { continue; }
+            if (e is LineEnt) {
+                LineEnt l = (LineEnt)e;
+                double d0 = pt.DistTo(l.A);
+                if (d0 <= best) { best = d0; refId = e.Id; refParam = 0; }
+                double d1 = pt.DistTo(l.B);
+                if (d1 <= best) { best = d1; refId = e.Id; refParam = 1; }
+                P2 mid = new P2((l.A.X + l.B.X) / 2.0, (l.A.Y + l.B.Y) / 2.0);
+                double d2 = pt.DistTo(mid);
+                if (d2 < best) { best = d2; refId = e.Id; refParam = 2; }
+            } else if (e is PolyEnt) {
+                PolyEnt pe = (PolyEnt)e;
+                for (int k = 0; k < pe.Pts.Count; k = k + 1) {
+                    double dk = pt.DistTo(pe.Pts[k]);
+                    if (dk <= best) { best = dk; refId = e.Id; refParam = k; }
+                }
+            } else if (e is CircleEnt) {
+                CircleEnt ce = (CircleEnt)e;
+                double dc = pt.DistTo(ce.C);
+                if (dc <= best) { best = dc; refId = e.Id; refParam = 0; }
+                P2 q0 = new P2(ce.C.X + ce.R, ce.C.Y);
+                P2 q1 = new P2(ce.C.X, ce.C.Y + ce.R);
+                P2 q2 = new P2(ce.C.X - ce.R, ce.C.Y);
+                P2 q3 = new P2(ce.C.X, ce.C.Y - ce.R);
+                if (pt.DistTo(q0) <= best) { best = pt.DistTo(q0); refId = e.Id; refParam = 4; }
+                if (pt.DistTo(q1) <= best) { best = pt.DistTo(q1); refId = e.Id; refParam = 5; }
+                if (pt.DistTo(q2) <= best) { best = pt.DistTo(q2); refId = e.Id; refParam = 6; }
+                if (pt.DistTo(q3) <= best) { best = pt.DistTo(q3); refId = e.Id; refParam = 7; }
+            } else if (e is ArcEnt) {
+                ArcEnt ae = (ArcEnt)e;
+                if (pt.DistTo(ae.C) <= best) { best = pt.DistTo(ae.C); refId = e.Id; refParam = 0; }
+                P2 s = ae.StartPoint();
+                if (pt.DistTo(s) <= best) { best = pt.DistTo(s); refId = e.Id; refParam = 1; }
+                P2 en = ae.EndPoint();
+                if (pt.DistTo(en) <= best) { best = pt.DistTo(en); refId = e.Id; refParam = 2; }
+                P2 mid = Prim.Arc(ae.C, ae.R, ae.A0, ae.Sweep()).PointAt(0.5);
+                if (pt.DistTo(mid) < best) { best = pt.DistTo(mid); refId = e.Id; refParam = 3; }
+            } else if (e is TextEnt) {
+                double dt = pt.DistTo(((TextEnt)e).P);
+                if (dt <= best) { best = dt; refId = e.Id; refParam = 0; }
+            } else if (e is MTextEnt) {
+                double dm = pt.DistTo(((MTextEnt)e).P);
+                if (dm <= best) { best = dm; refId = e.Id; refParam = 0; }
+            } else if (e is InsertEnt) {
+                double di = pt.DistTo(((InsertEnt)e).P);
+                if (di <= best) { best = di; refId = e.Id; refParam = 0; }
+            } else if (e is XlineEnt) {
+                double dx = pt.DistTo(((XlineEnt)e).P);
+                if (dx <= best) { best = dx; refId = e.Id; refParam = 0; }
+            } else if (e is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)e;
+                if (pt.DistTo(el.C) <= best) { best = pt.DistTo(el.C); refId = e.Id; refParam = 0; }
+                if (el.IsFull()) {
+                    for (int q = 0; q < 4; q = q + 1) {
+                        P2 qp = el.PointAtParam((double)q * Math.PI * 0.5);
+                        double dq = pt.DistTo(qp);
+                        if (dq <= best) { best = dq; refId = e.Id; refParam = q + 1; }
+                    }
+                } else {
+                    P2 es = el.PointAtParam(el.StartParam);
+                    if (pt.DistTo(es) <= best) { best = pt.DistTo(es); refId = e.Id; refParam = 5; }
+                    P2 ee = el.PointAtParam(el.EndParam);
+                    if (pt.DistTo(ee) <= best) { best = pt.DistTo(ee); refId = e.Id; refParam = 6; }
+                }
+            } else if (e is SplineEnt) {
+                SplineEnt sp = (SplineEnt)e;
+                for (int k = 0; k < sp.Pts.Count; k = k + 1) {
+                    double dk = pt.DistTo(sp.Pts[k]);
+                    if (dk <= best) { best = dk; refId = e.Id; refParam = k; }
+                }
+            }
+        }
+        return refId >= 0;
+    }
+
+    // Non-negative polyline parameters always refer to individual vertices.
+    public const int SlotCenter = -2;
+    public static P2 ResolveRef(Document doc, int refId, int refParam) {
+        if (doc == null || refId < 0) { return null; }
+        Entity e = doc.FindById(refId);
+        if (e == null) { return null; }
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            if (refParam == 0) { return l.A.Copy(); }
+            if (refParam == 1) { return l.B.Copy(); }
+            if (refParam == 2) { return new P2((l.A.X + l.B.X) / 2.0, (l.A.Y + l.B.Y) / 2.0); }
+        } else if (e is PolyEnt) {
+            PolyEnt pe = (PolyEnt)e;
+            if (refParam == DimBase.SlotCenter) {
+                SlotShape slot = SlotShape.Read(pe);
+                return slot == null ? null : slot.Center;
+            }
+            if (refParam >= 0 && refParam < pe.Pts.Count) { return pe.Pts[refParam].Copy(); }
+        } else if (e is CircleEnt) {
+            CircleEnt ce = (CircleEnt)e;
+            if (refParam == 0) { return ce.C.Copy(); }
+            if (refParam == 4) { return new P2(ce.C.X + ce.R, ce.C.Y); }
+            if (refParam == 5) { return new P2(ce.C.X, ce.C.Y + ce.R); }
+            if (refParam == 6) { return new P2(ce.C.X - ce.R, ce.C.Y); }
+            if (refParam == 7) { return new P2(ce.C.X, ce.C.Y - ce.R); }
+        } else if (e is ArcEnt) {
+            ArcEnt ae = (ArcEnt)e;
+            if (refParam == 0) { return ae.C.Copy(); }
+            if (refParam == 1) { return ae.StartPoint(); }
+            if (refParam == 2) { return ae.EndPoint(); }
+            if (refParam == 3) { return Prim.Arc(ae.C, ae.R, ae.A0, ae.Sweep()).PointAt(0.5); }
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (refParam == 0) { return el.C.Copy(); }
+            if (refParam >= 1 && refParam <= 4) { return el.PointAtParam((double)(refParam - 1) * Math.PI * 0.5); }
+            if (refParam == 5) { return el.PointAtParam(el.StartParam); }
+            if (refParam == 6) { return el.PointAtParam(el.EndParam); }
+        } else if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            if (refParam >= 0 && refParam < sp.Pts.Count) { return sp.Pts[refParam].Copy(); }
+        } else if (e is TextEnt) {
+            if (refParam == 0) { return ((TextEnt)e).P.Copy(); }
+        } else if (e is MTextEnt) {
+            if (refParam == 0) { return ((MTextEnt)e).P.Copy(); }
+        } else if (e is InsertEnt) {
+            if (refParam == 0) { return ((InsertEnt)e).P.Copy(); }
+        } else if (e is XlineEnt) {
+            if (refParam == 0) { return ((XlineEnt)e).P.Copy(); }
+        }
+        return null;
+    }
+
+    public abstract double Measure();
+    public abstract string Label();
+    public abstract P2 TextCenter();
+    // 文字方向（度），已规整为可读方向 (-90, 90]
+    public virtual double TextRot() { return 0.0; }
+
+    public static double Readable(double deg) {
+        double a = Geo.NormDeg(deg);
+        if (a > 90.0 && a <= 270.0) { a = a - 180.0; }
+        if (a > 270.0) { a = a - 360.0; }
+        return a;
+    }
+
+    public void ScaleStyle(double s) { H = H * s; Arr = Arr * s; Exo = Exo * s; Exe = Exe * s; }
+
+    public void TransformTextPos(Xform t) {
+        if (HasTextPos && TextPos != null) { TextPos = t.Apply(TextPos); }
+    }
+
+    // 箭头：尖端 tip，指向 (ux,uy) 的反方向（默认开口）。
+    public static void Arrow(List<List<P2>> outp, P2 tip, double ux, double uy, double len) {
+        DimBase.ArrowTyped(outp, tip, ux, uy, len, DimStyle.ArrowOpen);
+    }
+
+    // 多类型商业标准箭头：闭合实心三角 / 开口 / 建筑 45° 斜线 / 圆点。
+    public static void ArrowTyped(List<List<P2>> outp, P2 tip, double ux, double uy, double len, int style) {
+        if (len <= 1e-12) { return; }
+        double nx = -uy;
+        double ny = ux;
+        if (style == DimStyle.ArrowTick) {
+            // 建筑 45° 斜线（沿切线与法线 45° 对角）
+            double half = len * 0.5;
+            double d45x = (ux + nx) * 0.7071067811865475;
+            double d45y = (uy + ny) * 0.7071067811865475;
+            List<P2> tk = new List<P2>();
+            tk.Add(new P2(tip.X - d45x * half, tip.Y - d45y * half));
+            tk.Add(new P2(tip.X + d45x * half, tip.Y + d45y * half));
+            outp.Add(tk);
+            return;
+        }
+        if (style == DimStyle.ArrowDot) {
+            double r = len * 0.22;
+            List<P2> ring = new List<P2>();
+            int segs = 12;
+            for (int i = 0; i <= segs; i = i + 1) {
+                double a = 2.0 * Math.PI * (double)i / (double)segs;
+                ring.Add(new P2(tip.X + Math.Cos(a) * r, tip.Y + Math.Sin(a) * r));
+            }
+            outp.Add(ring);
+            List<P2> inner = new List<P2>();
+            double r2 = r * 0.5;
+            for (int i = 0; i <= segs; i = i + 1) {
+                double a = 2.0 * Math.PI * (double)i / (double)segs;
+                inner.Add(new P2(tip.X + Math.Cos(a) * r2, tip.Y + Math.Sin(a) * r2));
+            }
+            outp.Add(inner);
+            return;
+        }
+        double w = style == DimStyle.ArrowClosed ? len * 0.18 : len * 0.3;
+        P2 pA = new P2(tip.X + ux * len + nx * w, tip.Y + uy * len + ny * w);
+        P2 pB = new P2(tip.X + ux * len - nx * w, tip.Y + uy * len - ny * w);
+        List<P2> pl = new List<P2>();
+        pl.Add(pA);
+        pl.Add(tip);
+        pl.Add(pB);
+        if (style == DimStyle.ArrowClosed) {
+            pl.Add(pA);
+            outp.Add(pl);
+            // 闭合三角内部 3 条平行填充线，保证 GPU/PDF/SVG/DXF 同源呈现饱满实心箭头
+            for (int k = 1; k <= 3; k = k + 1) {
+                double f = (double)k * 0.25;
+                List<P2> fill = new List<P2>();
+                fill.Add(new P2(tip.X + ux * len * f + nx * w * f, tip.Y + uy * len * f + ny * w * f));
+                fill.Add(new P2(tip.X + ux * len * f - nx * w * f, tip.Y + uy * len * f - ny * w * f));
+                outp.Add(fill);
+            }
+            return;
+        }
+        outp.Add(pl);
+    }
+
+    // Use the oriented text box for picking, without adding fake linework to
+    // exported dimensions or changing snap/intersection geometry.
+    public double LabelDistance(P2 p) {
+        P2 center = TextCenter(); double a = Geo.Rad(TextRot());
+        double dx = p.X-center.X; double dy = p.Y-center.Y;
+        double x = Math.Abs(dx*Math.Cos(a) + dy*Math.Sin(a)) - TextEnt.MeasureApprox(Label(),H)*0.5;
+        double y = Math.Abs(dy*Math.Cos(a) - dx*Math.Sin(a)) - H*0.6;
+        return Math.Max(0.0,Math.Max(x,y));
+    }
+
+    public override void AddExtraBounds(BBox b) {
+        P2 tc = TextCenter();
+        double w = TextEnt.MeasureApprox(Label(), H) / 2.0 + H;
+        b.AddXY(tc.X - w, tc.Y - w);
+        b.AddXY(tc.X + w, tc.Y + w);
+    }
+
+    // 分解用：标注文字转成普通文字对象。
+    public TextEnt LabelText() {
+        double w = TextEnt.MeasureApprox(Label(), H);
+        P2 c = TextCenter();
+        double r = Geo.Rad(TextRot());
+        P2 p = new P2(c.X - Math.Cos(r) * w / 2.0 + Math.Sin(r) * H / 2.0, c.Y - Math.Sin(r) * w / 2.0 - Math.Cos(r) * H / 2.0);
+        TextEnt t = new TextEnt(p, H, Label());
+        t.Rot = TextRot();
+        return t;
+    }
+
+    public void WriteDim(JsonValue o) {
+        WriteBase(o);
+        if (StyleName != "" && StyleName != "ISO-25") { o.PutStr("dstyle", StyleName); }
+        o.PutDouble("h", H); o.PutDouble("asz", Arr);
+        if (ArrowStyle != DimStyle.ArrowOpen) { o.PutInt("arrStyle", ArrowStyle); }
+        o.PutDouble("exo", Exo); o.PutDouble("exe", Exe); o.PutInt("dec", Dec);
+        if (Math.Abs(LinearFactor - 1.0) > 1e-9) { o.PutDouble("lfac", LinearFactor); }
+        if (TolMode != 0) {
+            o.PutInt("tmode", TolMode);
+            o.PutDouble("tup", TolUpper);
+            o.PutDouble("tlo", TolLower);
+            o.PutInt("tdec", TolDec);
+        }
+        if (Prefix != "") { o.PutStr("pre", Prefix); }
+        if (Suffix != "") { o.PutStr("suf", Suffix); }
+        if (TextOverride != "") { o.PutStr("ov", TextOverride); }
+        if (HasTextPos && TextPos != null) { o.Put("tpos", Entity.PointJson(TextPos)); }
+        if (RefId1 >= 0) { o.PutInt("r1", RefId1); o.PutInt("rp1", RefParam1); }
+        if (RefId2 >= 0) { o.PutInt("r2", RefId2); o.PutInt("rp2", RefParam2); }
+        if (IsDriving) { o.PutBool("drv", true); }
+        if (Expr != "") { o.PutStr("expr", Expr); }
+    }
+
+    public void ReadDim(JsonValue o) {
+        ReadBase(o);
+        StyleName = o.Str("dstyle", "ISO-25");
+        if (StyleName.Trim() == "") { StyleName = "ISO-25"; }
+        H = o.Double("h", 2.5);
+        Arr = o.Double("asz", H * 0.8);
+        ArrowStyle = o.Int("arrStyle", DimStyle.ArrowOpen);
+        Exo = o.Double("exo", H * 0.3);
+        Exe = o.Double("exe", H * 0.5);
+        Dec = o.Int("dec", 2);
+        LinearFactor = o.Double("lfac", 1.0);
+        if (LinearFactor <= 0.0) { LinearFactor = 1.0; }
+        TolMode = o.Int("tmode", 0);
+        TolUpper = o.Double("tup", 0.0);
+        TolLower = o.Double("tlo", 0.0);
+        TolDec = o.Int("tdec", Dec);
+        Prefix = o.Str("pre", "");
+        Suffix = o.Str("suf", "");
+        TextOverride = o.Str("ov", "");
+        if (o.Get("tpos") != null) {
+            HasTextPos = true;
+            TextPos = Entity.ReadPoint(o, "tpos");
+        }
+        RefId1 = o.Int("r1", -1);
+        RefParam1 = o.Int("rp1", 0);
+        RefId2 = o.Int("r2", -1);
+        RefParam2 = o.Int("rp2", 0);
+        IsDriving = o.Bool("drv", false);
+        Expr = o.Str("expr", "");
+    }
+
+    public static Entity FromJson(JsonValue o, string t) {
+        DimBase d = null;
+        if (t == "dimension") {
+            DimEnt l = new DimEnt(Entity.ReadPoint(o, "a"), Entity.ReadPoint(o, "b"), Entity.ReadPoint(o, "loc"), 2.5);
+            l.Aligned = o.Bool("aligned", true);
+            l.Angle = o.Double("ang", 0.0);
+            d = l;
+        } else if (t == "radialdim") {
+            RadialDim r = new RadialDim(Entity.ReadPoint(o, "c"), o.Double("r", 1.0), o.Double("ang", 45.0), o.Bool("dia", false));
+            d = r;
+        } else if (t == "ordinatedim") {
+            d = new OrdinateDim(Entity.ReadPoint(o, "p"), Entity.ReadPoint(o, "loc"), o.Bool("isx", true));
+        } else if (t == "arclendim") {
+            d = new ArcLenDim(Entity.ReadPoint(o, "c"), o.Double("r", 1.0), o.Double("a0", 0.0), o.Double("a1", 90.0), Entity.ReadPoint(o, "loc"));
+        } else {
+            d = new AngularDim(Entity.ReadPoint(o, "v"), Entity.ReadPoint(o, "p1"), Entity.ReadPoint(o, "p2"), Entity.ReadPoint(o, "loc"));
+        }
+        d.ReadDim(o);
+        return d;
+    }
+
+    public string Num(double v) { return Geo.FmtPrec(v, Dec); }
+
+    public static string SignedTol(double v, int dec) {
+        string s = Geo.FmtPrec(v, dec);
+        if (s == "0" || s == "-0") { return "0"; }
+        return v > 0.0 && !s.StartsWith("+") ? "+" + s : s;
+    }
+
+    public string FormatValue(string leadSym, double val, string unitSuffix) {
+        string coreNoLead = "";
+        if (TolMode == DimBase.TolSym) {
+            coreNoLead = Geo.FmtPrec(val, Dec) + unitSuffix + " " + DxfText.FromCodePoint(0xB1)
+                + Geo.FmtPrec(Math.Abs(TolUpper), TolDec) + unitSuffix;
+        } else if (TolMode == DimBase.TolDev) {
+            coreNoLead = Geo.FmtPrec(val, Dec) + unitSuffix + " "
+                + DimBase.SignedTol(TolUpper, TolDec) + "/" + DimBase.SignedTol(TolLower, TolDec);
+        } else if (TolMode == DimBase.TolLimits) {
+            double hi = val + TolUpper;
+            double lo = val + TolLower;
+            if (hi < lo) { double tmp = hi; hi = lo; lo = tmp; }
+            coreNoLead = Geo.FmtPrec(hi, TolDec) + unitSuffix + "/" + Geo.FmtPrec(lo, TolDec) + unitSuffix;
+        } else if (TolMode == DimBase.TolBasic) {
+            coreNoLead = Geo.FmtPrec(val, Dec) + unitSuffix;
+        } else {
+            coreNoLead = Geo.FmtPrec(val, Dec) + unitSuffix;
+        }
+        string core = TolMode == DimBase.TolBasic ? ("[" + leadSym + coreNoLead + "]") : (leadSym + coreNoLead);
+        string full = Prefix + core + Suffix;
+        if (TextOverride != "") {
+            int ph = TextOverride.IndexOf("<>");
+            if (ph >= 0) {
+                string repl = full;
+                if (leadSym != "" && ph > 0) {
+                    string before = TextOverride.Substring(0, ph).TrimEnd();
+                    bool dup = before.EndsWith(leadSym)
+                        || (leadSym == "R" && (before.EndsWith("r") || before.EndsWith("SR") || before.EndsWith("sr")))
+                        || (leadSym == DxfText.FromCodePoint(0xD8) && (before.EndsWith(DxfText.FromCodePoint(0x2300)) || before.EndsWith(DxfText.FromCodePoint(0x03A6)) || before.EndsWith(DxfText.FromCodePoint(0x03C6))));
+                    if (dup) {
+                        string noLeadFull = TolMode == DimBase.TolBasic ? (Prefix + "[" + coreNoLead + "]" + Suffix) : (Prefix + coreNoLead + Suffix);
+                        repl = noLeadFull;
+                    }
+                }
+                return TextOverride.Replace("<>", repl);
+            }
+            return TextOverride;
+        }
+        return full;
+    }
+
+    public void DescribeExtra(List<string> outp) {
+        outp.Add("Dim style|" + StyleName);
+        if (ArrowStyle != DimStyle.ArrowOpen) { outp.Add("Arrow style|" + DimStyle.ArrowStyleName(ArrowStyle)); }
+        if (Math.Abs(LinearFactor - 1.0) > 1e-9) { outp.Add("Linear factor|" + Geo.Fmt(LinearFactor)); }
+        if (TolMode == DimBase.TolSym) { outp.Add("Tolerance|±" + Geo.FmtPrec(Math.Abs(TolUpper), TolDec)); }
+        else if (TolMode == DimBase.TolDev) { outp.Add("Tolerance|" + DimBase.SignedTol(TolUpper, TolDec) + "/" + DimBase.SignedTol(TolLower, TolDec)); }
+        else if (TolMode == DimBase.TolLimits) { outp.Add("Tolerance|Limits"); }
+        else if (TolMode == DimBase.TolBasic) { outp.Add("Tolerance|Basic"); }
+        if (TextOverride != "") { outp.Add("Override|" + TextOverride); }
+        if (IsDriving) { outp.Add("Driving|" + (Expr != "" ? Expr : Num(Measure()))); }
+    }
+}
+
+// 线性标注：Aligned=true 时沿 A→B 方向（对齐标注），否则沿固定角度 Angle（0 水平、90 竖直）。
+// 标注线穿过 Loc，与测量方向平行。
+public class DimEnt : DimBase {
+    public P2 A;
+    public P2 B;
+    public P2 Loc;
+    public bool Aligned;
+    public double Angle;
+
+    public DimEnt(P2 a, P2 b, P2 loc, double h) {
+        A = a.Copy(); B = b.Copy(); Loc = loc.Copy();
+        H = h; Arr = h * 0.8; Exo = h * 0.3; Exe = h * 0.5; Dec = 2;
+        Aligned = true;
+        Angle = 0.0;
+        Layer = "0"; Color = 0;
+    }
+
+    // 按标注线位置自动选水平或竖直（与 AutoCAD DIMLINEAR 相同的判断）。
+    public static DimEnt Linear(P2 a, P2 b, P2 loc) {
+        DimEnt d = new DimEnt(a, b, loc, 2.5);
+        d.Aligned = false;
+        double minX = Math.Min(a.X, b.X); double maxX = Math.Max(a.X, b.X);
+        double minY = Math.Min(a.Y, b.Y); double maxY = Math.Max(a.Y, b.Y);
+        bool outsideY = loc.Y > maxY || loc.Y < minY;
+        bool outsideX = loc.X > maxX || loc.X < minX;
+        d.Angle = (outsideX && !outsideY) ? 90.0 : 0.0;
+        return d;
+    }
+
+    public override string Kind() { return "dimension"; }
+
+    public override Entity Clone() {
+        DimEnt e = new DimEnt(A, B, Loc, H);
+        e.Aligned = Aligned; e.Angle = Angle;
+        CopyDimTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        A = t.Apply(A); B = t.Apply(B); Loc = t.Apply(Loc);
+        if (!Aligned) { Angle = Geo.NormDeg(t.MapAngle(Angle)); }
+        TransformTextPos(t);
+        ScaleStyle(t.ScaleFactor());
+    }
+
+    public override bool UpdateFromRefs(Document doc) {
+        bool changed = false;
+        if (RefId1 >= 0) {
+            P2 p1 = DimBase.ResolveRef(doc, RefId1, RefParam1);
+            if (p1 == null) { RefId1 = -1; RefParam1 = 0; changed = true; }
+            else if (!p1.Same(A)) { A = p1; changed = true; }
+        }
+        if (RefId2 >= 0) {
+            P2 p2 = DimBase.ResolveRef(doc, RefId2, RefParam2);
+            if (p2 == null) { RefId2 = -1; RefParam2 = 0; changed = true; }
+            else if (!p2.Same(B)) { B = p2; changed = true; }
+        }
+        if (changed) { GeometryChanged(); }
+        return changed;
+    }
+
+    double[] Dir() {
+        double ux = 1.0;
+        double uy = 0.0;
+        if (Aligned) {
+            double len = A.DistTo(B);
+            if (len > 1e-12) { ux = (B.X - A.X) / len; uy = (B.Y - A.Y) / len; }
+        } else {
+            ux = Math.Cos(Geo.Rad(Angle)); uy = Math.Sin(Geo.Rad(Angle));
+        }
+        double[] f = new double[2];
+        f[0] = ux; f[1] = uy;
+        return f;
+    }
+
+    public override double Measure() {
+        double[] u = Dir();
+        return Math.Abs((B.X - A.X) * u[0] + (B.Y - A.Y) * u[1]) * LinearFactor;
+    }
+
+    public override string Label() { return FormatValue("", Measure(), ""); }
+
+    // 标注线上与 A、B 对应的两点。
+    public P2 DimStart() { double[] u = Dir(); double k = (A.X - Loc.X) * u[0] + (A.Y - Loc.Y) * u[1]; return new P2(Loc.X + u[0] * k, Loc.Y + u[1] * k); }
+    public P2 DimEnd() { double[] u = Dir(); double k = (B.X - Loc.X) * u[0] + (B.Y - Loc.Y) * u[1]; return new P2(Loc.X + u[0] * k, Loc.Y + u[1] * k); }
+
+    public override P2 TextCenter() {
+        if (HasTextPos && TextPos != null) { return TextPos.Copy(); }
+        P2 s = DimStart();
+        P2 e = DimEnd();
+        double[] u = Dir();
+        // 文字放在标注线远离被测对象的一侧
+        double nx = -u[1];
+        double ny = u[0];
+        double side = (Loc.X - A.X) * nx + (Loc.Y - A.Y) * ny >= 0.0 ? 1.0 : -1.0;
+        double off = H * 0.5 + Exo;
+        return new P2((s.X + e.X) / 2.0 + nx * side * off, (s.Y + e.Y) / 2.0 + ny * side * off);
+    }
+
+    public override double TextRot() { double[] u = Dir(); return DimBase.Readable(Geo.Deg(Math.Atan2(u[1], u[0]))); }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        P2 s = DimStart();
+        P2 e = DimEnd();
+        DimEnt.Extension(outp, A, s, Exo, Exe);
+        DimEnt.Extension(outp, B, e, Exo, Exe);
+        double len = s.DistTo(e);
+        double ux = 1.0;
+        double uy = 0.0;
+        if (len > 1e-12) {
+            ux = (e.X - s.X) / len;
+            uy = (e.Y - s.Y) / len;
+        }
+        bool outsideArr = len > 1e-12 && len < Arr * 2.2 && ArrowStyle != DimStyle.ArrowTick && ArrowStyle != DimStyle.ArrowDot;
+        double tMin = outsideArr ? -Arr * 1.5 : 0.0;
+        double tMax = outsideArr ? len + Arr * 1.5 : len;
+        if (HasTextPos && TextPos != null && len > 1e-12) {
+            double proj = (TextPos.X - s.X) * ux + (TextPos.Y - s.Y) * uy;
+            if (proj < tMin) { tMin = proj; }
+            if (proj > tMax) { tMax = proj; }
+        }
+        List<P2> dl = new List<P2>();
+        dl.Add(new P2(s.X + ux * tMin, s.Y + uy * tMin));
+        dl.Add(new P2(s.X + ux * tMax, s.Y + uy * tMax));
+        outp.Add(dl);
+        if (len > 1e-12) {
+            if (outsideArr) {
+                DimBase.ArrowTyped(outp, s, -ux, -uy, Arr, ArrowStyle);
+                DimBase.ArrowTyped(outp, e, ux, uy, Arr, ArrowStyle);
+            } else {
+                DimBase.ArrowTyped(outp, s, ux, uy, Arr, ArrowStyle);
+                DimBase.ArrowTyped(outp, e, -ux, -uy, Arr, ArrowStyle);
+            }
+        }
+    }
+
+    // 尺寸界线：从被测点偏开 exo 起画，越过标注线 exe。
+    public static void Extension(List<List<P2>> outp, P2 from, P2 to, double exo, double exe) {
+        double len = from.DistTo(to);
+        if (len < 1e-12) { return; }
+        double ux = (to.X - from.X) / len;
+        double uy = (to.Y - from.Y) / len;
+        if (len <= exo) { return; }
+        List<P2> pl = new List<P2>();
+        pl.Add(new P2(from.X + ux * exo, from.Y + uy * exo));
+        pl.Add(new P2(to.X + ux * exe, to.Y + uy * exe));
+        outp.Add(pl);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(DimStart(), SnapKind.End));
+        outp.Add(new SnapPoint(DimEnd(), SnapKind.End));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteDim(o);
+        o.Put("a", Entity.PointJson(A));
+        o.Put("b", Entity.PointJson(B));
+        o.Put("loc", Entity.PointJson(Loc));
+        o.PutBool("aligned", Aligned);
+        if (!Aligned) { o.PutDouble("ang", Angle); }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Measurement|" + Geo.Fmt(Measure()));
+        outp.Add("Type|" + (Aligned ? "Aligned" : (Math.Abs(Angle - 90.0) < 1e-6 ? "Vertical" : "Horizontal")));
+        outp.Add("Start|" + A.ToText());
+        outp.Add("End|" + B.ToText());
+        outp.Add("Text height|" + Geo.Fmt(H));
+        DescribeExtra(outp);
+    }
+}
+
+// 半径 / 直径标注：圆心 C、半径 R，引线方向 Ang（度）。
+public class RadialDim : DimBase {
+    public P2 C;
+    public double R;
+    public double Ang;
+    public bool Diameter;
+
+    public RadialDim(P2 c, double r, double ang, bool diameter) {
+        C = c.Copy(); R = r; Ang = Geo.NormDeg(ang); Diameter = diameter;
+        H = 2.5; Arr = 2.5; Exo = 0.625; Exe = 1.25; Dec = 2;
+        Layer = "0"; Color = 0;
+    }
+
+    public override string Kind() { return "radialdim"; }
+
+    public override Entity Clone() {
+        RadialDim e = new RadialDim(C, R, Ang, Diameter);
+        CopyDimTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        C = t.Apply(C);
+        R = R * t.ScaleFactor();
+        Ang = Geo.NormDeg(t.MapAngle(Ang));
+        TransformTextPos(t);
+        ScaleStyle(t.ScaleFactor());
+    }
+
+    public override bool UpdateFromRefs(Document doc) {
+        if (RefId1 < 0) { return false; }
+        Entity src = doc != null ? doc.FindById(RefId1) : null;
+        if (src == null) { RefId1 = -1; RefParam1 = 0; return true; }
+        P2 nc = null;
+        double nr = R;
+        if (src is CircleEnt) { nc = ((CircleEnt)src).C; nr = ((CircleEnt)src).R; }
+        else if (src is ArcEnt) { nc = ((ArcEnt)src).C; nr = ((ArcEnt)src).R; }
+        else { RefId1 = -1; RefParam1 = 0; return true; }
+        if (!nc.Same(C) || Math.Abs(nr - R) > 1e-9) {
+            C = nc.Copy();
+            R = nr;
+            GeometryChanged();
+            return true;
+        }
+        return false;
+    }
+
+    public override double Measure() { return (Diameter ? R * 2.0 : R) * LinearFactor; }
+    // 直径符号 Ø（U+00D8）
+    public override string Label() { return FormatValue(Diameter ? DxfText.FromCodePoint(0xD8) : "R", Measure(), ""); }
+
+    double[] U() {
+        double[] u = new double[2];
+        u[0] = Math.Cos(Geo.Rad(Ang)); u[1] = Math.Sin(Geo.Rad(Ang));
+        return u;
+    }
+
+    public P2 Tip() { double[] u = U(); return new P2(C.X + u[0] * R, C.Y + u[1] * R); }
+
+    // 引线伸出圆外，文字放在伸出端外侧
+    P2 OuterEnd() {
+        double[] u = U();
+        double ext = Arr + TextEnt.MeasureApprox(Label(), H) * 0.2;
+        return new P2(C.X + u[0] * (R + ext), C.Y + u[1] * (R + ext));
+    }
+
+    public override P2 TextCenter() {
+        if (HasTextPos && TextPos != null) { return TextPos.Copy(); }
+        double[] u = U();
+        P2 o = OuterEnd();
+        double w = TextEnt.MeasureApprox(Label(), H);
+        return new P2(o.X + u[0] * (w / 2.0 + H * 0.4), o.Y + u[1] * (w / 2.0 + H * 0.4));
+    }
+
+    public override double TextRot() { return DimBase.Readable(Ang); }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        double[] u = U();
+        bool innerDia = Diameter && HasTextPos && TextPos != null && TextPos.DistTo(C) <= R;
+        List<P2> pl = new List<P2>();
+        if (Diameter) {
+            pl.Add(new P2(C.X - u[0] * R, C.Y - u[1] * R));
+            pl.Add(innerDia ? Tip() : OuterEnd());
+        } else {
+            pl.Add(C);
+            pl.Add(OuterEnd());
+        }
+        outp.Add(pl);
+        P2 tip = Tip();
+        DimBase.ArrowTyped(outp, tip, -u[0], -u[1], Arr, ArrowStyle);
+        if (Diameter) { DimBase.ArrowTyped(outp, new P2(C.X - u[0] * R, C.Y - u[1] * R), u[0], u[1], Arr, ArrowStyle); }
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(Tip(), SnapKind.End));
+        outp.Add(new SnapPoint(C, SnapKind.Center));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteDim(o);
+        o.Put("c", Entity.PointJson(C));
+        o.PutDouble("r", R);
+        o.PutDouble("ang", Ang);
+        o.PutBool("dia", Diameter);
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Measurement|" + Geo.Fmt(Measure()));
+        outp.Add("Type|" + (Diameter ? "Diameter" : "Radius"));
+        outp.Add("Center|" + C.ToText());
+        outp.Add("Text height|" + Geo.Fmt(H));
+        DescribeExtra(outp);
+    }
+}
+
+// 角度标注：顶点 V，两条边经过 P1、P2，标注弧经过 Loc（量 Loc 所在的那个夹角）。
+public class AngularDim : DimBase {
+    public P2 V;
+    public P2 P1;
+    public P2 P2p;
+    public P2 Loc;
+
+    public AngularDim(P2 v, P2 p1, P2 p2, P2 loc) {
+        V = v.Copy(); P1 = p1.Copy(); P2p = p2.Copy(); Loc = loc.Copy();
+        H = 2.5; Arr = 2.5; Exo = 0.625; Exe = 1.25; Dec = 2;
+        Layer = "0"; Color = 0;
+    }
+
+    public override string Kind() { return "angulardim"; }
+
+    public override Entity Clone() {
+        AngularDim e = new AngularDim(V, P1, P2p, Loc);
+        CopyDimTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        V = t.Apply(V); P1 = t.Apply(P1); P2p = t.Apply(P2p); Loc = t.Apply(Loc);
+        TransformTextPos(t);
+        ScaleStyle(t.ScaleFactor());
+    }
+
+    public override bool UpdateFromRefs(Document doc) {
+        if (RefId1 < 0 || RefId2 < 0) { return false; }
+        Entity ea = doc != null ? doc.FindById(RefId1) : null;
+        Entity eb = doc != null ? doc.FindById(RefId2) : null;
+        if (!(ea is LineEnt) || !(eb is LineEnt)) {
+            RefId1 = -1; RefParam1 = 0; RefId2 = -1; RefParam2 = 0;
+            return true;
+        }
+        LineEnt la = (LineEnt)ea;
+        LineEnt lb = (LineEnt)eb;
+        List<P2> xs = new List<P2>();
+        Kernel.Intersect(Prim.Seg(la.A, la.B), Prim.Seg(lb.A, lb.B), true, true, xs);
+        if (xs.Count == 0) { return false; }
+        P2 nv = xs[0];
+        P2 np1 = la.A.DistTo(nv) > la.B.DistTo(nv) ? la.A.Copy() : la.B.Copy();
+        P2 np2 = lb.A.DistTo(nv) > lb.B.DistTo(nv) ? lb.A.Copy() : lb.B.Copy();
+        if (!nv.Same(V) || !np1.Same(P1) || !np2.Same(P2p)) {
+            V = nv; P1 = np1; P2p = np2;
+            GeometryChanged();
+            return true;
+        }
+        return false;
+    }
+
+    // 标注弧的起止角（逆时针 a0→a1，包含 Loc 方向）。
+    double[] Span() {
+        double a1 = Geo.Deg(Math.Atan2(P1.Y - V.Y, P1.X - V.X));
+        double a2 = Geo.Deg(Math.Atan2(P2p.Y - V.Y, P2p.X - V.X));
+        double al = Geo.Deg(Math.Atan2(Loc.Y - V.Y, Loc.X - V.X));
+        double[] s = new double[2];
+        if (Geo.AngleInArc(al, a1, a2)) { s[0] = a1; s[1] = a2; } else { s[0] = a2; s[1] = a1; }
+        return s;
+    }
+
+    public double Radius() { return Math.Max(V.DistTo(Loc), 1e-9); }
+
+    public override double Measure() { double[] s = Span(); return Geo.SweepCCW(s[0], s[1]); }
+    public override string Label() { return FormatValue("", Measure(), DxfText.FromCodePoint(0xB0)); }
+
+    public override P2 TextCenter() {
+        if (HasTextPos && TextPos != null) { return TextPos.Copy(); }
+        double[] s = Span();
+        double mid = Geo.Rad(s[0] + Geo.SweepCCW(s[0], s[1]) / 2.0);
+        double r = Radius() + H * 0.5 + Exo;
+        return new P2(V.X + r * Math.Cos(mid), V.Y + r * Math.Sin(mid));
+    }
+
+    public override double TextRot() {
+        double[] s = Span();
+        return DimBase.Readable(s[0] + Geo.SweepCCW(s[0], s[1]) / 2.0 - 90.0);
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        double[] s = Span();
+        double r = Radius();
+        double sweep = Geo.SweepCCW(s[0], s[1]);
+        List<P2> arc = new List<P2>();
+        Entity.ArcPoints(arc, V, r, s[0], sweep, tol);
+        outp.Add(arc);
+        P2 e0 = new P2(V.X + r * Math.Cos(Geo.Rad(s[0])), V.Y + r * Math.Sin(Geo.Rad(s[0])));
+        P2 e1 = new P2(V.X + r * Math.Cos(Geo.Rad(s[1])), V.Y + r * Math.Sin(Geo.Rad(s[1])));
+        // 被测边比标注弧短时补尺寸界线
+        AngularDim.ExtendTo(outp, V, s[0] == Geo.Deg(Math.Atan2(P1.Y - V.Y, P1.X - V.X)) ? P1 : P2p, e0, Exo, Exe);
+        AngularDim.ExtendTo(outp, V, s[1] == Geo.Deg(Math.Atan2(P2p.Y - V.Y, P2p.X - V.X)) ? P2p : P1, e1, Exo, Exe);
+        // 箭头沿弧切线
+        double t0 = Geo.Rad(s[0]);
+        double t1 = Geo.Rad(s[1]);
+        DimBase.ArrowTyped(outp, e0, -Math.Sin(t0), Math.Cos(t0), Arr, ArrowStyle);
+        DimBase.ArrowTyped(outp, e1, Math.Sin(t1), -Math.Cos(t1), Arr, ArrowStyle);
+    }
+
+    static void ExtendTo(List<List<P2>> outp, P2 v, P2 p, P2 arcPt, double exo, double exe) {
+        if (v.DistTo(p) >= v.DistTo(arcPt)) { return; }
+        DimEnt.Extension(outp, p, arcPt, exo, exe);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(V, SnapKind.Center));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteDim(o);
+        o.Put("v", Entity.PointJson(V));
+        o.Put("p1", Entity.PointJson(P1));
+        o.Put("p2", Entity.PointJson(P2p));
+        o.Put("loc", Entity.PointJson(Loc));
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Measurement|" + Geo.FmtPrec(Measure(), Dec) + "°");
+        outp.Add("Type|Angular");
+        outp.Add("Center|" + V.ToText());
+        outp.Add("Text height|" + Geo.Fmt(H));
+        DescribeExtra(outp);
+    }
+}
+
+// 坐标标注（Ordinate）：以特征点 P 的绝对 X 或 Y 坐标为标注值，带直角折线引线到 Loc。
+// IsX=true 表示标注 X 坐标（竖直引线）；IsX=false 表示标注 Y 坐标（水平引线）。
+public class OrdinateDim : DimBase {
+    public P2 P;
+    public P2 Loc;
+    public bool IsX;
+
+    public OrdinateDim(P2 p, P2 loc, bool isX) {
+        P = p.Copy(); Loc = loc.Copy(); IsX = isX;
+        H = 2.5; Arr = 2.5; Exo = 0.625; Exe = 1.25; Dec = 2;
+        Layer = "0"; Color = 0;
+    }
+
+    public static OrdinateDim Auto(P2 p, P2 loc) {
+        bool isX = Math.Abs(loc.Y - p.Y) >= Math.Abs(loc.X - p.X);
+        return new OrdinateDim(p, loc, isX);
+    }
+
+    public override string Kind() { return "ordinatedim"; }
+
+    public override Entity Clone() {
+        OrdinateDim e = new OrdinateDim(P, Loc, IsX);
+        CopyDimTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        P = t.Apply(P);
+        Loc = t.Apply(Loc);
+        TransformTextPos(t);
+        ScaleStyle(t.ScaleFactor());
+    }
+
+    public override bool UpdateFromRefs(Document doc) {
+        if (RefId1 < 0) { return false; }
+        P2 p1 = DimBase.ResolveRef(doc, RefId1, RefParam1);
+        if (p1 == null) { RefId1 = -1; RefParam1 = 0; return true; }
+        if (!p1.Same(P)) {
+            P = p1;
+            GeometryChanged();
+            return true;
+        }
+        return false;
+    }
+
+    public override double Measure() { return (IsX ? P.X : P.Y) * LinearFactor; }
+
+    public override string Label() { return FormatValue("", Measure(), ""); }
+
+    public override double TextRot() { return IsX ? 90.0 : 0.0; }
+
+    public override P2 TextCenter() {
+        if (HasTextPos && TextPos != null) { return TextPos.Copy(); }
+        double w = TextEnt.MeasureApprox(Label(), H);
+        double pad = w / 2.0 + H * 0.4;
+        if (IsX) {
+            double sy = Loc.Y >= P.Y ? 1.0 : -1.0;
+            return new P2(Loc.X, Loc.Y + sy * pad);
+        }
+        double sx = Loc.X >= P.X ? 1.0 : -1.0;
+        return new P2(Loc.X + sx * pad, Loc.Y);
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        List<P2> pl = new List<P2>();
+        if (IsX) {
+            double sy = Loc.Y >= P.Y ? 1.0 : -1.0;
+            double dy = Math.Abs(Loc.Y - P.Y);
+            P2 s = dy > Exo ? new P2(P.X, P.Y + sy * Exo) : P.Copy();
+            pl.Add(s);
+            double rem = Math.Abs(Loc.Y - s.Y);
+            if (Math.Abs(Loc.X - P.X) > 1e-6 && rem > 1e-6) {
+                double tail = Math.Min(rem * 0.35, Math.Max(H * 1.5, Arr * 1.5));
+                double leg1 = Math.Max(0.0, rem - tail * 2.0);
+                if (leg1 > 1e-6) { pl.Add(new P2(P.X, s.Y + sy * leg1)); }
+                pl.Add(new P2(Loc.X, Loc.Y - sy * tail));
+            }
+        } else {
+            double sx = Loc.X >= P.X ? 1.0 : -1.0;
+            double dx = Math.Abs(Loc.X - P.X);
+            P2 s = dx > Exo ? new P2(P.X + sx * Exo, P.Y) : P.Copy();
+            pl.Add(s);
+            double rem = Math.Abs(Loc.X - s.X);
+            if (Math.Abs(Loc.Y - P.Y) > 1e-6 && rem > 1e-6) {
+                double tail = Math.Min(rem * 0.35, Math.Max(H * 1.5, Arr * 1.5));
+                double leg1 = Math.Max(0.0, rem - tail * 2.0);
+                if (leg1 > 1e-6) { pl.Add(new P2(s.X + sx * leg1, P.Y)); }
+                pl.Add(new P2(Loc.X - sx * tail, Loc.Y));
+            }
+        }
+        pl.Add(Loc.Copy());
+        outp.Add(pl);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.End));
+        outp.Add(new SnapPoint(Loc, SnapKind.End));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteDim(o);
+        o.Put("p", Entity.PointJson(P));
+        o.Put("loc", Entity.PointJson(Loc));
+        o.PutBool("isx", IsX);
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Measurement|" + Geo.FmtPrec(Measure(), Dec));
+        outp.Add("Type|" + (IsX ? "X Ordinate" : "Y Ordinate"));
+        outp.Add("Feature point|" + P.ToText());
+        outp.Add("Text height|" + Geo.Fmt(H));
+        DescribeExtra(outp);
+    }
+}
+
+// 弧长标注（DIMARC）：围绕圆弧 (C, R, A0→A1) 按同心标注弧半径（过 Loc）标注弧长，前缀带弧长符号 ⌒（U+2312）。
+public class ArcLenDim : DimBase {
+    public P2 C;
+    public double R;
+    public double A0;
+    public double A1;
+    public P2 Loc;
+
+    public ArcLenDim(P2 c, double r, double a0, double a1, P2 loc) {
+        C = c.Copy(); R = Math.Max(r, 1e-9);
+        A0 = Geo.NormDeg(a0); A1 = Geo.NormDeg(a1);
+        Loc = loc.Copy();
+        H = 2.5; Arr = 2.5; Exo = 0.625; Exe = 1.25; Dec = 2;
+        Layer = "0"; Color = 0;
+    }
+
+    public override string Kind() { return "arclendim"; }
+
+    public override Entity Clone() {
+        ArcLenDim e = new ArcLenDim(C, R, A0, A1, Loc);
+        CopyDimTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        C = t.Apply(C);
+        R = Math.Max(R * t.ScaleFactor(), 1e-9);
+        double na0 = Geo.NormDeg(t.MapAngle(A0));
+        double na1 = Geo.NormDeg(t.MapAngle(A1));
+        if (t.Mirrored()) {
+            A0 = na1; A1 = na0;
+        } else {
+            A0 = na0; A1 = na1;
+        }
+        Loc = t.Apply(Loc);
+        TransformTextPos(t);
+        ScaleStyle(t.ScaleFactor());
+    }
+
+    public override bool UpdateFromRefs(Document doc) {
+        if (RefId1 < 0) { return false; }
+        Entity src = doc != null ? doc.FindById(RefId1) : null;
+        if (!(src is ArcEnt)) {
+            RefId1 = -1; RefParam1 = 0;
+            return true;
+        }
+        ArcEnt ae = (ArcEnt)src;
+        double oldDr = C.DistTo(Loc) - R;
+        if (!ae.C.Same(C) || Math.Abs(ae.R - R) > 1e-9 || Math.Abs(ae.A0 - A0) > 1e-6 || Math.Abs(ae.A1 - A1) > 1e-6) {
+            C = ae.C.Copy();
+            R = ae.R;
+            A0 = Geo.NormDeg(ae.A0);
+            A1 = Geo.NormDeg(ae.A1);
+            double mid = Geo.Rad(A0 + Geo.SweepCCW(A0, A1) * 0.5);
+            double nr = Math.Max(R + oldDr, 1e-4);
+            Loc = new P2(C.X + nr * Math.Cos(mid), C.Y + nr * Math.Sin(mid));
+            GeometryChanged();
+            return true;
+        }
+        return false;
+    }
+
+    public double Sweep() { return Geo.SweepCCW(A0, A1); }
+    public double DimRadius() { return Math.Max(C.DistTo(Loc), 1e-9); }
+
+    public override double Measure() { return Geo.Rad(Sweep()) * R * LinearFactor; }
+
+    // 弧长符号 ⌒ (U+2312)
+    public override string Label() { return FormatValue(DxfText.FromCodePoint(0x2312), Measure(), ""); }
+
+    public override P2 TextCenter() {
+        if (HasTextPos && TextPos != null) { return TextPos.Copy(); }
+        double mid = Geo.Rad(A0 + Sweep() * 0.5);
+        double r = DimRadius() + H * 0.85 + Exo;
+        return new P2(C.X + r * Math.Cos(mid), C.Y + r * Math.Sin(mid));
+    }
+
+    public override double TextRot() {
+        return DimBase.Readable(A0 + Sweep() * 0.5 - 90.0);
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        double dr = DimRadius();
+        double sw = Sweep();
+        List<P2> arc = new List<P2>();
+        Entity.ArcPoints(arc, C, dr, A0, sw, tol);
+        outp.Add(arc);
+        double t0 = Geo.Rad(A0);
+        double t1 = Geo.Rad(A1);
+        P2 s0 = new P2(C.X + R * Math.Cos(t0), C.Y + R * Math.Sin(t0));
+        P2 s1 = new P2(C.X + R * Math.Cos(t1), C.Y + R * Math.Sin(t1));
+        P2 e0 = new P2(C.X + dr * Math.Cos(t0), C.Y + dr * Math.Sin(t0));
+        P2 e1 = new P2(C.X + dr * Math.Cos(t1), C.Y + dr * Math.Sin(t1));
+        DimEnt.Extension(outp, s0, e0, Exo, Exe);
+        DimEnt.Extension(outp, s1, e1, Exo, Exe);
+        DimBase.ArrowTyped(outp, e0, -Math.Sin(t0), Math.Cos(t0), Arr, ArrowStyle);
+        DimBase.ArrowTyped(outp, e1, Math.Sin(t1), -Math.Cos(t1), Arr, ArrowStyle);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(C, SnapKind.Center));
+        outp.Add(new SnapPoint(Loc, SnapKind.End));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteDim(o);
+        o.Put("c", Entity.PointJson(C));
+        o.PutDouble("r", R);
+        o.PutDouble("a0", A0);
+        o.PutDouble("a1", A1);
+        o.Put("loc", Entity.PointJson(Loc));
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Measurement|" + DxfText.FromCodePoint(0x2312) + Geo.FmtPrec(Measure(), Dec));
+        outp.Add("Type|Arc Length");
+        outp.Add("Center|" + C.ToText());
+        outp.Add("Radius|" + Geo.Fmt(R));
+        outp.Add("Text height|" + Geo.Fmt(H));
+        DescribeExtra(outp);
+    }
+}

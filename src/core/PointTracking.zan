@@ -1,0 +1,56 @@
+using System;
+
+// Canvas-local, one target at a time. Keep copies in world coordinates so
+// viewport changes never move a reference or retain a document entity.
+public class PointTracking {
+    public P2 Recent;
+    public P2 Older;
+    public P2 GuideX;
+    public P2 GuideY;
+
+    public static bool IsObject(int kind) {
+        return kind != SnapKind.None && kind != SnapKind.Grid && kind != SnapKind.Polar;
+    }
+    public void ClearGuides() { GuideX = null; GuideY = null; }
+    public void Clear() { Recent = null; Older = null; ClearGuides(); }
+    public void Toggle(P2 p) {
+        ClearGuides();
+        if (Recent != null && Recent.Same(p)) { Recent = Older; Older = null; }
+        else if (Older != null && Older.Same(p)) { Older = null; }
+        else { Older = Recent; Recent = p.Copy(); }
+    }
+
+    // A slightly wider release band and a tie margin keep the guide stable
+    // when two features are only a few screen pixels apart.
+    P2 NearestAxis(P2 prev, double a, double b, double tol) {
+        if (prev == Recent && a <= tol*1.375 && (Older == null || b > tol || b+tol*0.25 >= a)) { return Recent; }
+        if (prev == Older && Older != null && b <= tol*1.375 && (a > tol || a+tol*0.25 >= b)) { return Older; }
+        if (Older != null && b <= tol && b < a) { return Older; }
+        return a <= tol ? Recent : null;
+    }
+
+    // Use raw UCS distances for acquisition. Keep the resolved grid on the
+    // free axis, and never pull a constrained segment off its axis or ray.
+    public P2 Project(Editor ed, P2 raw, SnapPoint snap, double tol) {
+        if (Recent == null || tol <= 0 || (snap.Kind != SnapKind.None && snap.Kind != SnapKind.Grid)) {
+            ClearGuides(); return snap.P;
+        }
+        Document doc = ed.Doc;
+        P2 u = doc.WorldToUcs(raw);
+        P2 a = doc.WorldToUcs(Recent);
+        P2 b = Older == null ? a : doc.WorldToUcs(Older);
+        GuideX = NearestAxis(GuideX, Math.Abs(a.X-u.X), Math.Abs(b.X-u.X), tol);
+        GuideY = NearestAxis(GuideY, Math.Abs(a.Y-u.Y), Math.Abs(b.Y-u.Y), tol);
+        if (GuideX == null && GuideY == null) { return snap.P; }
+        P2 resolved = doc.WorldToUcs(snap.P);
+        if (ed.Ortho && ed.Pts.Count > 0 && ed.UsesOrtho()) {
+            P2 start = doc.WorldToUcs(ed.Pts[ed.Pts.Count-1]);
+            if (Math.Abs(resolved.X-start.X) >= Math.Abs(resolved.Y-start.Y)) { GuideY = null; }
+            else { GuideX = null; }
+        }
+        if (GuideX == null && GuideY == null) { return snap.P; }
+        double x = GuideX == null ? resolved.X : (GuideX == Recent ? a.X : b.X);
+        double y = GuideY == null ? resolved.Y : (GuideY == Recent ? a.Y : b.Y);
+        return doc.UcsToWorld(new P2(x,y));
+    }
+}

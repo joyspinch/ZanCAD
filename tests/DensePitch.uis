@@ -1,0 +1,66 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 210
+clickid EditSelection
+wait 210
+clickid PlateParameters
+wait 210
+clickid Param_w
+keydown 65 1
+keyup 65 1
+type 82
+wait 210
+clickid Param_h
+keydown 65 1
+keyup 65 1
+type 66
+wait 210
+clickid Param_diameter
+keydown 65 1
+keyup 65 1
+type 4
+wait 210
+clickid Param_margin
+keydown 65 1
+keyup 65 1
+type 9
+wait 210
+clickid Param_corner
+keydown 65 1
+keyup 65 1
+type 3
+wait 210
+clickid Param_rows
+keydown 65 1
+keyup 65 1
+type 7
+wait 210
+clickid Param_columns
+keydown 65 1
+keyup 65 1
+type 9
+wait 210
+dump tree fields.json
+clickid PlanApply
+wait 210
+clickid EditSelection
+wait 210
+clickid PitchChain
+wait 210
+dump tree proposed.json
+clickid PlanApply
+wait 210
+dump tree added.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid AssistClose
+wait 210
+clickid SaveButton
+wait 900
+quit

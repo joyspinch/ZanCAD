@@ -1,0 +1,44 @@
+redraw full
+clickid AssistButton
+wait 230
+clickid AssistPrompt
+type rect 120 80; circle 6 20 40; circle 6 32.25 40; circle 6 118 40
+clickid LocalPlan
+wait 250
+dump tree first.json
+clickid RiskLocate
+wait 230
+dump tree focus.json
+clickid RiskNext
+wait 240
+dump tree edge.json
+clickid StepToggle
+wait 220
+dump tree filtered.json
+clickid RiskLimit
+keydown 65 1
+keyup 65 1
+type -1
+wait 230
+dump tree invalid.json
+keydown 65 1
+keyup 65 1
+type 0.25
+wait 230
+dump tree allowed.json
+clickid PlanApply
+wait 250
+dump tree applied.json
+clickid UndoButton
+wait 210
+dump tree undo.json
+clickid RedoButton
+wait 210
+dump tree redo.json
+clickid AssistClose
+wait 210
+clickid CmdInput
+type autosavenow
+char 13
+wait 950
+quit

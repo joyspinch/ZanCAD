@@ -1,0 +1,961 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Text.CodePage;
+
+// 单条 SHX 矢量字形（归一化到 capHeight = 1.0）。
+public class ShxGlyph {
+    public int Code;
+    public double Advance = 0.65;
+    public List<List<P2>> Strokes;
+
+    public ShxGlyph(int code, double advance) {
+        Code = code;
+        Advance = advance;
+        Strokes = new List<List<P2>>();
+    }
+
+    public bool HasStroke() {
+        return Strokes.Count > 0;
+    }
+}
+
+// AutoCAD .shx 矢量字体解析与内置单线工程字体（Simplex 风格）。
+// 支持 AutoCAD-86 shapes 1.0/1.1 与 unifont 1.0 字节码，并确保画布/PDF/SVG/EXPLODE 同源输出。
+public class ShxFont {
+    public string Name = "txt";
+    public double Above = 6.0;
+    public double Below = 2.0;
+    public bool IsBuiltIn = false;
+    public bool IsBigFont = false;
+    public ShxFont Primary = null;
+    public ShxFont BigFont = null;
+    Dictionary<int, ShxGlyph> glyphs;
+
+    public ShxFont(string name) {
+        Name = name == null || name == "" ? "txt" : name;
+        glyphs = new Dictionary<int, ShxGlyph>();
+    }
+
+    public int GlyphCount() { return glyphs.Count; }
+
+    public ShxGlyph GetGlyph(int code) {
+        if (glyphs.ContainsKey(code)) { return glyphs[code]; }
+        if (Primary != null) {
+            ShxGlyph pg = Primary.GetGlyph(code);
+            if (pg != null) { return pg; }
+        }
+        if (BigFont != null) { return BigFont.GetGlyph(code); }
+        return null;
+    }
+
+    static int NextCodePoint(string s, ref int i) {
+        int n = s.Length;
+        int b = s[i];
+        if (b < 0x80) { i = i + 1; return b; }
+        if (b >= 0xF0 && i + 3 < n) {
+            int cp = ((b & 7) << 18) | ((s[i + 1] & 63) << 12) | ((s[i + 2] & 63) << 6) | (s[i + 3] & 63);
+            i = i + 4;
+            return cp;
+        }
+        if (b >= 0xE0 && i + 2 < n) {
+            int cp = ((b & 15) << 12) | ((s[i + 1] & 63) << 6) | (s[i + 2] & 63);
+            i = i + 3;
+            return cp;
+        }
+        if (b >= 0xC0 && i + 1 < n) {
+            int cp = ((b & 31) << 6) | (s[i + 1] & 63);
+            i = i + 2;
+            return cp;
+        }
+        i = i + 1;
+        return -1;
+    }
+
+    public bool CanStroke(string text) {
+        if (text == null || text == "") { return true; }
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0 || cp == 32 || cp == 9 || cp == 10 || cp == 13) { continue; }
+            if (GetGlyph(cp) == null) { return false; }
+        }
+        return true;
+    }
+
+    public double MeasureWidth(string text, double h, double widthFactor) {
+        if (text == null || text == "") { return 0.0; }
+        double wf = widthFactor > 0.0 ? widthFactor : 1.0;
+        double adv = 0.0;
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0) { continue; }
+            if (cp == 32) { adv = adv + 0.55; continue; }
+            ShxGlyph g = GetGlyph(cp);
+            if (g != null) { adv = adv + g.Advance; }
+            else { adv = adv + (cp > 127 ? 1.0 : 0.65); }
+        }
+        return adv * h * wf;
+    }
+
+    // 零分配展平输出世界坐标线段 [ax, ay, bx, by, ...]；供 GPU 图层与实时预览复用。
+    public void StrokeTextFlat(string text, double ox, double oy, double h, double widthFactor, double obliqueDeg, double rotDeg, List<double> outSegs) {
+        StrokeTextFlatEx(text, ox, oy, h, widthFactor, obliqueDeg, rotDeg, 0, outSegs);
+    }
+
+    // 支持 DXF 组码 71 镜像标志（2=Backward 水平镜像，4=UpsideDown 垂直镜像）的矢量字形展开。
+    public void StrokeTextFlatEx(string text, double ox, double oy, double h, double widthFactor, double obliqueDeg, double rotDeg, int genFlags, List<double> outSegs) {
+        if (text == null || text == "" || h <= 0.0) { return; }
+        double wf = widthFactor > 0.0 ? widthFactor : 1.0;
+        double skew = obliqueDeg == 0.0 ? 0.0 : Math.Tan(Geo.Rad(Math.Max(-85.0, Math.Min(85.0, obliqueDeg))));
+        bool flipX = (genFlags & 2) != 0;
+        bool flipY = (genFlags & 4) != 0;
+        double totalW = flipX ? MeasureWidth(text, h, wf) : 0.0;
+        double rad = Geo.Rad(rotDeg);
+        double ca = Math.Cos(rad);
+        double sa = Math.Sin(rad);
+        double curX = 0.0;
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0) { continue; }
+            if (cp == 32) { curX = curX + 0.55 * h * wf; continue; }
+            ShxGlyph g = GetGlyph(cp);
+            if (g == null) {
+                curX = curX + (cp > 127 ? 1.0 : 0.65) * h * wf;
+                continue;
+            }
+            for (int si = 0; si < g.Strokes.Count; si = si + 1) {
+                List<P2> src = g.Strokes[si];
+                if (src.Count < 2) { continue; }
+                double ly0 = src[0].Y * h;
+                double lx0 = curX + src[0].X * h * wf + ly0 * skew;
+                if (flipX) { lx0 = totalW - lx0; }
+                if (flipY) { ly0 = h - ly0; }
+                double px = ox + lx0 * ca - ly0 * sa;
+                double py = oy + lx0 * sa + ly0 * ca;
+                for (int pi = 1; pi < src.Count; pi = pi + 1) {
+                    double ly1 = src[pi].Y * h;
+                    double lx1 = curX + src[pi].X * h * wf + ly1 * skew;
+                    if (flipX) { lx1 = totalW - lx1; }
+                    if (flipY) { ly1 = h - ly1; }
+                    double nx = ox + lx1 * ca - ly1 * sa;
+                    double ny = oy + lx1 * sa + ly1 * ca;
+                    outSegs.Add(px); outSegs.Add(py);
+                    outSegs.Add(nx); outSegs.Add(ny);
+                    px = nx; py = ny;
+                }
+            }
+            curX = curX + g.Advance * h * wf;
+        }
+    }
+
+    static double VerticalCharStep(int cp, double h) {
+        if (cp == 46 || cp == 44 || cp == 58 || cp == 59 || cp == 39) { return 0.45 * h; }
+        if (cp == 32) { return 0.85 * h; }
+        return 1.05 * h;
+    }
+
+    // 竖排/堆叠 SHX（DXF STYLE 70 位 4）总纵向跨度估算。
+    public double MeasureVerticalHeight(string text, double h) {
+        if (text == null || text == "" || h <= 0.0) { return 0.0; }
+        double total = 0.0;
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0) { continue; }
+            total = total + ShxFont.VerticalCharStep(cp, h);
+        }
+        return total;
+    }
+
+    // 竖排/堆叠 SHX（DXF STYLE 70 位 4）：字形居中沿局部 -Y 逐字向下堆叠（flipY 时沿 +Y 向上镜像堆叠）。
+    public void StrokeTextVerticalFlatEx(string text, double ox, double oy, double h, double widthFactor, double obliqueDeg, double rotDeg, int genFlags, List<double> outSegs) {
+        if (text == null || text == "" || h <= 0.0) { return; }
+        double wf = widthFactor > 0.0 ? widthFactor : 1.0;
+        double skew = obliqueDeg == 0.0 ? 0.0 : Math.Tan(Geo.Rad(Math.Max(-85.0, Math.Min(85.0, obliqueDeg))));
+        bool flipX = (genFlags & 2) != 0;
+        bool flipY = (genFlags & 4) != 0;
+        double rad = Geo.Rad(rotDeg);
+        double ca = Math.Cos(rad);
+        double sa = Math.Sin(rad);
+        double curY = 0.0;
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0) { continue; }
+            double vStep = ShxFont.VerticalCharStep(cp, h);
+            if (cp == 32) { curY = curY + vStep; continue; }
+            ShxGlyph g = GetGlyph(cp);
+            if (g == null) { curY = curY + vStep; continue; }
+            double halfAdv = g.Advance * 0.5;
+            for (int si = 0; si < g.Strokes.Count; si = si + 1) {
+                List<P2> src = g.Strokes[si];
+                if (src.Count < 2) { continue; }
+                double gy0 = src[0].Y * h;
+                double lx0 = (src[0].X - halfAdv) * h * wf + gy0 * skew;
+                if (flipX) { lx0 = -lx0; }
+                double ly0 = flipY ? (curY + h - gy0) : (-curY - h + gy0);
+                double px = ox + lx0 * ca - ly0 * sa;
+                double py = oy + lx0 * sa + ly0 * ca;
+                for (int pi = 1; pi < src.Count; pi = pi + 1) {
+                    double gy1 = src[pi].Y * h;
+                    double lx1 = (src[pi].X - halfAdv) * h * wf + gy1 * skew;
+                    if (flipX) { lx1 = -lx1; }
+                    double ly1 = flipY ? (curY + h - gy1) : (-curY - h + gy1);
+                    double nx = ox + lx1 * ca - ly1 * sa;
+                    double ny = oy + lx1 * sa + ly1 * ca;
+                    outSegs.Add(px); outSegs.Add(py);
+                    outSegs.Add(nx); outSegs.Add(ny);
+                    px = nx; py = ny;
+                }
+            }
+            curY = curY + vStep;
+        }
+    }
+
+    // 按 AutoCAD TEXT 样式参数将字符串展开为世界坐标矢量多段线。
+    public void StrokeText(string text, P2 origin, double h, double widthFactor, double obliqueDeg, double rotDeg, List<List<P2>> outp) {
+        if (text == null || text == "" || h <= 0.0) { return; }
+        double wf = widthFactor > 0.0 ? widthFactor : 1.0;
+        double skew = Math.Tan(Geo.Rad(Math.Max(-85.0, Math.Min(85.0, obliqueDeg))));
+        double rad = Geo.Rad(rotDeg);
+        double ca = Math.Cos(rad);
+        double sa = Math.Sin(rad);
+        double curX = 0.0;
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            int cp = ShxFont.NextCodePoint(text, ref i);
+            if (cp < 0) { continue; }
+            if (cp == 32) { curX = curX + 0.55 * h * wf; continue; }
+            ShxGlyph g = GetGlyph(cp);
+            if (g == null) {
+                curX = curX + (cp > 127 ? 1.0 : 0.65) * h * wf;
+                continue;
+            }
+            for (int si = 0; si < g.Strokes.Count; si = si + 1) {
+                List<P2> src = g.Strokes[si];
+                if (src.Count < 2) { continue; }
+                List<P2> dst = new List<P2>();
+                for (int pi = 0; pi < src.Count; pi = pi + 1) {
+                    double ly = src[pi].Y * h;
+                    double lx = curX + src[pi].X * h * wf + ly * skew;
+                    dst.Add(new P2(origin.X + lx * ca - ly * sa, origin.Y + lx * sa + ly * ca));
+                }
+                outp.Add(dst);
+            }
+            curX = curX + g.Advance * h * wf;
+        }
+    }
+
+    static int SByte(byte b) {
+        int v = (int)b;
+        return v > 127 ? v - 256 : v;
+    }
+
+    static int U16(byte[] d, int off) {
+        return (int)d[off] | ((int)d[off + 1] << 8);
+    }
+
+    static int U32(byte[] d, int off) {
+        return (int)d[off] | ((int)d[off + 1] << 8) | ((int)d[off + 2] << 16) | ((int)d[off + 3] << 24);
+    }
+
+    static double DirDx(int dir) {
+        int d = dir & 15;
+        if (d == 0 || d == 1 || d == 15) { return 1.0; }
+        if (d == 2 || d == 14) { return 0.5; }
+        if (d == 3 || d == 13) { return 0.5; }
+        if (d == 4 || d == 12) { return 0.0; }
+        if (d == 5 || d == 11) { return -0.5; }
+        if (d == 6 || d == 10) { return -0.5; }
+        return -1.0;
+    }
+
+    static double DirDy(int dir) {
+        int d = dir & 15;
+        if (d == 0 || d == 8) { return 0.0; }
+        if (d == 1 || d == 7) { return 0.5; }
+        if (d == 2 || d == 6) { return 0.5; }
+        if (d == 3 || d == 4 || d == 5) { return 1.0; }
+        if (d == 9 || d == 15) { return -0.5; }
+        if (d == 10 || d == 14) { return -0.5; }
+        return -1.0;
+    }
+
+    static void EmitBulge(List<P2> cur, double x0, double y0, double x1, double y1, double bulge, double scale) {
+        double dx = x1 - x0;
+        double dy = y1 - y0;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist < 1e-9 || Math.Abs(bulge) < 1e-5) {
+            cur.Add(new P2(x1 * scale, y1 * scale));
+            return;
+        }
+        double ang = 4.0 * Math.Atan(bulge);
+        int segs = Math.Max(4, (int)Math.Ceiling(Math.Abs(ang) / 0.35));
+        double cot = (1.0 - bulge * bulge) / (2.0 * bulge);
+        double cx = (x0 + x1) * 0.5 - dy * 0.5 * cot;
+        double cy = (y0 + y1) * 0.5 + dx * 0.5 * cot;
+        double r = Math.Sqrt((x0 - cx) * (x0 - cx) + (y0 - cy) * (y0 - cy));
+        double a0 = Math.Atan2(y0 - cy, x0 - cx);
+        for (int i = 1; i <= segs; i = i + 1) {
+            double a = a0 + ang * (double)i / (double)segs;
+            cur.Add(new P2((cx + r * Math.Cos(a)) * scale, (cy + r * Math.Sin(a)) * scale));
+        }
+    }
+
+    static ShxGlyph DecodeBytecode(int code, byte[] data, int start, int len, double scale) {
+        ShxGlyph g = new ShxGlyph(code, 0.65);
+        bool penDown = true;
+        double x = 0.0;
+        double y = 0.0;
+        double step = 1.0;
+        List<double> stackX = new List<double>();
+        List<double> stackY = new List<double>();
+        List<P2> cur = new List<P2>();
+        cur.Add(new P2(0.0, 0.0));
+        double maxX = 0.0;
+        int end = Math.Min(data.Length, start + len);
+        int i = start;
+        bool skipNext = false;
+
+        while (i < end) {
+            int op = (int)data[i];
+            i = i + 1;
+            if (op == 0) { break; }
+            if (op == 1) {
+                if (!skipNext && !penDown) {
+                    penDown = true;
+                    cur = new List<P2>();
+                    cur.Add(new P2(x * scale, y * scale));
+                }
+                skipNext = false;
+                continue;
+            }
+            if (op == 2) {
+                if (!skipNext && penDown) {
+                    if (cur.Count >= 2) { g.Strokes.Add(cur); }
+                    cur = new List<P2>();
+                    penDown = false;
+                }
+                skipNext = false;
+                continue;
+            }
+            if (op == 3) {
+                if (i < end) {
+                    int div = (int)data[i]; i = i + 1;
+                    if (!skipNext && div > 0) { step = step / (double)div; }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 4) {
+                if (i < end) {
+                    int mul = (int)data[i]; i = i + 1;
+                    if (!skipNext && mul > 0) { step = step * (double)mul; }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 5) {
+                if (!skipNext) { stackX.Add(x); stackY.Add(y); }
+                skipNext = false; continue;
+            }
+            if (op == 6) {
+                if (!skipNext && stackX.Count > 0) {
+                    if (penDown && cur.Count >= 2) { g.Strokes.Add(cur); }
+                    x = stackX[stackX.Count - 1];
+                    y = stackY[stackY.Count - 1];
+                    stackX.RemoveAt(stackX.Count - 1);
+                    stackY.RemoveAt(stackY.Count - 1);
+                    cur = new List<P2>();
+                    if (penDown) { cur.Add(new P2(x * scale, y * scale)); }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 7) {
+                if (i < end) { i = i + 1; }
+                skipNext = false; continue;
+            }
+            if (op == 8) {
+                if (i + 1 < end) {
+                    double dx = (double)ShxFont.SByte(data[i]) * step;
+                    double dy = (double)ShxFont.SByte(data[i + 1]) * step;
+                    i = i + 2;
+                    if (!skipNext) {
+                        x = x + dx; y = y + dy;
+                        if (x > maxX) { maxX = x; }
+                        if (penDown) { cur.Add(new P2(x * scale, y * scale)); }
+                    }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 9) {
+                while (i + 1 < end) {
+                    int bx = ShxFont.SByte(data[i]);
+                    int by = ShxFont.SByte(data[i + 1]);
+                    i = i + 2;
+                    if (bx == 0 && by == 0) { break; }
+                    if (!skipNext) {
+                        x = x + (double)bx * step; y = y + (double)by * step;
+                        if (x > maxX) { maxX = x; }
+                        if (penDown) { cur.Add(new P2(x * scale, y * scale)); }
+                    }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 10) {
+                if (i + 1 < end) {
+                    double r = (double)data[i] * step;
+                    int oct = ShxFont.SByte(data[i + 1]);
+                    i = i + 2;
+                    if (!skipNext && r > 0.0) {
+                        int sOct = (oct >> 4) & 7;
+                        int nOct = oct & 7;
+                        if (nOct == 0) { nOct = 8; }
+                        bool cw = oct < 0;
+                        double a0 = (double)sOct * Math.PI * 0.25;
+                        double span = (cw ? -1.0 : 1.0) * (double)nOct * Math.PI * 0.25;
+                        double cx = x - r * Math.Cos(a0);
+                        double cy = y - r * Math.Sin(a0);
+                        int segs = Math.Max(4, nOct * 3);
+                        for (int k = 1; k <= segs; k = k + 1) {
+                            double a = a0 + span * (double)k / (double)segs;
+                            x = cx + r * Math.Cos(a);
+                            y = cy + r * Math.Sin(a);
+                            if (x > maxX) { maxX = x; }
+                            if (penDown) { cur.Add(new P2(x * scale, y * scale)); }
+                        }
+                    }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 11) {
+                if (i + 4 < end) { i = i + 5; }
+                skipNext = false; continue;
+            }
+            if (op == 12) {
+                if (i + 2 < end) {
+                    double dx = (double)ShxFont.SByte(data[i]) * step;
+                    double dy = (double)ShxFont.SByte(data[i + 1]) * step;
+                    double bulge = (double)ShxFont.SByte(data[i + 2]) / 127.0;
+                    i = i + 3;
+                    if (!skipNext) {
+                        double nx = x + dx; double ny = y + dy;
+                        if (penDown) { ShxFont.EmitBulge(cur, x, y, nx, ny, bulge, scale); }
+                        x = nx; y = ny;
+                        if (x > maxX) { maxX = x; }
+                    }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 13) {
+                while (i + 1 < end) {
+                    int bx = ShxFont.SByte(data[i]);
+                    int by = ShxFont.SByte(data[i + 1]);
+                    i = i + 2;
+                    if (bx == 0 && by == 0) { break; }
+                    double bulge = 0.0;
+                    if (i < end) { bulge = (double)ShxFont.SByte(data[i]) / 127.0; i = i + 1; }
+                    if (!skipNext) {
+                        double nx = x + (double)bx * step; double ny = y + (double)by * step;
+                        if (penDown) { ShxFont.EmitBulge(cur, x, y, nx, ny, bulge, scale); }
+                        x = nx; y = ny;
+                        if (x > maxX) { maxX = x; }
+                    }
+                }
+                skipNext = false; continue;
+            }
+            if (op == 14) {
+                skipNext = true;
+                continue;
+            }
+            if (op >= 16) {
+                int vecLen = op >> 4;
+                int vecDir = op & 15;
+                if (!skipNext) {
+                    x = x + ShxFont.DirDx(vecDir) * (double)vecLen * step;
+                    y = y + ShxFont.DirDy(vecDir) * (double)vecLen * step;
+                    if (x > maxX) { maxX = x; }
+                    if (penDown) { cur.Add(new P2(x * scale, y * scale)); }
+                }
+                skipNext = false;
+            }
+        }
+        if (penDown && cur.Count >= 2) { g.Strokes.Add(cur); }
+        double adv = x > maxX ? x : maxX;
+        if (adv * scale > 0.05) { g.Advance = adv * scale; }
+        return g;
+    }
+
+    static int GbkCodeToUnicode(int code) {
+        if (code < 0x80 || code > 0xFFFF) { return code; }
+        byte[] gb = new byte[2];
+        gb[0] = (byte)((code >> 8) & 0xFF);
+        gb[1] = (byte)(code & 0xFF);
+        string s = Gbk.DecodeLenient(gb);
+        if (s == null || s.Length == 0) { return -1; }
+        int idx = 0;
+        int cp = ShxFont.NextCodePoint(s, ref idx);
+        return cp > 0 && cp != 0xFFFD ? cp : -1;
+    }
+
+    // 解析 AutoCAD .shx（shapes 1.0/1.1、unifont 1.0 或 bigfont 1.0）。解析失败返回 null。
+    public static ShxFont Parse(byte[] data, string name) {
+        if (data == null || data.Length < 32) { return null; }
+        int hdrEnd = -1;
+        for (int i = 0; i < Math.Min(64, data.Length); i = i + 1) {
+            if (data[i] == 0x1A) { hdrEnd = i; break; }
+        }
+        if (hdrEnd < 10) { return null; }
+        string hdr = Encoding.GetString(data, 0, hdrEnd);
+        if (!hdr.Contains("AutoCAD-86")) { return null; }
+        int pos = hdrEnd + 1;
+        if (pos < data.Length && data[pos] == 0x0D) { pos = pos + 1; }
+        if (pos < data.Length && data[pos] == 0x0A) { pos = pos + 1; }
+
+        ShxFont font = new ShxFont(name);
+        if (hdr.Contains("bigfont")) {
+            font.IsBigFont = true;
+            if (pos + 6 > data.Length) { return null; }
+            int count = ShxFont.U16(data, pos + 2);
+            int numRanges = ShxFont.U16(data, pos + 4);
+            int idxStart = pos + 6 + numRanges * 4;
+            if (count <= 0 || idxStart + count * 8 > data.Length) { return null; }
+
+            List<int> bfCodes = new List<int>();
+            List<int> bfLens = new List<int>();
+            List<int> bfOffs = new List<int>();
+            for (int si = 0; si < count; si = si + 1) {
+                int entry = idxStart + si * 8;
+                int c = ShxFont.U16(data, entry);
+                int l = ShxFont.U16(data, entry + 2);
+                int off = ShxFont.U32(data, entry + 4);
+                if (c == 0 && l == 0 && off == 0) { continue; }
+                if (off < 0 || off + l > data.Length) { continue; }
+                if (c == 0 && l >= 3) {
+                    int nul = off;
+                    while (nul < off + l && data[nul] != 0) { nul = nul + 1; }
+                    if (nul + 2 < off + l) {
+                        int b1 = (int)data[nul + 1];
+                        int b2 = (int)data[nul + 2];
+                        if (b1 == 0 && nul + 3 < off + l) {
+                            int ab = (int)data[nul + 2];
+                            if (ab > 0) { font.Above = (double)ab; font.Below = (double)data[nul + 3]; }
+                        } else if (b1 > 0) {
+                            font.Above = (double)b1;
+                            font.Below = (double)b2;
+                        }
+                    }
+                    continue;
+                }
+                bfCodes.Add(c);
+                bfLens.Add(l);
+                bfOffs.Add(off);
+            }
+            double bfScale = 1.0 / Math.Max(1.0, font.Above);
+            for (int si = 0; si < bfCodes.Count; si = si + 1) {
+                int c = bfCodes[si];
+                int l = bfLens[si];
+                int off = bfOffs[si];
+                if (c <= 0 || l <= 0) { continue; }
+                int bOff = ShxFont.SkipShapeName(data, off, l);
+                int bLen = l - (bOff - off);
+                if (bLen <= 0) { continue; }
+                ShxGlyph g = ShxFont.DecodeBytecode(c, data, bOff, bLen, bfScale);
+                font.glyphs[c] = g;
+                if (c > 0xFF) {
+                    int ucp = ShxFont.GbkCodeToUnicode(c);
+                    if (ucp > 0 && !font.glyphs.ContainsKey(ucp)) {
+                        font.glyphs[ucp] = g;
+                    }
+                }
+            }
+            return font;
+        }
+        if (hdr.Contains("unifont")) {
+            if (pos + 6 > data.Length) { return null; }
+            int count = ShxFont.U32(data, pos);
+            int infoLen = ShxFont.U16(data, pos + 4);
+            pos = pos + 6;
+            int dataPos = pos + infoLen;
+            if (dataPos > data.Length) { return null; }
+            if (infoLen >= 2) {
+                for (int k = pos; k < pos + infoLen; k = k + 1) {
+                    if (data[k] == 0 && k + 2 < pos + infoLen) {
+                        int a = (int)data[k + 1];
+                        if (a > 0) { font.Above = (double)a; font.Below = (double)data[k + 2]; }
+                        break;
+                    }
+                }
+            }
+            double sc = 1.0 / Math.Max(1.0, font.Above);
+            int curOff = dataPos;
+            for (int si = 0; si < count && curOff + 4 <= data.Length; si = si + 1) {
+                int code = ShxFont.U16(data, curOff);
+                int slen = ShxFont.U16(data, curOff + 2);
+                curOff = curOff + 4;
+                if (curOff + slen > data.Length) { break; }
+                if (code > 0 && slen > 0) {
+                    int bOff = ShxFont.SkipShapeName(data, curOff, slen);
+                    int bLen = slen - (bOff - curOff);
+                    if (bLen > 0) {
+                        font.glyphs[code] = ShxFont.DecodeBytecode(code, data, bOff, bLen, sc);
+                    }
+                }
+                curOff = curOff + slen;
+            }
+            return font;
+        }
+
+        // shapes 1.0 / 1.1: 每条记录含 "<name>\0<bytecode...>\0"
+        if (pos + 6 > data.Length) { return null; }
+        int count1 = ShxFont.U16(data, pos + 4);
+        int idxStart = pos + 6;
+        int shapeStart = idxStart + count1 * 4;
+        if (shapeStart > data.Length) { return null; }
+        List<int> codes = new List<int>();
+        List<int> lens = new List<int>();
+        int off = shapeStart;
+        for (int si = 0; si < count1; si = si + 1) {
+            int c = ShxFont.U16(data, idxStart + si * 4);
+            int l = ShxFont.U16(data, idxStart + si * 4 + 2);
+            codes.Add(c);
+            lens.Add(l);
+            if (c == 0 && off + 2 <= data.Length) {
+                int nameLen = 0;
+                while (off + nameLen < data.Length && data[off + nameLen] != 0) { nameLen = nameLen + 1; }
+                if (off + nameLen + 2 < data.Length) {
+                    int ab = (int)data[off + nameLen + 1];
+                    if (ab > 0) { font.Above = (double)ab; font.Below = (double)data[off + nameLen + 2]; }
+                }
+            }
+            off = off + l;
+        }
+        double scale = 1.0 / Math.Max(1.0, font.Above);
+        off = shapeStart;
+        for (int si = 0; si < codes.Count; si = si + 1) {
+            int c = codes[si];
+            int l = lens[si];
+            if (off + l > data.Length) { break; }
+            if (c > 0 && l > 0) {
+                int bOff = ShxFont.SkipShapeName(data, off, l);
+                int bLen = l - (bOff - off);
+                if (bLen > 0) {
+                    font.glyphs[c] = ShxFont.DecodeBytecode(c, data, bOff, bLen, scale);
+                }
+            }
+            off = off + l;
+        }
+        return font;
+    }
+
+    static int SkipShapeName(byte[] data, int off, int l) {
+        if (l <= 1) { return off; }
+        int k = 0;
+        while (k < l - 1) {
+            int b = (int)data[off + k];
+            if (b == 0) { return off + k + 1; }
+            if (b < 32 || b > 126) { return off; }
+            k = k + 1;
+        }
+        return off;
+    }
+
+    static ShxFont builtInSimplex;
+
+    void AddStroke(int cp, double adv, string spec) {
+        ShxGlyph g = new ShxGlyph(cp, adv);
+        if (spec != "") {
+            List<string> polys = spec.Split(";");
+            for (int i = 0; i < polys.Count; i = i + 1) {
+                string pstr = polys[i].Trim();
+                if (pstr == "") { continue; }
+                List<string> coords = pstr.Split(",");
+                List<P2> pl = new List<P2>();
+                for (int k = 0; k + 1 < coords.Count; k = k + 2) {
+                    double px = 0.0; double py = 0.0;
+                    double.TryParse(coords[k], out px);
+                    double.TryParse(coords[k + 1], out py);
+                    pl.Add(new P2(px, py));
+                }
+                if (pl.Count >= 2) { g.Strokes.Add(pl); }
+            }
+        }
+        glyphs[cp] = g;
+    }
+
+    // 内置单线 CAD Simplex 工程矢量字体（覆盖 ASCII 与常用工程符号 Ø/°/±）。
+    public static ShxFont BuiltInSimplex() {
+        if (ShxFont.builtInSimplex != null) { return ShxFont.builtInSimplex; }
+        ShxFont f = new ShxFont("simplex");
+        f.IsBuiltIn = true;
+        // 标点与运算符
+        f.AddStroke(33, 0.35, "0.17,1,0.17,0.3;0.17,0.1,0.17,0"); // !
+        f.AddStroke(34, 0.48, "0.14,1,0.14,0.72;0.34,1,0.34,0.72"); // "
+        f.AddStroke(35, 0.72, "0.2,1,0.1,0;0.5,1,0.4,0;0.05,0.65,0.6,0.65;0.0,0.35,0.55,0.35"); // #
+        f.AddStroke(36, 0.72, "0.55,0.85,0.45,0.95,0.2,0.95,0.1,0.85,0.1,0.65,0.2,0.55,0.45,0.45,0.55,0.35,0.55,0.15,0.45,0.05,0.2,0.05,0.1,0.15;0.32,1.05,0.32,-0.05"); // $
+        f.AddStroke(37, 0.85, "0.1,0,0.7,1;0.18,0.95,0.08,0.85,0.08,0.75,0.18,0.65,0.28,0.75,0.28,0.85,0.18,0.95;0.62,0.35,0.52,0.25,0.52,0.15,0.62,0.05,0.72,0.15,0.72,0.25,0.62,0.35"); // %
+        f.AddStroke(40, 0.42, "0.32,1,0.16,0.75,0.12,0.5,0.16,0.25,0.32,0"); // (
+        f.AddStroke(41, 0.42, "0.1,1,0.26,0.75,0.3,0.5,0.26,0.25,0.1,0"); // )
+        f.AddStroke(42, 0.60, "0.3,0.85,0.3,0.25;0.05,0.7,0.55,0.4;0.55,0.7,0.05,0.4"); // *
+        f.AddStroke(43, 0.68, "0.34,0.85,0.34,0.15;0.05,0.5,0.63,0.5"); // +
+        f.AddStroke(44, 0.35, "0.18,0.1,0.18,0,0.08,-0.15"); // ,
+        f.AddStroke(45, 0.65, "0.08,0.5,0.55,0.5"); // -
+        f.AddStroke(46, 0.35, "0.15,0.08,0.15,0,0.2,0,0.2,0.08,0.15,0.08"); // .
+        f.AddStroke(47, 0.62, "0.06,0,0.52,1"); // /
+        f.AddStroke(58, 0.35, "0.15,0.65,0.15,0.55;0.15,0.1,0.15,0"); // :
+        f.AddStroke(59, 0.35, "0.15,0.65,0.15,0.55;0.15,0.1,0.15,0,0.08,-0.15"); // ;
+        f.AddStroke(60, 0.68, "0.55,0.85,0.1,0.5,0.55,0.15"); // <
+        f.AddStroke(61, 0.68, "0.08,0.62,0.58,0.62;0.08,0.38,0.58,0.38"); // =
+        f.AddStroke(62, 0.68, "0.1,0.85,0.55,0.5,0.1,0.15"); // >
+        f.AddStroke(63, 0.65, "0.08,0.75,0.15,0.92,0.3,1,0.45,0.92,0.52,0.78,0.48,0.62,0.3,0.45,0.3,0.28;0.3,0.1,0.3,0"); // ?
+        f.AddStroke(91, 0.42, "0.32,1,0.12,1,0.12,0,0.32,0"); // [
+        f.AddStroke(92, 0.62, "0.06,1,0.52,0"); // \
+        f.AddStroke(93, 0.42, "0.1,1,0.3,1,0.3,0,0.1,0"); // ]
+        f.AddStroke(95, 0.68, "0,0,0.62,0"); // _
+        f.AddStroke(124, 0.32, "0.16,1.05,0.16,-0.05"); // |
+        // 数字 0..9
+        f.AddStroke(48, 0.72, "0.28,1,0.14,0.92,0.06,0.7,0.06,0.3,0.14,0.08,0.28,0,0.4,0,0.54,0.08,0.62,0.3,0.62,0.7,0.54,0.92,0.4,1,0.28,1;0.1,0.12,0.58,0.88");
+        f.AddStroke(49, 0.72, "0.16,0.8,0.26,0.88,0.38,1,0.38,0;0.18,0,0.56,0");
+        f.AddStroke(50, 0.72, "0.08,0.76,0.08,0.82,0.14,0.92,0.22,1,0.44,1,0.54,0.92,0.58,0.82,0.58,0.7,0.5,0.55,0.06,0,0.62,0");
+        f.AddStroke(51, 0.72, "0.1,1,0.56,1,0.32,0.62,0.46,0.62,0.56,0.54,0.6,0.4,0.6,0.24,0.52,0.08,0.38,0,0.22,0,0.08,0.08,0.04,0.18");
+        f.AddStroke(52, 0.72, "0.46,1,0.04,0.32,0.64,0.32;0.46,1,0.46,0");
+        f.AddStroke(53, 0.72, "0.56,1,0.12,1,0.08,0.58,0.18,0.66,0.38,0.66,0.52,0.58,0.6,0.42,0.6,0.22,0.52,0.08,0.36,0,0.2,0,0.08,0.08,0.04,0.18");
+        f.AddStroke(54, 0.72, "0.54,0.86,0.46,1,0.24,1,0.12,0.9,0.06,0.62,0.06,0.26,0.14,0.08,0.28,0,0.42,0,0.56,0.08,0.6,0.24,0.6,0.4,0.52,0.54,0.38,0.62,0.24,0.62,0.1,0.52,0.06,0.36");
+        f.AddStroke(55, 0.72, "0.06,1,0.62,1,0.2,0");
+        f.AddStroke(56, 0.72, "0.24,1,0.1,0.92,0.08,0.78,0.14,0.66,0.24,0.58,0.44,0.5,0.56,0.4,0.6,0.26,0.6,0.14,0.52,0.04,0.4,0,0.24,0,0.12,0.04,0.06,0.14,0.06,0.28,0.12,0.42,0.24,0.5,0.44,0.58,0.54,0.66,0.58,0.78,0.56,0.92,0.42,1,0.24,1");
+        f.AddStroke(57, 0.72, "0.58,0.66,0.5,0.5,0.34,0.42,0.22,0.42,0.1,0.5,0.06,0.66,0.06,0.78,0.14,0.92,0.28,1,0.42,1,0.54,0.9,0.58,0.62,0.58,0.3,0.5,0.08,0.34,0,0.2,0,0.1,0.08");
+        // 大写字母 A..Z
+        f.AddStroke(65, 0.78, "0.04,0,0.35,1,0.66,0;0.14,0.34,0.56,0.34");
+        f.AddStroke(66, 0.76, "0.08,0,0.08,1,0.44,1,0.56,0.94,0.62,0.82,0.62,0.7,0.56,0.58,0.44,0.52,0.08,0.52;0.44,0.52,0.58,0.46,0.64,0.34,0.64,0.18,0.58,0.06,0.44,0,0.08,0");
+        f.AddStroke(67, 0.76, "0.64,0.78,0.58,0.92,0.46,1,0.28,1,0.14,0.92,0.06,0.74,0.06,0.26,0.14,0.08,0.28,0,0.46,0,0.58,0.08,0.64,0.22");
+        f.AddStroke(68, 0.76, "0.08,0,0.08,1,0.38,1,0.54,0.92,0.62,0.76,0.64,0.5,0.62,0.24,0.54,0.08,0.38,0,0.08,0");
+        f.AddStroke(69, 0.70, "0.58,1,0.08,1,0.08,0,0.58,0;0.08,0.52,0.44,0.52");
+        f.AddStroke(70, 0.68, "0.56,1,0.08,1,0.08,0;0.08,0.52,0.44,0.52");
+        f.AddStroke(71, 0.78, "0.66,0.78,0.6,0.92,0.48,1,0.28,1,0.14,0.92,0.06,0.74,0.06,0.26,0.14,0.08,0.28,0,0.48,0,0.6,0.08,0.66,0.26,0.66,0.42,0.44,0.42");
+        f.AddStroke(72, 0.76, "0.08,1,0.08,0;0.62,1,0.62,0;0.08,0.52,0.62,0.52");
+        f.AddStroke(73, 0.40, "0.2,1,0.2,0;0.08,1,0.32,1;0.08,0,0.32,0");
+        f.AddStroke(74, 0.62, "0.48,1,0.48,0.24,0.42,0.08,0.3,0,0.16,0,0.06,0.08,0.04,0.22");
+        f.AddStroke(75, 0.74, "0.08,1,0.08,0;0.62,1,0.08,0.38;0.24,0.56,0.64,0");
+        f.AddStroke(76, 0.66, "0.08,1,0.08,0,0.58,0");
+        f.AddStroke(77, 0.88, "0.08,0,0.08,1,0.42,0.18,0.76,1,0.76,0");
+        f.AddStroke(78, 0.76, "0.08,0,0.08,1,0.62,0,0.62,1");
+        f.AddStroke(79, 0.80, "0.28,1,0.14,0.92,0.06,0.74,0.06,0.26,0.14,0.08,0.28,0,0.46,0,0.6,0.08,0.68,0.26,0.68,0.74,0.6,0.92,0.46,1,0.28,1");
+        f.AddStroke(80, 0.74, "0.08,0,0.08,1,0.46,1,0.58,0.94,0.62,0.82,0.62,0.66,0.58,0.54,0.46,0.48,0.08,0.48");
+        f.AddStroke(81, 0.80, "0.28,1,0.14,0.92,0.06,0.74,0.06,0.26,0.14,0.08,0.28,0,0.46,0,0.6,0.08,0.68,0.26,0.68,0.74,0.6,0.92,0.46,1,0.28,1;0.42,0.2,0.68,-0.08");
+        f.AddStroke(82, 0.76, "0.08,0,0.08,1,0.46,1,0.58,0.94,0.62,0.82,0.62,0.68,0.58,0.56,0.46,0.5,0.08,0.5;0.38,0.5,0.64,0");
+        f.AddStroke(83, 0.74, "0.62,0.86,0.52,0.96,0.38,1,0.22,1,0.1,0.94,0.06,0.82,0.06,0.7,0.14,0.58,0.54,0.44,0.62,0.34,0.64,0.22,0.64,0.12,0.54,0.02,0.38,0,0.22,0,0.1,0.06,0.04,0.16");
+        f.AddStroke(84, 0.72, "0.34,1,0.34,0;0.04,1,0.64,1");
+        f.AddStroke(85, 0.76, "0.08,1,0.08,0.26,0.14,0.08,0.28,0,0.44,0,0.58,0.08,0.64,0.26,0.64,1");
+        f.AddStroke(86, 0.74, "0.04,1,0.34,0,0.64,1");
+        f.AddStroke(87, 0.94, "0.04,1,0.24,0,0.44,0.72,0.64,0,0.84,1");
+        f.AddStroke(88, 0.74, "0.06,1,0.62,0;0.62,1,0.06,0");
+        f.AddStroke(89, 0.72, "0.04,1,0.34,0.48,0.64,1;0.34,0.48,0.34,0");
+        f.AddStroke(90, 0.74, "0.06,1,0.62,1,0.06,0,0.62,0");
+        // 小写字母 a..z
+        f.AddStroke(97, 0.62, "0.5,0.65,0.5,0;0.5,0.52,0.4,0.62,0.28,0.66,0.16,0.62,0.08,0.5,0.06,0.34,0.08,0.16,0.16,0.04,0.28,0,0.4,0.04,0.5,0.14");
+        f.AddStroke(98, 0.64, "0.08,1,0.08,0;0.08,0.52,0.2,0.62,0.32,0.66,0.44,0.62,0.52,0.5,0.54,0.34,0.52,0.16,0.44,0.04,0.32,0,0.2,0.04,0.08,0.14");
+        f.AddStroke(99, 0.58, "0.48,0.52,0.4,0.62,0.28,0.66,0.16,0.62,0.08,0.5,0.06,0.34,0.08,0.16,0.16,0.04,0.28,0,0.4,0.04,0.48,0.14");
+        f.AddStroke(100, 0.64, "0.52,1,0.52,0;0.52,0.52,0.4,0.62,0.28,0.66,0.16,0.62,0.08,0.5,0.06,0.34,0.08,0.16,0.16,0.04,0.28,0,0.4,0.04,0.52,0.14");
+        f.AddStroke(101, 0.60, "0.06,0.36,0.52,0.36,0.52,0.48,0.46,0.58,0.34,0.66,0.2,0.66,0.1,0.58,0.06,0.4,0.06,0.24,0.12,0.08,0.24,0,0.38,0,0.48,0.08");
+        f.AddStroke(102, 0.44, "0.38,1,0.28,1,0.2,0.92,0.18,0.78,0.18,0;0.06,0.64,0.34,0.64");
+        f.AddStroke(103, 0.64, "0.52,0.66,0.52,-0.12,0.46,-0.24,0.34,-0.3,0.18,-0.3,0.08,-0.22;0.52,0.52,0.4,0.62,0.28,0.66,0.16,0.62,0.08,0.5,0.06,0.34,0.08,0.16,0.16,0.04,0.28,0,0.4,0.04,0.52,0.14");
+        f.AddStroke(104, 0.62, "0.08,1,0.08,0;0.08,0.48,0.2,0.62,0.32,0.66,0.44,0.62,0.5,0.48,0.5,0");
+        f.AddStroke(105, 0.32, "0.16,0.94,0.16,0.88;0.16,0.64,0.16,0");
+        f.AddStroke(106, 0.36, "0.22,0.94,0.22,0.88;0.22,0.64,0.22,-0.16,0.16,-0.26,0.04,-0.28");
+        f.AddStroke(107, 0.58, "0.08,1,0.08,0;0.48,0.64,0.08,0.24;0.22,0.38,0.5,0");
+        f.AddStroke(108, 0.32, "0.16,1,0.16,0.08,0.22,0");
+        f.AddStroke(109, 0.90, "0.08,0.66,0.08,0;0.08,0.48,0.18,0.62,0.3,0.66,0.4,0.62,0.46,0.48,0.46,0;0.46,0.48,0.56,0.62,0.68,0.66,0.78,0.62,0.84,0.48,0.84,0");
+        f.AddStroke(110, 0.62, "0.08,0.66,0.08,0;0.08,0.48,0.2,0.62,0.32,0.66,0.44,0.62,0.5,0.48,0.5,0");
+        f.AddStroke(111, 0.62, "0.24,0.66,0.12,0.58,0.06,0.42,0.06,0.24,0.12,0.08,0.24,0,0.38,0,0.5,0.08,0.54,0.24,0.54,0.42,0.5,0.58,0.38,0.66,0.24,0.66");
+        f.AddStroke(112, 0.64, "0.08,0.66,0.08,-0.3;0.08,0.52,0.2,0.62,0.32,0.66,0.44,0.62,0.52,0.5,0.54,0.34,0.52,0.16,0.44,0.04,0.32,0,0.2,0.04,0.08,0.14");
+        f.AddStroke(113, 0.64, "0.52,0.66,0.52,-0.3;0.52,0.52,0.4,0.62,0.28,0.66,0.16,0.62,0.08,0.5,0.06,0.34,0.08,0.16,0.16,0.04,0.28,0,0.4,0.04,0.52,0.14");
+        f.AddStroke(114, 0.46, "0.08,0.66,0.08,0;0.08,0.42,0.16,0.58,0.28,0.66,0.4,0.64");
+        f.AddStroke(115, 0.56, "0.48,0.54,0.38,0.64,0.22,0.66,0.1,0.58,0.08,0.46,0.14,0.38,0.42,0.28,0.5,0.18,0.48,0.06,0.36,0,0.2,0,0.08,0.08");
+        f.AddStroke(116, 0.44, "0.2,1,0.2,0.12,0.26,0,0.38,0;0.06,0.64,0.34,0.64");
+        f.AddStroke(117, 0.62, "0.08,0.66,0.08,0.18,0.14,0.04,0.26,0,0.38,0.04,0.5,0.16;0.5,0.66,0.5,0");
+        f.AddStroke(118, 0.58, "0.06,0.66,0.28,0,0.5,0.66");
+        f.AddStroke(119, 0.80, "0.06,0.66,0.2,0,0.38,0.5,0.56,0,0.72,0.66");
+        f.AddStroke(120, 0.58, "0.06,0.66,0.5,0;0.5,0.66,0.06,0");
+        f.AddStroke(121, 0.58, "0.06,0.66,0.28,0,0.5,0.66;0.28,0,0.18,-0.24,0.08,-0.3");
+        f.AddStroke(122, 0.56, "0.06,0.66,0.48,0.66,0.06,0,0.48,0");
+        // 常用工程符号与标点：& ' @ ^ { } ~ ² ³ × ÷ ° ± Ø Δ π Ω Ω • ≈ ≠ ≡ ⌀
+        f.AddStroke(38, 0.78, "0.66,0.34,0.38,0,0.18,0,0.08,0.1,0.08,0.28,0.18,0.42,0.44,0.68,0.48,0.82,0.44,0.94,0.32,1,0.2,0.94,0.16,0.82,0.22,0.62,0.64,0"); // &
+        f.AddStroke(39, 0.30, "0.16,1,0.12,0.74"); // '
+        f.AddStroke(64, 0.86, "0.62,0.24,0.52,0.34,0.48,0.62,0.36,0.68,0.24,0.6,0.2,0.42,0.24,0.26,0.38,0.22,0.52,0.34;0.66,0.06,0.48,0,0.24,0.06,0.1,0.24,0.06,0.5,0.12,0.76,0.28,0.94,0.5,1,0.7,0.9,0.78,0.68,0.78,0.4,0.7,0.24,0.62,0.24"); // @
+        f.AddStroke(94, 0.62, "0.1,0.68,0.31,0.98,0.52,0.68"); // ^
+        f.AddStroke(123, 0.48, "0.38,1,0.26,0.94,0.22,0.82,0.22,0.6,0.16,0.52,0.08,0.5,0.16,0.48,0.22,0.4,0.22,0.18,0.26,0.06,0.38,0"); // {
+        f.AddStroke(125, 0.48, "0.1,1,0.22,0.94,0.26,0.82,0.26,0.6,0.32,0.52,0.4,0.5,0.32,0.48,0.26,0.4,0.26,0.18,0.22,0.06,0.1,0"); // }
+        f.AddStroke(126, 0.68, "0.06,0.46,0.18,0.6,0.32,0.54,0.46,0.42,0.6,0.54"); // ~
+        f.AddStroke(176, 0.45, "0.2,0.98,0.1,0.9,0.1,0.76,0.2,0.68,0.32,0.76,0.32,0.9,0.2,0.98"); // °
+        f.AddStroke(177, 0.68, "0.34,0.95,0.34,0.25;0.06,0.6,0.62,0.6;0.06,0.1,0.62,0.1"); // ±
+        f.AddStroke(178, 0.50, "0.06,0.88,0.12,0.98,0.32,0.98,0.4,0.88,0.36,0.76,0.06,0.5,0.42,0.5"); // ²
+        f.AddStroke(179, 0.50, "0.08,0.98,0.38,0.98,0.22,0.76,0.34,0.76,0.4,0.66,0.36,0.54,0.24,0.5,0.1,0.5,0.06,0.56"); // ³
+        f.AddStroke(215, 0.68, "0.12,0.76,0.56,0.24;0.56,0.76,0.12,0.24"); // ×
+        f.AddStroke(216, 0.78, "0.38,0.95,0.16,0.88,0.08,0.68,0.08,0.32,0.16,0.12,0.38,0.05,0.58,0.12,0.66,0.32,0.66,0.68,0.58,0.88,0.38,0.95;0.06,0.04,0.68,0.96"); // Ø
+        f.AddStroke(247, 0.68, "0.08,0.5,0.6,0.5;0.34,0.8,0.34,0.72;0.34,0.28,0.34,0.2"); // ÷
+        f.AddStroke(0x0394, 0.78, "0.06,0,0.39,1,0.72,0,0.06,0"); // Δ
+        f.AddStroke(0x03A9, 0.80, "0.06,0,0.26,0,0.14,0.24,0.1,0.48,0.14,0.74,0.28,0.94,0.4,1,0.52,0.94,0.66,0.74,0.7,0.48,0.66,0.24,0.54,0,0.74,0"); // Ω
+        f.AddStroke(0x03C0, 0.72, "0.06,0.66,0.66,0.66;0.22,0.66,0.22,0;0.5,0.66,0.5,0.08,0.56,0"); // π
+        f.AddStroke(0x2022, 0.48, "0.24,0.62,0.14,0.56,0.14,0.44,0.24,0.38,0.34,0.44,0.34,0.56,0.24,0.62;0.18,0.5,0.3,0.5"); // •
+        f.AddStroke(0x2126, 0.80, "0.06,0,0.26,0,0.14,0.24,0.1,0.48,0.14,0.74,0.28,0.94,0.4,1,0.52,0.94,0.66,0.74,0.7,0.48,0.66,0.24,0.54,0,0.74,0"); // Ω
+        f.AddStroke(0x2248, 0.72, "0.06,0.62,0.2,0.74,0.36,0.64,0.5,0.56,0.66,0.68;0.06,0.34,0.2,0.46,0.36,0.36,0.5,0.28,0.66,0.4"); // ≈
+        f.AddStroke(0x2260, 0.72, "0.08,0.62,0.64,0.62;0.08,0.38,0.64,0.38;0.18,0.12,0.54,0.88"); // ≠
+        f.AddStroke(0x2261, 0.72, "0.08,0.74,0.64,0.74;0.08,0.5,0.64,0.5;0.08,0.26,0.64,0.26"); // ≡
+        f.AddStroke(0x2300, 0.78, "0.38,0.95,0.16,0.88,0.08,0.68,0.08,0.32,0.16,0.12,0.38,0.05,0.58,0.12,0.66,0.32,0.66,0.68,0.58,0.88,0.38,0.95;0.06,0.04,0.68,0.96"); // ⌀
+        ShxFont.builtInSimplex = f;
+        return f;
+    }
+}
+
+// SHX 字体注册与加载表：支持磁盘 .shx 文件缓存与经典 SHX 字体名内置回落。
+public class ShxRegistry {
+    static Dictionary<string, ShxFont> cache;
+    static List<string> searchDirs;
+
+    static void EnsureInit() {
+        if (ShxRegistry.cache == null) { ShxRegistry.cache = new Dictionary<string, ShxFont>(); }
+        if (ShxRegistry.searchDirs == null) {
+            ShxRegistry.searchDirs = new List<string>();
+            ShxRegistry.searchDirs.Add(".");
+            ShxRegistry.searchDirs.Add("assets/fonts");
+            ShxRegistry.searchDirs.Add("fonts");
+        }
+    }
+
+    public static void AddSearchDir(string dir) {
+        ShxRegistry.EnsureInit();
+        if (dir == null) { return; }
+        string d = dir.Trim();
+        if (d == "") { return; }
+        for (int i = 0; i < ShxRegistry.searchDirs.Count; i = i + 1) {
+            if (ShxRegistry.searchDirs[i] == d) { return; }
+        }
+        ShxRegistry.searchDirs.Add(d);
+    }
+
+    // 跨平台 SHX 字体目录注册：可执行目录（含 macOS .app/Contents/Resources）、用户配置目录与系统共享目录。
+    public static void InitPlatformDirs(string exeDir, string homeDir) {
+        ShxRegistry.EnsureInit();
+        if (exeDir != null && exeDir != "") {
+            string ed = exeDir;
+            while (ed.EndsWith("/") || ed.EndsWith("\\")) { ed = ed.Substring(0, ed.Length - 1); }
+            ShxRegistry.AddSearchDir(ed + "/assets/fonts");
+            ShxRegistry.AddSearchDir(ed + "/fonts");
+            ShxRegistry.AddSearchDir(ed + "/../Resources/assets/fonts");
+        }
+        if (homeDir != null && homeDir != "") {
+            string hd = homeDir;
+            while (hd.EndsWith("/") || hd.EndsWith("\\")) { hd = hd.Substring(0, hd.Length - 1); }
+            ShxRegistry.AddSearchDir(hd + "/.zancad/fonts");
+        }
+        #if LINUX
+        ShxRegistry.AddSearchDir("/usr/share/zancad/fonts");
+        ShxRegistry.AddSearchDir("/usr/local/share/zancad/fonts");
+        #elif !WINDOWS
+        ShxRegistry.AddSearchDir("/Library/Application Support/ZanCAD/fonts");
+        #endif
+    }
+
+    static string FindCaseInsensitiveInDir(string dir, string targetFile) {
+        if (!Directory.Exists(dir)) { return ""; }
+        string tl = targetFile.ToLower();
+        try {
+            List<string> files = Directory.GetPaths(dir);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (Path.GetFileName(files[i]).ToLower() == tl) { return files[i]; }
+            }
+        } catch (Exception) { }
+        return "";
+    }
+
+    public static bool IsShxName(string fontSpec) {
+        if (fontSpec == null) { return false; }
+        string k = fontSpec.Trim().ToLower();
+        if (k == "") { return false; }
+        if (k.EndsWith(".shx")) { return true; }
+        if (k == "txt" || k == "simplex" || k == "romans" || k == "romand" || k == "romanc" ||
+            k == "italic" || k == "isocp" || k == "isocp2" || k == "gbenor" || k == "gbcbig" || k == "hztxt") {
+            return true;
+        }
+        return false;
+    }
+
+    public static void Register(string key, ShxFont font) {
+        ShxRegistry.EnsureInit();
+        if (key != null && font != null) { ShxRegistry.cache[key.Trim().ToLower()] = font; }
+    }
+
+    public static ShxFont Resolve(string fontSpec) {
+        ShxRegistry.EnsureInit();
+        if (fontSpec == null || fontSpec.Trim() == "") { return ShxFont.BuiltInSimplex(); }
+        string raw = fontSpec.Trim();
+        string key = raw.ToLower();
+        if (ShxRegistry.cache.ContainsKey(key)) { return ShxRegistry.cache[key]; }
+
+        // 尝试直接路径或搜索目录加载真实 .shx 文件
+        List<string> cands = new List<string>();
+        cands.Add(raw);
+        if (!key.EndsWith(".shx")) { cands.Add(raw + ".shx"); }
+        for (int di = 0; di < ShxRegistry.searchDirs.Count; di = di + 1) {
+            string d = ShxRegistry.searchDirs[di];
+            cands.Add(Path.Combine(d, Path.GetFileName(raw)));
+            if (!key.EndsWith(".shx")) { cands.Add(Path.Combine(d, Path.GetFileName(raw) + ".shx")); }
+        }
+        for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+            string p = cands[ci];
+            if (File.Exists(p)) {
+                byte[] bytes = File.ReadAllBytes(p);
+                ShxFont parsed = ShxFont.Parse(bytes, Path.GetFileNameWithoutExtension(p));
+                if (parsed != null) {
+                    ShxRegistry.cache[key] = parsed;
+                    return parsed;
+                }
+            }
+        }
+        // Linux / 区分大小写 APFS 回退：DXF 中常见 TXT.SHX / Simplex.shx，磁盘常为小写
+        string wantName = Path.GetFileName(raw);
+        string wantShx = wantName.ToLower().EndsWith(".shx") ? wantName : (wantName + ".shx");
+        for (int di = 0; di < ShxRegistry.searchDirs.Count; di = di + 1) {
+            string hit = ShxRegistry.FindCaseInsensitiveInDir(ShxRegistry.searchDirs[di], wantShx);
+            if (hit != "" && File.Exists(hit)) {
+                byte[] bytes = File.ReadAllBytes(hit);
+                ShxFont parsed = ShxFont.Parse(bytes, Path.GetFileNameWithoutExtension(hit));
+                if (parsed != null) {
+                    ShxRegistry.cache[key] = parsed;
+                    return parsed;
+                }
+            }
+        }
+        if (ShxRegistry.IsShxName(raw)) {
+            ShxFont fb = ShxFont.BuiltInSimplex();
+            ShxRegistry.cache[key] = fb;
+            return fb;
+        }
+        return null;
+    }
+
+    // 解析主 SHX + BigFont 组合字体（如 txt.shx + hztxt.shx / gbcbig.shx）。
+    public static ShxFont ResolvePair(string fontSpec, string bigFontSpec) {
+        ShxFont primary = ShxRegistry.Resolve(fontSpec);
+        if (bigFontSpec == null || bigFontSpec.Trim() == "") { return primary; }
+        ShxFont bf = ShxRegistry.Resolve(bigFontSpec);
+        if (bf == null || bf.IsBuiltIn) { return primary; }
+        if (primary == null) { return bf; }
+        string pairKey = (fontSpec == null ? "" : fontSpec.Trim().ToLower()) + "|" + bigFontSpec.Trim().ToLower();
+        if (ShxRegistry.cache.ContainsKey(pairKey)) { return ShxRegistry.cache[pairKey]; }
+        ShxFont wrapper = new ShxFont(primary.Name + "+" + bf.Name);
+        wrapper.Above = primary.Above;
+        wrapper.Below = primary.Below;
+        wrapper.Primary = primary;
+        wrapper.BigFont = bf;
+        ShxRegistry.cache[pairKey] = wrapper;
+        return wrapper;
+    }
+}

@@ -1,0 +1,1745 @@
+using System;
+using System.Text;
+
+// 平面布置图半边结构（保留精确线段与圆弧原语，供自交偏移裁剪与 2D 布尔运算复用）。
+class MfgEdge {
+    public Prim Q;
+    public int U;
+    public int V;
+    public P2 Mid;
+    public bool Alive = true;
+}
+
+class MfgHalf {
+    public int U;
+    public int V;
+    public Prim Q;
+    public bool Forward;
+    public double DeptAng;
+    public double Curvature;
+    public int Next = -1;
+    public int FaceId = -1;
+    public bool Visited = false;
+}
+
+class MfgFace {
+    public List<int> Cycle;
+    public List<P2> Poly;
+    public double SignedArea;
+    public bool Keep = false;
+}
+
+public class FabStats {
+    public int ClosedContours = 0;
+    public int OpenContours = 0;
+    public int Circles = 0;
+    public double CutLength = 0.0;
+    public double NetArea = 0.0;
+    public double Width = 0.0;
+    public double Height = 0.0;
+    public int GapCount = 0;
+}
+
+public class ContourHit {
+    public int First;
+    public int Second;
+    public P2 Point;
+    public bool Overlap;
+    public ContourHit(int i, int j, P2 pt, bool overlap) {
+        First = i+1; Second = j+1; Point = pt; Overlap = overlap;
+    }
+}
+
+// 2D 制造几何内核：自交偏移环裁剪、保留圆弧的 2D 布尔运算、OVERKILL 清理、微缝检测/自愈、切割统计。
+public class Manufacturing {
+    public const int BoolUnion = 0;
+    public const int BoolSubtract = 1;
+    public const int BoolIntersect = 2;
+
+    // ---- 公共几何工具 ----
+
+    static void AppendClosedSampledPrims(List<P2> raw, List<Prim> outp) {
+        if (raw == null || raw.Count < 3) { return; }
+        List<P2> clean = new List<P2>();
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            P2 pt = raw[i];
+            if (clean.Count == 0 || clean[clean.Count - 1].DistTo(pt) > 1e-7) {
+                clean.Add(pt);
+            }
+        }
+        while (clean.Count > 1 && clean[clean.Count - 1].DistTo(clean[0]) <= 1e-7) {
+            clean.RemoveAt(clean.Count - 1);
+        }
+        if (clean.Count < 3) { return; }
+        int n = clean.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 a = clean[i];
+            P2 b = clean[(i + 1) % n];
+            if (a.DistTo(b) > 1e-9) { outp.Add(Prim.Seg(a, b)); }
+        }
+    }
+
+    public static List<Prim> ContourPrims(Entity e) {
+        List<Prim> outp = new List<Prim>();
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            if (c.R > 1e-9) {
+                outp.Add(Prim.Arc(c.C, c.R, 0.0, 180.0));
+                outp.Add(Prim.Arc(c.C, c.R, 180.0, 180.0));
+            }
+            return outp;
+        }
+        if (e is PolyEnt) {
+            List<Prim> ps = Kernel.PrimsOf(e);
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                Prim q = ps[i];
+                if (q.Length() < 1e-9) { continue; }
+                if (q.IsFullCircle()) {
+                    outp.Add(Prim.Arc(q.C, q.R, q.A0, 180.0));
+                    outp.Add(Prim.Arc(q.C, q.R, q.A0 + 180.0, 180.0));
+                } else {
+                    outp.Add(q);
+                }
+            }
+            return outp;
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (el.IsFull() && el.MajorLen() > 1e-9 && el.MinorLen() > 1e-9) {
+                Manufacturing.AppendClosedSampledPrims(el.SamplePoints(0.0), outp);
+            }
+            return outp;
+        }
+        if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            if (sp.Closed && sp.Pts.Count >= 3) {
+                Manufacturing.AppendClosedSampledPrims(sp.SamplePoints(1e-3), outp);
+            }
+            return outp;
+        }
+        return outp;
+    }
+
+    public static bool IsClosedContour(Entity e) {
+        if (e is CircleEnt) { return ((CircleEnt)e).R > 1e-9; }
+        if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            return p.Closed && p.Pts.Count >= 2;
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            return el.IsFull() && el.MajorLen() > 1e-9 && el.MinorLen() > 1e-9;
+        }
+        if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            return sp.Closed && sp.Pts.Count >= 3;
+        }
+        return false;
+    }
+
+    // 精确原语射线法判定点是否在闭合轮廓（圆、整椭圆、闭合多段线、闭合样条）内部。
+    public static bool ContourContains(Entity e, P2 pt) {
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            return pt.DistTo(c.C) < c.R - 1e-9;
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (!el.IsFull()) { return false; }
+            double a = el.MajorLen();
+            double b = el.MinorLen();
+            if (a <= 1e-9 || b <= 1e-9) { return false; }
+            double ux = el.Major.X / a;
+            double uy = el.Major.Y / a;
+            double dx = pt.X - el.C.X;
+            double dy = pt.Y - el.C.Y;
+            double lx = dx * ux + dy * uy;
+            double ly = -dx * uy + dy * ux;
+            return (lx / a) * (lx / a) + (ly / b) * (ly / b) < 1.0 - 1e-9;
+        }
+        if (!Manufacturing.IsClosedContour(e)) { return false; }
+        BBox b = e.Bounds();
+        if (!b.Inflate(1e-7).Contains(pt.X, pt.Y)) { return false; }
+        List<Prim> prims = Manufacturing.ContourPrims(e);
+        if (prims.Count == 0) { return false; }
+        double span = Math.Max(b.Width(), b.Height()) + 10.0;
+        double[] slopes = new double[] { 0.37192837, -0.51728391, 0.73182941 };
+        List<P2> xs = new List<P2>();
+        for (int si = 0; si < slopes.Length; si = si + 1) {
+            double sl = slopes[si];
+            P2 far = new P2(pt.X + span * 2.0, pt.Y + span * 2.0 * sl);
+            Prim ray = Prim.Seg(pt, far);
+            bool hitVertex = false;
+            int hits = 0;
+            for (int i = 0; i < prims.Count; i = i + 1) {
+                Prim q = prims[i];
+                if (pt.DistTo(q.Start()) < 1e-8 || pt.DistTo(q.End()) < 1e-8) { hitVertex = true; break; }
+                xs.Clear();
+                Kernel.Intersect(ray, q, false, false, xs);
+                for (int k = 0; k < xs.Count; k = k + 1) {
+                    P2 x = xs[k];
+                    if (x.DistTo(q.Start()) < 1e-7 || x.DistTo(q.End()) < 1e-7) { hitVertex = true; break; }
+                    // 跳过相切零交叉（主要针对圆弧相切：检查切线方向与射线是否平行）
+                    if (q.IsArc) {
+                        double t = q.ParamOf(x);
+                        P2 tang = q.TangentAt(t);
+                        double cross = Math.Abs(tang.X * sl - tang.Y);
+                        if (cross < 1e-6) { hitVertex = true; break; }
+                    }
+                    hits = hits + 1;
+                }
+                if (hitVertex) { break; }
+            }
+            if (!hitVertex) { return (hits % 2) == 1; }
+        }
+        // 兜底：离散折线奇偶法
+        List<double[]> polys = e.RenderOutline(1e-4);
+        if (polys.Count > 0) {
+            double[] f = polys[0];
+            int n = f.Length / 2;
+            bool inside = false;
+            for (int i = 0; i < n; i = i + 1) {
+                int j = (i + 1) % n;
+                double ax = f[i * 2]; double ay = f[i * 2 + 1];
+                double bx = f[j * 2]; double by = f[j * 2 + 1];
+                if ((ay > pt.Y) != (by > pt.Y)) {
+                    double xi = ax + (bx - ax) * (pt.Y - ay) / (by - ay);
+                    if (pt.X < xi) { inside = !inside; }
+                }
+            }
+            return inside;
+        }
+        return false;
+    }
+
+    // Retain offset clipping semantics. Review also checks two-segment
+    // paths and retraced lines, and ignores joins at shared endpoints.
+    public static bool HasSelfIntersection(PolyEnt p) {
+        return Manufacturing.FindContourHit(p,false) != null;
+    }
+    // Return one midpoint for a shared straight interval, otherwise all
+    // individual contacts. Both drawing previews and inspection use this filter.
+    public static bool SegmentContacts(Prim a, Prim b, List<P2> xs) {
+        xs.Clear();
+        if (a.Length() < 1e-6 || b.Length() < 1e-6) { return false; }
+        if (!a.IsArc && !b.IsArc) {
+            double dx = a.B.X-a.A.X; double dy = a.B.Y-a.A.Y;
+            double len = a.Length();
+            if (Math.Abs(dx*(b.A.Y-a.A.Y)-dy*(b.A.X-a.A.X)) <= 1e-9*len
+                && Math.Abs(dx*(b.B.Y-a.A.Y)-dy*(b.B.X-a.A.X)) <= 1e-9*len) {
+                double u = a.ParamOf(b.A); double v = a.ParamOf(b.B);
+                double lo = Math.Max(0.0,Math.Min(u,v)); double hi = Math.Min(1.0,Math.Max(u,v));
+                if ((hi-lo)*len > 1e-6) { xs.Add(a.PointAt((lo+hi)*0.5)); return true; }
+                return false;
+            }
+        }
+        Kernel.Intersect(a,b,false,false,xs);
+        for (int k = xs.Count-1; k >= 0; k = k-1) {
+            P2 x = xs[k];
+            if ((!Kernel.InsideSegment(a,x) && !Kernel.InsideSegment(b,x))
+                || a.DistTo(x) > 1e-6 || b.DistTo(x) > 1e-6) { xs.RemoveAt(k); }
+        }
+        return false;
+    }
+    // Separate contours also meet at shared vertices. Test finite primitives,
+    // including circle seams and endpoints of coincident arc/line intervals.
+    static P2 BoundaryWitness(Prim a, Prim b, List<P2> xs) {
+        xs.Clear();
+        Kernel.Intersect(a,b,false,false,xs);
+        for (int i = 0; i < xs.Count; i = i+1) {
+            if (a.DistTo(xs[i]) <= 1e-8 && b.DistTo(xs[i]) <= 1e-8) { return xs[i]; }
+        }
+        if (b.DistTo(a.Start()) <= 1e-8) { return a.Start(); }
+        if (b.DistTo(a.End()) <= 1e-8) { return a.End(); }
+        if (a.DistTo(b.Start()) <= 1e-8) { return b.Start(); }
+        if (a.DistTo(b.End()) <= 1e-8) { return b.End(); }
+        return null;
+    }
+    // Sweep primitive boxes once across all eligible paths. Stop explicitly
+    // on dense drawings and never present a partial scan as a clean result.
+    public static DesignReview InspectContacts(Document doc) {
+        DesignReview report = new DesignReview();
+        report.Contacts = true; report.Scene = doc.SceneVersion;
+        report.SelectionVersion = doc.SelectionVersion; report.SelectedOnly = doc.SelectionCount() > 0;
+        List<Entity> scope = report.SelectedOnly ? doc.Selection() : doc.Entities;
+        List<Prim> parts = new List<Prim>(); List<Entity> owners = new List<Entity>();
+        List<BBox> boxes = new List<BBox>(); List<int> order = new List<int>();
+        for (int i = 0; i < scope.Count; i = i+1) {
+            Entity e = scope[i];
+            if (!doc.IsVisible(e)) { continue; }
+            if (e is PolyEnt) {
+                PolyEnt p = (PolyEnt)e;
+                if (!p.Closed || (p.Pts.Count < 3 && !(p.Pts.Count == 2 && p.HasArcs()))) { continue; }
+            } else if (!(e is CircleEnt) || ((CircleEnt)e).R <= 0.0) { continue; }
+            report.Count = report.Count+1;
+            List<Prim> prims = Kernel.PrimsOf(e);
+            for (int j = 0; j < prims.Count; j = j+1) {
+                if (prims[j].Length() <= 1e-9) { continue; }
+                BBox box = new BBox(); Kernel.AddBounds(prims[j],box);
+                if (box.Empty) { continue; }
+                order.Add(parts.Count); boxes.Add(box.Inflate(1e-8)); parts.Add(prims[j]); owners.Add(e);
+            }
+        }
+        bool byX = Manufacturing.ChooseSweepAxisX(order,boxes);
+        Manufacturing.QuickSortIdxByAxis(order,boxes,byX,0,order.Count-1);
+        Dictionary<string,bool> seen = new Dictionary<string,bool>();
+        List<P2> xs = new List<P2>(); int trials = 0;
+        for (int a = 0; a < order.Count; a = a+1) {
+            int i = order[a]; double limit = byX ? boxes[i].MaxX : boxes[i].MaxY;
+            for (int b = a+1; b < order.Count; b = b+1) {
+                int j = order[b];
+                if ((byX ? boxes[j].MinX : boxes[j].MinY) > limit) { break; }
+                trials = trials+1;
+                if (trials > 500000) { report.Incomplete = true; return report; }
+                if (owners[i] == owners[j] || owners[i].Layer != owners[j].Layer || !boxes[i].Overlaps(boxes[j])) { continue; }
+                Entity first = owners[i].Id < owners[j].Id ? owners[i] : owners[j];
+                Entity second = first == owners[i] ? owners[j] : owners[i];
+                if (DesignReview.Coincident(first,second)) { continue; }
+                string key = Convert.ToString(first.Id) + "/" + Convert.ToString(second.Id);
+                if (seen.ContainsKey(key)) { continue; }
+                P2 x = Manufacturing.BoundaryWitness(parts[i],parts[j],xs);
+                if (x == null) { continue; }
+                if (report.Issues.Count >= 128) { report.Incomplete = true; return report; }
+                seen.Add(key,true); report.Issues.Add(new DesignIssue("Boundary contact",first,second,x,x));
+            }
+        }
+        return report;
+    }
+
+    public const int MaxContourHits = 32;
+    static ContourHit CheckPair(List<Prim> prims, int i, int j, bool closed, bool review, List<P2> xs, List<ContourHit> hits) {
+        Prim a = prims[i]; Prim b = prims[j]; bool overlap = false;
+        if (review) { overlap = Manufacturing.SegmentContacts(a,b,xs); }
+        else { xs.Clear(); Kernel.Intersect(a,b,false,false,xs); }
+        for (int k = 0; k < xs.Count; k = k+1) {
+            P2 x = xs[k];
+            if (!overlap && j == i+1 && x.DistTo(a.End()) < 1e-6) { continue; }
+            if (!overlap && closed && i == 0 && j == prims.Count-1 && x.DistTo(a.Start()) < 1e-6) { continue; }
+            ContourHit hit = new ContourHit(i,j,x,overlap);
+            if (hits == null) { return hit; }
+            hits.Add(hit);
+            // A single extra witness distinguishes truncation from exactly 32.
+            if (hits.Count > Manufacturing.MaxContourHits) { return hit; }
+        }
+        return null;
+    }
+    public static ContourHit FindContourHit(PolyEnt p, bool review) {
+        return Manufacturing.ScanContour(p,review,null);
+    }
+    public static List<ContourHit> ContourHits(PolyEnt p) {
+        List<ContourHit> hits = new List<ContourHit>();
+        Manufacturing.ScanContour(p,true,hits);
+        return hits;
+    }
+    static ContourHit ScanContour(PolyEnt p, bool review, List<ContourHit> hits) {
+        List<Prim> prims = Kernel.PrimsOf(p);
+        int n = prims.Count;
+        if (n < 2 || (!review && n < 3)) { return null; }
+        List<BBox> boxes = new List<BBox>();
+        for (int i = 0; i < n; i = i + 1) {
+            BBox b = new BBox();
+            Kernel.AddBounds(prims[i], b);
+            boxes.Add(b.Inflate(1e-6));
+        }
+        List<P2> xs = new List<P2>();
+        if (n < 32) {
+            for (int i = 0; i < n; i = i + 1) {
+                for (int j = i + 1; j < n; j = j + 1) {
+                    if (!boxes[i].Overlaps(boxes[j])) { continue; }
+                    ContourHit hit = Manufacturing.CheckPair(prims,i,j,p.Closed,review,xs,hits);
+                    if (hit != null) { return hit; }
+                }
+            }
+            return null;
+        }
+        List<int> ord = new List<int>();
+        for (int i = 0; i < n; i = i + 1) {
+            if (!boxes[i].Empty) { ord.Add(i); }
+        }
+        bool byX = Manufacturing.ChooseSweepAxisX(ord, boxes);
+        Manufacturing.QuickSortIdxByAxis(ord, boxes, byX, 0, ord.Count - 1);
+        for (int a = 0; a < ord.Count; a = a + 1) {
+            int i = ord[a];
+            BBox bi = boxes[i];
+            double iMax = byX ? bi.MaxX : bi.MaxY;
+            for (int b = a + 1; b < ord.Count; b = b + 1) {
+                int j = ord[b];
+                BBox bj = boxes[j];
+                double jMin = byX ? bj.MinX : bj.MinY;
+                if (jMin > iMax) { break; }
+                if (!bi.Overlaps(bj)) { continue; }
+                int i0 = i < j ? i : j;
+                int j0 = i < j ? j : i;
+                ContourHit hit = Manufacturing.CheckPair(prims,i0,j0,p.Closed,review,xs,hits);
+                if (hit != null) { return hit; }
+            }
+        }
+        return null;
+    }
+
+    // ---- 平面布置图构建与面追踪（精确保留圆弧） ----
+
+    static void BuildArrangement(List<Prim> prims, List<P2> verts, List<MfgEdge> edges, List<MfgHalf> halfs, List<MfgFace> faces) {
+        if (prims.Count == 0) { return; }
+        List<BBox> boxes = new List<BBox>();
+        List<List<double>> splits = new List<List<double>>();
+        List<int> ord = new List<int>();
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            BBox b = new BBox();
+            Kernel.AddBounds(prims[i], b);
+            BBox ib = b.Inflate(1e-5);
+            boxes.Add(ib);
+            if (!ib.Empty) { ord.Add(i); }
+            List<double> ts = new List<double>();
+            ts.Add(0.0); ts.Add(1.0);
+            splits.Add(ts);
+        }
+        List<P2> xs = new List<P2>();
+        if (ord.Count >= 2) {
+            bool byX = Manufacturing.ChooseSweepAxisX(ord, boxes);
+            Manufacturing.QuickSortIdxByAxis(ord, boxes, byX, 0, ord.Count - 1);
+            for (int a = 0; a < ord.Count; a = a + 1) {
+                int i = ord[a];
+                BBox bi = boxes[i];
+                double iMax = byX ? bi.MaxX : bi.MaxY;
+                for (int b = a + 1; b < ord.Count; b = b + 1) {
+                    int j = ord[b];
+                    BBox bj = boxes[j];
+                    double jMin = byX ? bj.MinX : bj.MinY;
+                    if (jMin > iMax) { break; }
+                    if (!bi.Overlaps(bj)) { continue; }
+                    xs.Clear();
+                    Kernel.Intersect(prims[i], prims[j], false, false, xs);
+                    for (int k = 0; k < xs.Count; k = k + 1) {
+                        P2 x = xs[k];
+                        double ti = Manufacturing.NormParam(prims[i], x);
+                        double tj = Manufacturing.NormParam(prims[j], x);
+                        if (ti > 1e-7 && ti < 1.0 - 1e-7) { splits[i].Add(ti); }
+                        if (tj > 1e-7 && tj < 1.0 - 1e-7) { splits[j].Add(tj); }
+                    }
+                    // T-连接与共线/共弧局部重叠分裂：若一方端点落在另一方内部，在此分裂
+                    P2[] iEnds = new P2[] { prims[i].Start(), prims[i].End() };
+                    for (int k = 0; k < 2; k = k + 1) {
+                        if (prims[j].DistTo(iEnds[k]) < 1e-6) {
+                            double tj = Manufacturing.NormParam(prims[j], iEnds[k]);
+                            if (tj > 1e-7 && tj < 1.0 - 1e-7) { splits[j].Add(tj); }
+                        }
+                    }
+                    P2[] jEnds = new P2[] { prims[j].Start(), prims[j].End() };
+                    for (int k = 0; k < 2; k = k + 1) {
+                        if (prims[i].DistTo(jEnds[k]) < 1e-6) {
+                            double ti = Manufacturing.NormParam(prims[i], jEnds[k]);
+                            if (ti > 1e-7 && ti < 1.0 - 1e-7) { splits[i].Add(ti); }
+                        }
+                    }
+                }
+            }
+        }
+
+        double weldTol = 1e-5;
+        double invVCell = 1.0 / Math.Max(weldTol * 2.0, 1e-4);
+        Dictionary<long, List<int>> vertGrid = new Dictionary<long, List<int>>();
+        Dictionary<long, List<int>> edgeMap = new Dictionary<long, List<int>>();
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            Prim q = prims[i];
+            List<double> ts = splits[i];
+            Manufacturing.SortDoubles(ts);
+            double prev = ts[0];
+            for (int k = 1; k < ts.Count; k = k + 1) {
+                double cur = ts[k];
+                if (cur - prev <= 1e-7) { continue; }
+                Prim sub = Manufacturing.SubPrim(q, prev, cur);
+                prev = cur;
+                if (sub == null || sub.Length() < 1e-5) { continue; }
+                int u = Manufacturing.InternVertGrid(verts, vertGrid, invVCell, sub.Start(), weldTol);
+                int v = Manufacturing.InternVertGrid(verts, vertGrid, invVCell, sub.End(), weldTol);
+                if (u == v) { continue; }
+                P2 mid = sub.PointAt(0.5);
+                int uLo = u < v ? u : v;
+                int uHi = u < v ? v : u;
+                long eKey = (((long)uLo & 0xFFFFFFFFL) << 32) | ((long)uHi & 0xFFFFFFFFL);
+                bool dup = false;
+                if (edgeMap.ContainsKey(eKey)) {
+                    List<int> eList = edgeMap[eKey];
+                    for (int ei = 0; ei < eList.Count; ei = ei + 1) {
+                        if (edges[eList[ei]].Mid.DistTo(mid) < 1e-4) { dup = true; break; }
+                    }
+                }
+                if (dup) { continue; }
+                int newEdgeIdx = edges.Count;
+                MfgEdge me = new MfgEdge();
+                me.Q = sub; me.U = u; me.V = v; me.Mid = mid;
+                edges.Add(me);
+                if (!edgeMap.ContainsKey(eKey)) { edgeMap.Add(eKey, new List<int>()); }
+                edgeMap[eKey].Add(newEdgeIdx);
+            }
+        }
+        if (edges.Count < 2) { return; }
+
+        int[] deg = new int[verts.Count];
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = 0; i < deg.Length; i = i + 1) { deg[i] = 0; }
+            for (int i = 0; i < edges.Count; i = i + 1) {
+                if (edges[i].Alive) { deg[edges[i].U] = deg[edges[i].U] + 1; deg[edges[i].V] = deg[edges[i].V] + 1; }
+            }
+            for (int i = 0; i < edges.Count; i = i + 1) {
+                if (edges[i].Alive && (deg[edges[i].U] <= 1 || deg[edges[i].V] <= 1)) {
+                    edges[i].Alive = false;
+                    changed = true;
+                }
+            }
+        }
+
+        List<List<int>> outEdges = new List<List<int>>();
+        for (int i = 0; i < verts.Count; i = i + 1) { outEdges.Add(new List<int>()); }
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            if (!edges[i].Alive) { continue; }
+            MfgEdge me = edges[i];
+            Prim q = me.Q;
+            P2 t0 = q.TangentAt(0.0);
+            P2 t1 = q.TangentAt(1.0);
+            double curv = !q.IsArc ? 0.0 : (q.Rev ? -1.0 / q.R : 1.0 / q.R);
+
+            int h0Id = halfs.Count;
+            MfgHalf h0 = new MfgHalf();
+            h0.U = me.U; h0.V = me.V; h0.Q = q; h0.Forward = true;
+            h0.DeptAng = Math.Atan2(t0.Y, t0.X);
+            h0.Curvature = curv;
+            halfs.Add(h0);
+            outEdges[me.U].Add(h0Id);
+
+            int h1Id = halfs.Count;
+            MfgHalf h1 = new MfgHalf();
+            h1.U = me.V; h1.V = me.U; h1.Q = q; h1.Forward = false;
+            h1.DeptAng = Math.Atan2(-t1.Y, -t1.X);
+            h1.Curvature = -curv;
+            halfs.Add(h1);
+            outEdges[me.V].Add(h1Id);
+        }
+        if (halfs.Count == 0) { return; }
+
+        for (int vi = 0; vi < outEdges.Count; vi = vi + 1) {
+            List<int> list = outEdges[vi];
+            for (int i = 1; i < list.Count; i = i + 1) {
+                int key = list[i];
+                int j = i - 1;
+                while (j >= 0 && Manufacturing.HalfAfter(halfs[list[j]], halfs[key])) {
+                    list[j + 1] = list[j];
+                    j = j - 1;
+                }
+                list[j + 1] = key;
+            }
+        }
+
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            int twin = (hi % 2 == 0) ? hi + 1 : hi - 1;
+            List<int> adj = outEdges[halfs[hi].V];
+            int idx = -1;
+            for (int k = 0; k < adj.Count; k = k + 1) {
+                if (adj[k] == twin) { idx = k; break; }
+            }
+            if (idx >= 0 && adj.Count > 0) {
+                halfs[hi].Next = adj[(idx - 1 + adj.Count) % adj.Count];
+            }
+        }
+
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            if (halfs[hi].Visited || halfs[hi].Next < 0) { continue; }
+            List<int> cycle = new List<int>();
+            int cur = hi;
+            int guard = 0;
+            while (cur >= 0 && !halfs[cur].Visited && guard <= halfs.Count) {
+                halfs[cur].Visited = true;
+                cycle.Add(cur);
+                cur = halfs[cur].Next;
+                guard = guard + 1;
+            }
+            if (cur != hi || cycle.Count < 2) { continue; }
+            List<P2> poly = new List<P2>();
+            for (int ci = 0; ci < cycle.Count; ci = ci + 1) {
+                Manufacturing.AppendHalfPts(halfs[cycle[ci]], poly);
+            }
+            if (poly.Count > 1 && poly[0].DistTo(poly[poly.Count - 1]) < 1e-7) { poly.RemoveAt(poly.Count - 1); }
+            if (poly.Count < 3) { continue; }
+            double sa = Manufacturing.SignedArea(poly);
+            MfgFace f = new MfgFace();
+            f.Cycle = cycle;
+            f.Poly = poly;
+            f.SignedArea = sa;
+            int fid = faces.Count;
+            faces.Add(f);
+            for (int ci = 0; ci < cycle.Count; ci = ci + 1) { halfs[cycle[ci]].FaceId = fid; }
+        }
+    }
+
+    // 合并保留面：删除两侧均属于 Keep 面的共享内边，沿剩余边界半边追踪精确闭合多段线（保留圆弧凸度）。
+    static List<PolyEnt> ExtractKeptBoundaries(List<MfgHalf> halfs, List<MfgFace> faces) {
+        bool[] active = new bool[halfs.Count];
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            int fSelf = halfs[hi].FaceId;
+            int twin = (hi % 2 == 0) ? hi + 1 : hi - 1;
+            int fTwin = halfs[twin].FaceId;
+            bool keepSelf = fSelf >= 0 && faces[fSelf].Keep;
+            bool keepTwin = fTwin >= 0 && faces[fTwin].Keep;
+            active[hi] = keepSelf && !keepTwin;
+        }
+
+        // 构建活跃边界半边从起点出发的邻接表（若有多个从同一点出发的活跃半边，选左转最紧的）
+        bool[] used = new bool[halfs.Count];
+        List<PolyEnt> res = new List<PolyEnt>();
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            if (!active[hi] || used[hi]) { continue; }
+            List<int> loop = new List<int>();
+            int cur = hi;
+            int guard = 0;
+            bool closedOk = false;
+            while (guard <= halfs.Count) {
+                used[cur] = true;
+                loop.Add(cur);
+                guard = guard + 1;
+                // 在当前面链上沿 twin 反向继续找活跃边界边：先走 halfs[cur].Next；若 Next 不是活跃边，则绕着顶点经 twin.Next 跨过内部共享边！
+                int nxt = halfs[cur].Next;
+                int hop = 0;
+                while (nxt >= 0 && !active[nxt] && hop <= halfs.Count) {
+                    int tw = (nxt % 2 == 0) ? nxt + 1 : nxt - 1;
+                    nxt = halfs[tw].Next;
+                    hop = hop + 1;
+                    if (nxt == cur) { break; }
+                }
+                if (nxt == hi) { closedOk = true; break; }
+                if (nxt < 0 || !active[nxt] || used[nxt]) { break; }
+                cur = nxt;
+            }
+            if (!closedOk || loop.Count < 2) { continue; }
+            List<P2> pts = new List<P2>();
+            List<double> bulges = new List<double>();
+            for (int li = 0; li < loop.Count; li = li + 1) {
+                MfgHalf hh = halfs[loop[li]];
+                P2 sp = hh.Forward ? hh.Q.Start() : hh.Q.End();
+                double b = 0.0;
+                if (hh.Q.IsArc) {
+                    double sb = Kernel.SubBulge(hh.Q, 0.0, 1.0);
+                    b = hh.Forward ? sb : -sb;
+                }
+                pts.Add(sp);
+                bulges.Add(b);
+            }
+            PolyEnt pe = PolyEnt.WithBulges(pts, bulges, true);
+            if (pe.Length() > 1e-5) { res.Add(pe); }
+        }
+        return res;
+    }
+
+    // ---- 1. 自交偏移环裁剪 ----
+
+    static double ExactContourDist(List<Prim> prims, P2 pt) {
+        double best = 1e300;
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            double d = prims[i].DistTo(pt);
+            if (d < best) { best = d; }
+        }
+        return best;
+    }
+
+    public static bool IsValidSimpleOffset(PolyEnt raw, PolyEnt original, double dist, bool wantInside) {
+        if (raw == null || !raw.Closed || raw.Pts.Count < 2 || (raw.Pts.Count == 2 && !raw.HasArcs())) { return false; }
+        List<Prim> origPrims = Manufacturing.ContourPrims(original);
+        List<Prim> rawPrims = Manufacturing.ContourPrims(raw);
+        if (rawPrims.Count == 0 || origPrims.Count == 0) { return false; }
+        double minAllow = dist * (1.0 - 2e-3) - 1e-5;
+        for (int i = 0; i < rawPrims.Count; i = i + 1) {
+            P2 mid = rawPrims[i].PointAt(0.5);
+            if (Manufacturing.ExactContourDist(origPrims, mid) < minAllow) { return false; }
+        }
+        P2 probe = Manufacturing.ContourProbe(raw);
+        if (Manufacturing.ContourContains(original, probe) != wantInside) { return false; }
+        if (Manufacturing.ExactContourDist(origPrims, probe) < minAllow) { return false; }
+        return true;
+    }
+
+    public static List<PolyEnt> TrimOffsetLoops(PolyEnt rawOffset, PolyEnt original, double dist, bool wantInside) {
+        List<Prim> prims = Manufacturing.ContourPrims(rawOffset);
+        List<Prim> origPrims = Manufacturing.ContourPrims(original);
+        List<P2> verts = new List<P2>();
+        List<MfgEdge> edges = new List<MfgEdge>();
+        List<MfgHalf> halfs = new List<MfgHalf>();
+        List<MfgFace> faces = new List<MfgFace>();
+        Manufacturing.BuildArrangement(prims, verts, edges, halfs, faces);
+        if (faces.Count == 0) { return new List<PolyEnt>(); }
+
+        double minAllow = dist * (1.0 - 2e-3) - 1e-5;
+        for (int i = 0; i < faces.Count; i = i + 1) {
+            MfgFace f = faces[i];
+            if (f.SignedArea <= 1e-6) { continue; }
+            P2 probe = Manufacturing.FaceProbe(f.Poly);
+            if (Manufacturing.ContourContains(original, probe) != wantInside) { continue; }
+            if (Manufacturing.ExactContourDist(origPrims, probe) < minAllow) { continue; }
+            // 校验环上每条原语中点到原轮廓的精确距离均 >= dist - tol（剔除 swallowtail 翻转面）
+            bool validEdges = true;
+            for (int ci = 0; ci < f.Cycle.Count; ci = ci + 1) {
+                MfgHalf hh = halfs[f.Cycle[ci]];
+                P2 mid = hh.Q.PointAt(0.5);
+                if (Manufacturing.ExactContourDist(origPrims, mid) < minAllow) { validEdges = false; break; }
+            }
+            if (validEdges) { f.Keep = true; }
+        }
+        return Manufacturing.ExtractKeptBoundaries(halfs, faces);
+    }
+
+    // ---- 2. 保留圆弧的 2D 闭合轮廓布尔运算（并集 / 差集 / 交集）----
+
+    public static List<PolyEnt> Boolean(Entity a, Entity b, int op) {
+        if (!Manufacturing.IsClosedContour(a) || !Manufacturing.IsClosedContour(b)) { return new List<PolyEnt>(); }
+        List<Prim> pa = Manufacturing.ContourPrims(a);
+        List<Prim> pb = Manufacturing.ContourPrims(b);
+        List<Prim> all = new List<Prim>();
+        for (int i = 0; i < pa.Count; i = i + 1) { all.Add(pa[i]); }
+        for (int i = 0; i < pb.Count; i = i + 1) { all.Add(pb[i]); }
+
+        List<P2> verts = new List<P2>();
+        List<MfgEdge> edges = new List<MfgEdge>();
+        List<MfgHalf> halfs = new List<MfgHalf>();
+        List<MfgFace> faces = new List<MfgFace>();
+        Manufacturing.BuildArrangement(all, verts, edges, halfs, faces);
+        if (faces.Count == 0) { return new List<PolyEnt>(); }
+
+        for (int i = 0; i < faces.Count; i = i + 1) {
+            MfgFace f = faces[i];
+            if (f.SignedArea <= 1e-6) { continue; }
+            P2 probe = Manufacturing.FaceProbe(f.Poly);
+            bool inA = Manufacturing.ContourContains(a, probe);
+            bool inB = Manufacturing.ContourContains(b, probe);
+            if (op == Manufacturing.BoolUnion) { f.Keep = inA || inB; }
+            else if (op == Manufacturing.BoolSubtract) { f.Keep = inA && !inB; }
+            else if (op == Manufacturing.BoolIntersect) { f.Keep = inA && inB; }
+        }
+        List<PolyEnt> res = Manufacturing.ExtractKeptBoundaries(halfs, faces);
+        if (op == Manufacturing.BoolSubtract) {
+            for (int i = 0; i < faces.Count; i = i + 1) {
+                MfgFace f = faces[i];
+                if (f.SignedArea <= 1e-6 || f.Keep) { continue; }
+                P2 probe = Manufacturing.FaceProbe(f.Poly);
+                if (Manufacturing.ContourContains(a, probe) && Manufacturing.ContourContains(b, probe)) {
+                    bool touchesKept = false;
+                    for (int ci = 0; ci < f.Cycle.Count; ci = ci + 1) {
+                        int hi = f.Cycle[ci];
+                        int tw = (hi % 2 == 0) ? hi + 1 : hi - 1;
+                        int tf = halfs[tw].FaceId;
+                        if (tf >= 0 && faces[tf].Keep) { touchesKept = true; break; }
+                    }
+                    if (!touchesKept) {
+                        List<P2> hPts = new List<P2>();
+                        List<double> hBul = new List<double>();
+                        for (int ci = f.Cycle.Count - 1; ci >= 0; ci = ci - 1) {
+                            MfgHalf hh = halfs[f.Cycle[ci]];
+                            P2 sp = hh.Forward ? hh.Q.End() : hh.Q.Start();
+                            double bVal = 0.0;
+                            if (hh.Q.IsArc) {
+                                double sb = Kernel.SubBulge(hh.Q, 0.0, 1.0);
+                                bVal = hh.Forward ? -sb : sb;
+                            }
+                            hPts.Add(sp);
+                            hBul.Add(bVal);
+                        }
+                        PolyEnt hole = PolyEnt.WithBulges(hPts, hBul, true);
+                        if (hole.Length() > 1e-5) { res.Add(hole); }
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    // ---- 3. OVERKILL 去重与共线/共弧合并 ----
+
+    static long OverkillCellKey(long cx, long cy) {
+        return ((cx & 0xFFFFFFFFL) << 32) | (cy & 0xFFFFFFFFL);
+    }
+
+    static bool ChooseSweepAxisX(List<int> idx, List<BBox> boxes) {
+        if (idx.Count < 2) { return true; }
+        double minX = 1e300; double maxX = -1e300;
+        double minY = 1e300; double maxY = -1e300;
+        double sumW = 0.0; double sumH = 0.0;
+        for (int k = 0; k < idx.Count; k = k + 1) {
+            BBox b = boxes[idx[k]];
+            if (b.Empty) { continue; }
+            if (b.MinX < minX) { minX = b.MinX; }
+            if (b.MaxX > maxX) { maxX = b.MaxX; }
+            if (b.MinY < minY) { minY = b.MinY; }
+            if (b.MaxY > maxY) { maxY = b.MaxY; }
+            sumW = sumW + (b.MaxX - b.MinX);
+            sumH = sumH + (b.MaxY - b.MinY);
+        }
+        double n = (double)idx.Count;
+        double avgW = sumW / n;
+        double avgH = sumH / n;
+        double ratioX = (maxX - minX) / (avgW + 1e-6);
+        double ratioY = (maxY - minY) / (avgH + 1e-6);
+        return ratioX >= ratioY;
+    }
+
+    static void QuickSortIdxByAxis(List<int> idx, List<BBox> boxes, bool byX, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        BBox pb = boxes[idx[lo + (hi - lo) / 2]];
+        double pivot = byX ? pb.MinX : pb.MinY;
+        while (i <= j) {
+            while (true) {
+                BBox bi = boxes[idx[i]];
+                double vi = byX ? bi.MinX : bi.MinY;
+                if (vi < pivot) { i = i + 1; } else { break; }
+            }
+            while (true) {
+                BBox bj = boxes[idx[j]];
+                double vj = byX ? bj.MinX : bj.MinY;
+                if (vj > pivot) { j = j - 1; } else { break; }
+            }
+            if (i <= j) {
+                int tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { Manufacturing.QuickSortIdxByAxis(idx, boxes, byX, lo, j); }
+        if (i < hi) { Manufacturing.QuickSortIdxByAxis(idx, boxes, byX, i, hi); }
+    }
+
+    static void QuickSortIntervals(List<double> s0, List<double> s1, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        double pivot = s0[lo + (hi - lo) / 2];
+        while (i <= j) {
+            while (s0[i] < pivot) { i = i + 1; }
+            while (s0[j] > pivot) { j = j - 1; }
+            if (i <= j) {
+                double t0 = s0[i]; s0[i] = s0[j]; s0[j] = t0;
+                double t1 = s1[i]; s1[i] = s1[j]; s1[j] = t1;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { Manufacturing.QuickSortIntervals(s0, s1, lo, j); }
+        if (i < hi) { Manufacturing.QuickSortIntervals(s0, s1, i, hi); }
+    }
+
+    static bool LinesCollinearOverlap(LineEnt a, LineEnt b, double tol) {
+        double adx = a.B.X - a.A.X; double ady = a.B.Y - a.A.Y;
+        double alen = Math.Sqrt(adx * adx + ady * ady);
+        double bdx = b.B.X - b.A.X; double bdy = b.B.Y - b.A.Y;
+        double blen = Math.Sqrt(bdx * bdx + bdy * bdy);
+        if (alen < tol || blen < tol) { return false; }
+        LineEnt longer = alen >= blen ? a : b;
+        LineEnt shorter = alen >= blen ? b : a;
+        double ldx = longer.B.X - longer.A.X;
+        double ldy = longer.B.Y - longer.A.Y;
+        double llen = alen >= blen ? alen : blen;
+        double ux = ldx / llen; double uy = ldy / llen;
+        double d1 = Math.Abs((shorter.A.X - longer.A.X) * uy - (shorter.A.Y - longer.A.Y) * ux);
+        if (d1 > tol) { return false; }
+        double d2 = Math.Abs((shorter.B.X - longer.A.X) * uy - (shorter.B.Y - longer.A.Y) * ux);
+        if (d2 > tol) { return false; }
+        double ta = (shorter.A.X - longer.A.X) * ux + (shorter.A.Y - longer.A.Y) * uy;
+        double tb = (shorter.B.X - longer.A.X) * ux + (shorter.B.Y - longer.A.Y) * uy;
+        double sMin = ta < tb ? ta : tb;
+        double sMax = ta > tb ? ta : tb;
+        return sMax >= -tol && sMin <= llen + tol;
+    }
+
+    public static int Overkill(Document doc, List<Entity> sel, double tol) {
+        if (tol <= 0.0) { tol = 1e-4; }
+        int removed = 0;
+
+        // A. 删除零长度图元并压缩多段线重复顶点（O(N) 保序压紧，避免 RemoveAt 平方搬移）
+        List<Entity> pool = new List<Entity>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            if (e is LineEnt) {
+                LineEnt ln = (LineEnt)e;
+                if (ln.A.DistTo(ln.B) < tol) { doc.Remove(ln); removed = removed + 1; continue; }
+            } else if (e is CircleEnt) {
+                if (((CircleEnt)e).R < tol) { doc.Remove(e); removed = removed + 1; continue; }
+            } else if (e is ArcEnt) {
+                ArcEnt ar = (ArcEnt)e;
+                if (ar.R < tol || Geo.Rad(ar.Sweep()) * ar.R < tol) { doc.Remove(ar); removed = removed + 1; continue; }
+            } else if (e is PolyEnt) {
+                PolyEnt pl = (PolyEnt)e;
+                bool plMod = false;
+                for (int k = pl.Pts.Count - 1; k > 0; k = k - 1) {
+                    if (pl.Pts[k].DistTo(pl.Pts[k - 1]) < tol && Math.Abs(pl.BulgeAt(k - 1)) < 1e-9) {
+                        if (!plMod) { doc.NoteModify(pl); plMod = true; }
+                        pl.Pts.RemoveAt(k);
+                        if (k - 1 < pl.Bulges.Count) { pl.Bulges.RemoveAt(k - 1); }
+                        if (pl.StartWidths != null && k - 1 < pl.StartWidths.Count) { pl.StartWidths.RemoveAt(k - 1); }
+                        if (pl.EndWidths != null && k - 1 < pl.EndWidths.Count) { pl.EndWidths.RemoveAt(k - 1); }
+                    }
+                }
+                if (pl.Closed && pl.Pts.Count > 1 && pl.Pts[0].DistTo(pl.Pts[pl.Pts.Count - 1]) < tol && Math.Abs(pl.BulgeAt(pl.Pts.Count - 1)) < 1e-9) {
+                    if (!plMod) { doc.NoteModify(pl); plMod = true; }
+                    int lastIdx = pl.Pts.Count - 1;
+                    pl.Pts.RemoveAt(lastIdx);
+                    if (pl.Bulges.Count > lastIdx) { pl.Bulges.RemoveAt(lastIdx); }
+                    if (pl.StartWidths != null && pl.StartWidths.Count > lastIdx) { pl.StartWidths.RemoveAt(lastIdx); }
+                    if (pl.EndWidths != null && pl.EndWidths.Count > lastIdx) { pl.EndWidths.RemoveAt(lastIdx); }
+                }
+                if (plMod) { pl.GeometryChanged(); }
+                if (pl.Pts.Count < 2 || pl.Length() < tol) { doc.Remove(pl); removed = removed + 1; continue; }
+            } else if (e is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)e;
+                if (el.MajorLen() < tol || el.MinorLen() < tol || el.ArcLength() < tol) { doc.Remove(el); removed = removed + 1; continue; }
+            } else if (e is SplineEnt) {
+                SplineEnt sp = (SplineEnt)e;
+                if (sp.Pts.Count < 2 || sp.ApproxLength() < tol) { doc.Remove(sp); removed = removed + 1; continue; }
+            }
+            pool.Add(e);
+        }
+
+        int m = pool.Count;
+        if (m < 2) { return removed; }
+        bool[] dead = new bool[m];
+        List<BBox> boxes = new List<BBox>();
+        List<int> cpIdx = new List<int>();
+        List<int> lineIdx = new List<int>();
+        List<int> arcIdx = new List<int>();
+        for (int i = 0; i < m; i = i + 1) {
+            Entity e = pool[i];
+            boxes.Add(e.Bounds().Inflate(tol));
+            if (e is CircleEnt || e is PolyEnt || e is EllipseEnt || e is SplineEnt) { cpIdx.Add(i); }
+            else if (e is LineEnt) { lineIdx.Add(i); }
+            else if (e is ArcEnt) { arcIdx.Add(i); }
+        }
+
+        // B. 圆、多段线、椭圆与样条去重（Sweep-and-Prune O(N log N)）
+        if (cpIdx.Count >= 2) {
+            bool byX = Manufacturing.ChooseSweepAxisX(cpIdx, boxes);
+            Manufacturing.QuickSortIdxByAxis(cpIdx, boxes, byX, 0, cpIdx.Count - 1);
+            for (int a = 0; a < cpIdx.Count; a = a + 1) {
+                int i = cpIdx[a];
+                if (dead[i]) { continue; }
+                Entity ea = pool[i];
+                BBox bi = boxes[i];
+                double iMax = byX ? bi.MaxX : bi.MaxY;
+                for (int b = a + 1; b < cpIdx.Count; b = b + 1) {
+                    int j = cpIdx[b];
+                    if (dead[j]) { continue; }
+                    BBox bj = boxes[j];
+                    double jMin = byX ? bj.MinX : bj.MinY;
+                    if (jMin > iMax) { break; }
+                    if (!bi.Overlaps(bj)) { continue; }
+                    Entity eb = pool[j];
+                    if (ea.Layer != eb.Layer) { continue; }
+                    if (ea is CircleEnt && eb is CircleEnt) {
+                        CircleEnt ca = (CircleEnt)ea; CircleEnt cb = (CircleEnt)eb;
+                        if (ca.C.DistTo(cb.C) < tol && Math.Abs(ca.R - cb.R) < tol) {
+                            doc.Remove(cb); dead[j] = true; removed = removed + 1;
+                        }
+                    } else if (ea is PolyEnt && eb is PolyEnt) {
+                        if (Manufacturing.SamePoly((PolyEnt)ea, (PolyEnt)eb, tol)) {
+                            doc.Remove(eb); dead[j] = true; removed = removed + 1;
+                        }
+                    } else if (ea is EllipseEnt && eb is EllipseEnt) {
+                        if (Manufacturing.SameEllipse((EllipseEnt)ea, (EllipseEnt)eb, tol)) {
+                            doc.Remove(eb); dead[j] = true; removed = removed + 1;
+                        }
+                    } else if (ea is SplineEnt && eb is SplineEnt) {
+                        if (Manufacturing.SameSpline((SplineEnt)ea, (SplineEnt)eb, tol)) {
+                            doc.Remove(eb); dead[j] = true; removed = removed + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // C. 共线/重叠/接续直线合并（Sweep-and-Prune + 连通分量 BFS + QuickSort 1D 区间并集）
+        if (lineIdx.Count >= 2) {
+            bool byX = Manufacturing.ChooseSweepAxisX(lineIdx, boxes);
+            Manufacturing.QuickSortIdxByAxis(lineIdx, boxes, byX, 0, lineIdx.Count - 1);
+            int nlCount = lineIdx.Count;
+            List<List<int>> adj = new List<List<int>>();
+            for (int k = 0; k < nlCount; k = k + 1) { adj.Add(null); }
+            for (int a = 0; a < nlCount; a = a + 1) {
+                int i = lineIdx[a];
+                LineEnt la = (LineEnt)pool[i];
+                BBox bi = boxes[i];
+                double iMax = byX ? bi.MaxX : bi.MaxY;
+                for (int b = a + 1; b < nlCount; b = b + 1) {
+                    int j = lineIdx[b];
+                    BBox bj = boxes[j];
+                    double jMin = byX ? bj.MinX : bj.MinY;
+                    if (jMin > iMax) { break; }
+                    if (!bi.Overlaps(bj)) { continue; }
+                    LineEnt lb = (LineEnt)pool[j];
+                    if (la.Layer != lb.Layer) { continue; }
+                    if (Manufacturing.LinesCollinearOverlap(la, lb, tol)) {
+                        if (adj[a] == null) { adj[a] = new List<int>(); }
+                        if (adj[b] == null) { adj[b] = new List<int>(); }
+                        adj[a].Add(b);
+                        adj[b].Add(a);
+                    }
+                }
+            }
+            bool[] visited = new bool[nlCount];
+            List<int> queue = new List<int>();
+            List<int> comp = new List<int>();
+            List<double> t0s = new List<double>();
+            List<double> t1s = new List<double>();
+            List<double> m0 = new List<double>();
+            List<double> m1 = new List<double>();
+            for (int start = 0; start < nlCount; start = start + 1) {
+                if (visited[start] || adj[start] == null) { continue; }
+                queue.Clear(); comp.Clear();
+                visited[start] = true;
+                queue.Add(start);
+                int qHead = 0;
+                while (qHead < queue.Count) {
+                    int cur = queue[qHead];
+                    qHead = qHead + 1;
+                    comp.Add(lineIdx[cur]);
+                    List<int> nb = adj[cur];
+                    if (nb == null) { continue; }
+                    for (int ni = 0; ni < nb.Count; ni = ni + 1) {
+                        int nxt = nb[ni];
+                        if (!visited[nxt]) {
+                            visited[nxt] = true;
+                            queue.Add(nxt);
+                        }
+                    }
+                }
+                if (comp.Count < 2) { continue; }
+                // 选取分量中最长直线作为投影基线，保证数值稳定性
+                int bestIdx = comp[0];
+                double bestLen = 0.0;
+                for (int g = 0; g < comp.Count; g = g + 1) {
+                    LineEnt cand = (LineEnt)pool[comp[g]];
+                    double cl = cand.A.DistTo(cand.B);
+                    if (cl > bestLen) { bestLen = cl; bestIdx = comp[g]; }
+                }
+                if (bestLen < tol) { continue; }
+                LineEnt baseL = (LineEnt)pool[bestIdx];
+                double ux = (baseL.B.X - baseL.A.X) / bestLen;
+                double uy = (baseL.B.Y - baseL.A.Y) / bestLen;
+                t0s.Clear(); t1s.Clear();
+                for (int g = 0; g < comp.Count; g = g + 1) {
+                    LineEnt gl = (LineEnt)pool[comp[g]];
+                    double ta = (gl.A.X - baseL.A.X) * ux + (gl.A.Y - baseL.A.Y) * uy;
+                    double tb = (gl.B.X - baseL.A.X) * ux + (gl.B.Y - baseL.A.Y) * uy;
+                    if (ta > tb) { double tmp = ta; ta = tb; tb = tmp; }
+                    t0s.Add(ta); t1s.Add(tb);
+                }
+                Manufacturing.QuickSortIntervals(t0s, t1s, 0, t0s.Count - 1);
+                m0.Clear(); m1.Clear();
+                double cur0 = t0s[0]; double cur1 = t1s[0];
+                for (int g = 1; g < t0s.Count; g = g + 1) {
+                    if (t0s[g] <= cur1 + tol) {
+                        if (t1s[g] > cur1) { cur1 = t1s[g]; }
+                    } else {
+                        m0.Add(cur0); m1.Add(cur1);
+                        cur0 = t0s[g]; cur1 = t1s[g];
+                    }
+                }
+                m0.Add(cur0); m1.Add(cur1);
+                if (m0.Count < comp.Count) {
+                    for (int g = 0; g < comp.Count; g = g + 1) {
+                        doc.Remove(pool[comp[g]]);
+                        dead[comp[g]] = true;
+                        removed = removed + 1;
+                    }
+                    for (int k = 0; k < m0.Count; k = k + 1) {
+                        P2 pa = new P2(baseL.A.X + ux * m0[k], baseL.A.Y + uy * m0[k]);
+                        P2 pb = new P2(baseL.A.X + ux * m1[k], baseL.A.Y + uy * m1[k]);
+                        LineEnt nl = new LineEnt(pa, pb);
+                        baseL.CopyStyleTo(nl);
+                        doc.Add(nl);
+                        removed = removed - 1;
+                    }
+                }
+            }
+        }
+
+        // D. 同圆重叠/接续圆弧合并（空间哈希 3x3 圆心分桶 + QuickSort 角度区间，含整圆化）
+        if (arcIdx.Count >= 2) {
+            double cell = Math.Max(tol, 1e-6);
+            double invCell = 1.0 / cell;
+            Dictionary<long, List<int>> arcGrid = new Dictionary<long, List<int>>();
+            for (int k = 0; k < arcIdx.Count; k = k + 1) {
+                int idx = arcIdx[k];
+                ArcEnt ar = (ArcEnt)pool[idx];
+                long cx = (long)Math.Floor(ar.C.X * invCell);
+                long cy = (long)Math.Floor(ar.C.Y * invCell);
+                long key = Manufacturing.OverkillCellKey(cx, cy);
+                if (!arcGrid.ContainsKey(key)) { arcGrid.Add(key, new List<int>()); }
+                arcGrid[key].Add(idx);
+            }
+            List<int> group = new List<int>();
+            List<double> s0 = new List<double>();
+            List<double> s1 = new List<double>();
+            List<double> m0 = new List<double>();
+            List<double> m1 = new List<double>();
+            for (int k = 0; k < arcIdx.Count; k = k + 1) {
+                int i = arcIdx[k];
+                if (dead[i]) { continue; }
+                ArcEnt baseA = (ArcEnt)pool[i];
+                group.Clear();
+                group.Add(i);
+                long cx = (long)Math.Floor(baseA.C.X * invCell);
+                long cy = (long)Math.Floor(baseA.C.Y * invCell);
+                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                    for (int dy = -1; dy <= 1; dy = dy + 1) {
+                        long key = Manufacturing.OverkillCellKey(cx + (long)dx, cy + (long)dy);
+                        if (!arcGrid.ContainsKey(key)) { continue; }
+                        List<int> bucket = arcGrid[key];
+                        for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                            int j = bucket[bi];
+                            if (j <= i || dead[j]) { continue; }
+                            ArcEnt oa = (ArcEnt)pool[j];
+                            if (oa.Layer != baseA.Layer) { continue; }
+                            if (oa.C.DistTo(baseA.C) <= tol && Math.Abs(oa.R - baseA.R) <= tol) { group.Add(j); }
+                        }
+                    }
+                }
+                if (group.Count < 2) { continue; }
+                double angTol = baseA.R > 1e-6 ? Geo.Deg(tol / baseA.R) : 0.01;
+                s0.Clear(); s1.Clear();
+                for (int g = 0; g < group.Count; g = g + 1) {
+                    ArcEnt ga = (ArcEnt)pool[group[g]];
+                    double a0 = Geo.NormDeg(ga.A0);
+                    double sw = ga.Sweep();
+                    if (a0 + sw > 360.0 + 1e-9) {
+                        s0.Add(a0); s1.Add(360.0);
+                        s0.Add(0.0); s1.Add(a0 + sw - 360.0);
+                    } else {
+                        s0.Add(a0); s1.Add(a0 + sw);
+                    }
+                }
+                Manufacturing.QuickSortIntervals(s0, s1, 0, s0.Count - 1);
+                m0.Clear(); m1.Clear();
+                double c0 = s0[0]; double c1 = s1[0];
+                for (int g = 1; g < s0.Count; g = g + 1) {
+                    if (s0[g] <= c1 + angTol) {
+                        if (s1[g] > c1) { c1 = s1[g]; }
+                    } else {
+                        m0.Add(c0); m1.Add(c1);
+                        c0 = s0[g]; c1 = s1[g];
+                    }
+                }
+                m0.Add(c0); m1.Add(c1);
+                // 首尾绕 360 度相接
+                if (m0.Count > 1 && m0[0] <= angTol && m1[m1.Count - 1] >= 360.0 - angTol) {
+                    m0[0] = m0[m0.Count - 1] - 360.0;
+                    m0.RemoveAt(m0.Count - 1);
+                    m1.RemoveAt(m1.Count - 1);
+                }
+                bool full = m0.Count == 1 && (m1[0] - m0[0]) >= 360.0 - angTol;
+                if (full || m0.Count < group.Count) {
+                    for (int g = 0; g < group.Count; g = g + 1) {
+                        doc.Remove(pool[group[g]]);
+                        dead[group[g]] = true;
+                        removed = removed + 1;
+                    }
+                    if (full) {
+                        CircleEnt ci = new CircleEnt(baseA.C, baseA.R);
+                        baseA.CopyStyleTo(ci);
+                        doc.Add(ci);
+                        removed = removed - 1;
+                    } else {
+                        for (int gk = 0; gk < m0.Count; gk = gk + 1) {
+                            ArcEnt na = new ArcEnt(baseA.C, baseA.R, Geo.NormDeg(m0[gk]), Geo.NormDeg(m1[gk]));
+                            baseA.CopyStyleTo(na);
+                            doc.Add(na);
+                            removed = removed - 1;
+                        }
+                    }
+                }
+            }
+        }
+        return removed;
+    }
+
+    static bool SamePoly(PolyEnt a, PolyEnt b, double tol) {
+        if (a.Closed != b.Closed || a.Pts.Count != b.Pts.Count) { return false; }
+        int n = a.Pts.Count;
+        if (n == 0) { return true; }
+        bool fwd = true;
+        for (int i = 0; i < n; i = i + 1) {
+            if (a.Pts[i].DistTo(b.Pts[i]) > tol || Math.Abs(a.BulgeAt(i) - b.BulgeAt(i)) > 1e-4) { fwd = false; break; }
+        }
+        if (fwd) { return true; }
+        if (!a.Closed) {
+            for (int i = 0; i < n; i = i + 1) {
+                if (a.Pts[i].DistTo(b.Pts[n - 1 - i]) > tol) { return false; }
+                if (i + 1 < n && Math.Abs(a.BulgeAt(i) + b.BulgeAt(n - 2 - i)) > 1e-4) { return false; }
+            }
+            return true;
+        }
+        // 闭合多段线：支持循环起点偏移与反向绕序（含凸度取反）
+        for (int off = 0; off < n; off = off + 1) {
+            if (off > 0 && a.Pts[0].DistTo(b.Pts[off]) <= tol) {
+                bool ok = true;
+                for (int i = 0; i < n; i = i + 1) {
+                    int bi = (i + off) % n;
+                    if (a.Pts[i].DistTo(b.Pts[bi]) > tol || Math.Abs(a.BulgeAt(i) - b.BulgeAt(bi)) > 1e-4) { ok = false; break; }
+                }
+                if (ok) { return true; }
+            }
+            if (a.Pts[0].DistTo(b.Pts[off]) <= tol) {
+                bool ok = true;
+                for (int i = 0; i < n; i = i + 1) {
+                    int bi = (off - i + n) % n;
+                    int bEdge = (off - i - 1 + 2 * n) % n;
+                    if (a.Pts[i].DistTo(b.Pts[bi]) > tol || Math.Abs(a.BulgeAt(i) + b.BulgeAt(bEdge)) > 1e-4) { ok = false; break; }
+                }
+                if (ok) { return true; }
+            }
+        }
+        return false;
+    }
+
+    static bool SameEllipse(EllipseEnt a, EllipseEnt b, double tol) {
+        if (a.C.DistTo(b.C) > tol) { return false; }
+        double rTol = Math.Max(tol / Math.Max(a.MajorLen(), 1.0), 1e-4);
+        if (Math.Abs(a.Ratio - b.Ratio) > rTol) { return false; }
+        bool sameMaj = a.Major.DistTo(b.Major) <= tol;
+        bool oppMaj = a.Major.DistTo(new P2(-b.Major.X, -b.Major.Y)) <= tol;
+        if (!sameMaj && !oppMaj) { return false; }
+        bool af = a.IsFull();
+        bool bf = b.IsFull();
+        if (af != bf) { return false; }
+        if (af) { return true; }
+        double twopi = 2.0 * Math.PI;
+        double shift = sameMaj ? 0.0 : Math.PI;
+        double a0 = a.StartParam % twopi; if (a0 < 0.0) { a0 = a0 + twopi; }
+        double b0 = (b.StartParam + shift) % twopi; if (b0 < 0.0) { b0 = b0 + twopi; }
+        double aSw = a.EndParam <= a.StartParam ? a.EndParam + twopi - a.StartParam : a.EndParam - a.StartParam;
+        double bSw = b.EndParam <= b.StartParam ? b.EndParam + twopi - b.StartParam : b.EndParam - b.StartParam;
+        double d0 = Math.Abs(a0 - b0);
+        if (d0 > Math.PI) { d0 = twopi - d0; }
+        return d0 <= 1e-3 && Math.Abs(aSw - bSw) <= 1e-3;
+    }
+
+    static bool SameSpline(SplineEnt a, SplineEnt b, double tol) {
+        if (a.Closed != b.Closed || a.Degree != b.Degree || a.Pts.Count != b.Pts.Count) { return false; }
+        if (a.Knots.Count != b.Knots.Count || a.Weights.Count != b.Weights.Count) { return false; }
+        int n = a.Pts.Count;
+        if (n == 0) { return true; }
+        bool fwd = true;
+        for (int i = 0; i < n; i = i + 1) {
+            if (a.Pts[i].DistTo(b.Pts[i]) > tol) { fwd = false; break; }
+        }
+        if (fwd) {
+            for (int i = 0; i < a.Knots.Count; i = i + 1) {
+                if (Math.Abs(a.Knots[i] - b.Knots[i]) > 1e-4) { fwd = false; break; }
+            }
+            for (int i = 0; i < a.Weights.Count && fwd; i = i + 1) {
+                if (Math.Abs(a.Weights[i] - b.Weights[i]) > 1e-4) { fwd = false; break; }
+            }
+            if (fwd) { return true; }
+        }
+        if (a.Knots.Count > 0 || a.Weights.Count > 0) { return false; }
+        if (!a.Closed) {
+            for (int i = 0; i < n; i = i + 1) {
+                if (a.Pts[i].DistTo(b.Pts[n - 1 - i]) > tol) { return false; }
+            }
+            return true;
+        }
+        for (int off = 0; off < n; off = off + 1) {
+            if (a.Pts[0].DistTo(b.Pts[off]) > tol) { continue; }
+            if (off > 0) {
+                bool ok = true;
+                for (int i = 0; i < n; i = i + 1) {
+                    if (a.Pts[i].DistTo(b.Pts[(i + off) % n]) > tol) { ok = false; break; }
+                }
+                if (ok) { return true; }
+            }
+            bool okR = true;
+            for (int i = 0; i < n; i = i + 1) {
+                if (a.Pts[i].DistTo(b.Pts[(off - i + n) % n]) > tol) { okR = false; break; }
+            }
+            if (okR) { return true; }
+        }
+        return false;
+    }
+
+    // ---- 4. 开放微缝检测与自动缝合（Gap Heal）----
+
+    public static int DetectOrHealGaps(Document doc, List<Entity> sel, double gapTol, bool heal) {
+        return Manufacturing.ScanGaps(doc, sel, gapTol, heal, null);
+    }
+
+    public static int ScanGaps(Document doc, List<Entity> sel, double gapTol, bool heal, List<DesignIssue> issues) {
+        if (gapTol <= 0.0) { gapTol = 0.5; }
+        int healedOrFound = 0;
+        // A. 几乎闭合但尚未 Closed 的开放多段线直接闭合
+        List<Entity> openEnts = new List<Entity>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            if (e is PolyEnt) {
+                PolyEnt p = (PolyEnt)e;
+                if (!p.Closed && p.Pts.Count >= 3) {
+                    if (p.Pts[0].DistTo(p.Pts[p.Pts.Count - 1]) <= gapTol) {
+                        healedOrFound = healedOrFound + 1;
+                        if (issues != null) { issues.Add(new DesignIssue("Open polyline", p, null, p.Pts[0], p.Pts[p.Pts.Count - 1])); }
+                        if (heal) {
+                            doc.NoteModify(p);
+                            if (p.Pts[0].DistTo(p.Pts[p.Pts.Count - 1]) < 1e-6) {
+                                p.Pts.RemoveAt(p.Pts.Count - 1);
+                                if (p.Bulges.Count > p.Pts.Count) { p.Bulges.RemoveAt(p.Bulges.Count - 1); }
+                            }
+                            p.Closed = true;
+                            p.GeometryChanged();
+                            continue;
+                        }
+                    }
+                    openEnts.Add(p);
+                } else if (!p.Closed) {
+                    openEnts.Add(p);
+                }
+            } else if (e is LineEnt || e is ArcEnt) {
+                openEnts.Add(e);
+            }
+        }
+
+        // B. 检查开放端点之间的微缝 (0 < dist <= gapTol)
+        List<P2> ends = new List<P2>();
+        List<int> owner = new List<int>();
+        List<bool> isStart = new List<bool>();
+        for (int i = 0; i < openEnts.Count; i = i + 1) {
+            Entity e = openEnts[i];
+            if (e is LineEnt) {
+                LineEnt l = (LineEnt)e;
+                ends.Add(l.A.Copy()); owner.Add(i); isStart.Add(true);
+                ends.Add(l.B.Copy()); owner.Add(i); isStart.Add(false);
+            } else if (e is ArcEnt) {
+                ArcEnt a = (ArcEnt)e;
+                ends.Add(a.StartPoint()); owner.Add(i); isStart.Add(true);
+                ends.Add(a.EndPoint()); owner.Add(i); isStart.Add(false);
+            } else if (e is PolyEnt) {
+                PolyEnt p = (PolyEnt)e;
+                ends.Add(p.Pts[0].Copy()); owner.Add(i); isStart.Add(true);
+                ends.Add(p.Pts[p.Pts.Count - 1].Copy()); owner.Add(i); isStart.Add(false);
+            }
+        }
+
+        if (ends.Count >= 2) {
+            double invCell = 1.0 / Math.Max(gapTol, 1e-4);
+            Dictionary<long, List<int>> endGrid = new Dictionary<long, List<int>>();
+            for (int i = 0; i < ends.Count; i = i + 1) {
+                P2 pt = ends[i];
+                long cx = (long)Math.Floor(pt.X * invCell);
+                long cy = (long)Math.Floor(pt.Y * invCell);
+                long key = Manufacturing.OverkillCellKey(cx, cy);
+                if (!endGrid.ContainsKey(key)) { endGrid.Add(key, new List<int>()); }
+                endGrid[key].Add(i);
+            }
+            bool[] paired = new bool[ends.Count];
+            for (int i = 0; i < ends.Count; i = i + 1) {
+                if (paired[i]) { continue; }
+                P2 pi = ends[i];
+                long cx = (long)Math.Floor(pi.X * invCell);
+                long cy = (long)Math.Floor(pi.Y * invCell);
+                int exactJ = -1;
+                int bestJ = -1;
+                double bestD = gapTol + 1e-12;
+                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                    for (int dy = -1; dy <= 1; dy = dy + 1) {
+                        long key = Manufacturing.OverkillCellKey(cx + (long)dx, cy + (long)dy);
+                        if (!endGrid.ContainsKey(key)) { continue; }
+                        List<int> bucket = endGrid[key];
+                        for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                            int j = bucket[bi];
+                            if (j <= i || paired[j] || owner[j] == owner[i]) { continue; }
+                            double d = pi.DistTo(ends[j]);
+                            if (d < 1e-6) {
+                                if (exactJ < 0 || j < exactJ) { exactJ = j; }
+                            } else if (d <= gapTol && (d < bestD - 1e-12 || (Math.Abs(d - bestD) <= 1e-12 && (bestJ < 0 || j < bestJ)))) {
+                                bestD = d;
+                                bestJ = j;
+                            }
+                        }
+                    }
+                }
+                if (exactJ >= 0) {
+                    paired[i] = true;
+                    paired[exactJ] = true;
+                    continue;
+                }
+                if (bestJ < 0) { continue; }
+                paired[i] = true;
+                paired[bestJ] = true;
+                if (issues != null) { issues.Add(new DesignIssue("Possible gap", openEnts[owner[i]], openEnts[owner[bestJ]], pi, ends[bestJ])); }
+                healedOrFound = healedOrFound + 1;
+                if (heal) {
+                    P2 mid = new P2((pi.X + ends[bestJ].X) * 0.5, (pi.Y + ends[bestJ].Y) * 0.5);
+                    bool okI = Manufacturing.SnapEndpoint(doc, openEnts[owner[i]], isStart[i], mid);
+                    bool okJ = Manufacturing.SnapEndpoint(doc, openEnts[owner[bestJ]], isStart[bestJ], mid);
+                    if (!okI || !okJ) {
+                        LineEnt bridge = new LineEnt(pi, ends[bestJ]);
+                        openEnts[owner[i]].CopyStyleTo(bridge);
+                        doc.Add(bridge);
+                    }
+                }
+            }
+        }
+        if (heal && healedOrFound > 0) {
+            List<Entity> all = new List<Entity>();
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                if (doc.IsVisible(doc.Entities[i])) { all.Add(doc.Entities[i]); }
+            }
+            Modify.Join(doc, all);
+        }
+        return healedOrFound;
+    }
+
+    static bool SnapEndpoint(Document doc, Entity e, bool start, P2 target) {
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            doc.NoteModify(l);
+            if (start) { l.A = target.Copy(); } else { l.B = target.Copy(); }
+            l.GeometryChanged();
+            return true;
+        }
+        if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            int idx = start ? 0 : p.Pts.Count - 1;
+            int seg = start ? 0 : p.Pts.Count - 2;
+            if (seg >= 0 && Math.Abs(p.BulgeAt(seg)) > 1e-9) { return false; }
+            doc.NoteModify(p);
+            p.Pts[idx] = target.Copy();
+            p.GeometryChanged();
+            return true;
+        }
+        return false;
+    }
+
+    // ---- 5. 加工/激光切割统计指标 ----
+
+    public static FabStats ComputeFabStats(Document doc, List<Entity> ents, double gapTol) {
+        FabStats st = new FabStats();
+        BBox box = new BBox();
+        double grossArea = 0.0;
+        double maxOuter = 0.0;
+        for (int i = 0; i < ents.Count; i = i + 1) {
+            Entity e = ents[i];
+            if (e is TextEnt || e is MTextEnt || e is AttDefEnt || e is DimBase || e is LeaderEnt || e is HatchEnt || e is XlineEnt) { continue; }
+            if (e is InsertEnt) {
+                List<Entity> w = ((InsertEnt)e).World();
+                FabStats sub = Manufacturing.ComputeFabStats(doc, w, gapTol);
+                st.ClosedContours = st.ClosedContours + sub.ClosedContours;
+                st.OpenContours = st.OpenContours + sub.OpenContours;
+                st.Circles = st.Circles + sub.Circles;
+                st.CutLength = st.CutLength + sub.CutLength;
+                grossArea = grossArea + sub.NetArea;
+                box.AddBox(e.Bounds());
+                continue;
+            }
+            box.AddBox(e.Bounds());
+            if (e is LineEnt) {
+                LineEnt l = (LineEnt)e;
+                st.CutLength = st.CutLength + l.Length();
+                st.OpenContours = st.OpenContours + 1;
+            } else if (e is CircleEnt) {
+                CircleEnt c = (CircleEnt)e;
+                st.CutLength = st.CutLength + 2.0 * Math.PI * c.R;
+                st.Circles = st.Circles + 1;
+                st.ClosedContours = st.ClosedContours + 1;
+                double a = Math.PI * c.R * c.R;
+                if (a > maxOuter) { maxOuter = a; }
+                grossArea = grossArea + a;
+            } else if (e is ArcEnt) {
+                ArcEnt a = (ArcEnt)e;
+                st.CutLength = st.CutLength + Geo.Rad(a.Sweep()) * a.R;
+                st.OpenContours = st.OpenContours + 1;
+            } else if (e is PolyEnt) {
+                PolyEnt p = (PolyEnt)e;
+                st.CutLength = st.CutLength + p.Length();
+                if (p.Closed && p.Pts.Count >= 2) {
+                    st.ClosedContours = st.ClosedContours + 1;
+                    double a = p.Area();
+                    if (a > maxOuter) { maxOuter = a; }
+                    grossArea = grossArea + a;
+                } else {
+                    st.OpenContours = st.OpenContours + 1;
+                }
+            } else if (e is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)e;
+                st.CutLength = st.CutLength + el.ArcLength();
+                if (el.IsFull()) {
+                    st.ClosedContours = st.ClosedContours + 1;
+                    double a = el.Area();
+                    if (a > maxOuter) { maxOuter = a; }
+                    grossArea = grossArea + a;
+                } else {
+                    st.OpenContours = st.OpenContours + 1;
+                }
+            } else if (e is SplineEnt) {
+                SplineEnt sp = (SplineEnt)e;
+                List<P2> pts = sp.SamplePoints(1e-3);
+                for (int k = 1; k < pts.Count; k = k + 1) { st.CutLength = st.CutLength + pts[k - 1].DistTo(pts[k]); }
+                if (sp.Closed && sp.Pts.Count >= 3) {
+                    st.ClosedContours = st.ClosedContours + 1;
+                    double a = sp.Area();
+                    if (a > maxOuter) { maxOuter = a; }
+                    grossArea = grossArea + a;
+                } else {
+                    st.OpenContours = st.OpenContours + 1;
+                }
+            }
+        }
+        // 简单奇偶净面积：若存在多个闭合轮廓且嵌套在最大外轮廓内，按奇偶扣除孔洞面积
+        List<Entity> closed = new List<Entity>();
+        for (int i = 0; i < ents.Count; i = i + 1) {
+            if (Manufacturing.IsClosedContour(ents[i])) { closed.Add(ents[i]); }
+        }
+        if (closed.Count > 1) {
+            int cn = closed.Count;
+            double[] areas = new double[cn];
+            P2[] probes = new P2[cn];
+            List<BBox> cBoxes = new List<BBox>();
+            List<int> boxOrd = new List<int>();
+            List<int> probeOrd = new List<int>();
+            for (int i = 0; i < cn; i = i + 1) {
+                Entity ci = closed[i];
+                areas[i] = Manufacturing.ContourArea(ci);
+                probes[i] = Manufacturing.ContourProbe(ci);
+                BBox cb = ci.Bounds().Inflate(1e-6);
+                cBoxes.Add(cb);
+                if (!cb.Empty) { boxOrd.Add(i); }
+                probeOrd.Add(i);
+            }
+            bool byX = Manufacturing.ChooseSweepAxisX(boxOrd, cBoxes);
+            Manufacturing.QuickSortIdxByAxis(boxOrd, cBoxes, byX, 0, boxOrd.Count - 1);
+            Manufacturing.QuickSortIdxByPoint(probeOrd, probes, byX, 0, probeOrd.Count - 1);
+            List<int> active = new List<int>();
+            int bPtr = 0;
+            double net = 0.0;
+            for (int a = 0; a < probeOrd.Count; a = a + 1) {
+                int i = probeOrd[a];
+                P2 pr = probes[i];
+                double pAxis = byX ? pr.X : pr.Y;
+                while (bPtr < boxOrd.Count) {
+                    int j = boxOrd[bPtr];
+                    double bMin = byX ? cBoxes[j].MinX : cBoxes[j].MinY;
+                    if (bMin > pAxis) { break; }
+                    active.Add(j);
+                    bPtr = bPtr + 1;
+                }
+                for (int k = active.Count - 1; k >= 0; k = k - 1) {
+                    int j = active[k];
+                    double bMax = byX ? cBoxes[j].MaxX : cBoxes[j].MaxY;
+                    if (bMax < pAxis) {
+                        int last = active.Count - 1;
+                        active[k] = active[last];
+                        active.RemoveAt(last);
+                    }
+                }
+                int depth = 0;
+                for (int k = 0; k < active.Count; k = k + 1) {
+                    int j = active[k];
+                    if (j == i || areas[j] <= areas[i] + 1e-6) { continue; }
+                    if (!cBoxes[j].Contains(pr.X, pr.Y)) { continue; }
+                    if (Manufacturing.ContourContains(closed[j], pr)) { depth = depth + 1; }
+                }
+                net = net + ((depth % 2 == 0) ? areas[i] : -areas[i]);
+            }
+            st.NetArea = Math.Max(0.0, net);
+        } else {
+            st.NetArea = grossArea;
+        }
+        if (!box.Empty) { st.Width = box.Width(); st.Height = box.Height(); }
+        st.GapCount = Manufacturing.DetectOrHealGaps(doc, ents, gapTol, false);
+        return st;
+    }
+
+    static double ContourArea(Entity e) {
+        if (e is CircleEnt) { double r = ((CircleEnt)e).R; return Math.PI * r * r; }
+        if (e is PolyEnt) { return ((PolyEnt)e).Area(); }
+        if (e is EllipseEnt) { return ((EllipseEnt)e).Area(); }
+        if (e is SplineEnt) { return ((SplineEnt)e).Area(); }
+        return 0.0;
+    }
+
+    static P2 ContourProbe(Entity e) {
+        if (e is CircleEnt) { return ((CircleEnt)e).C; }
+        if (e is EllipseEnt) { return ((EllipseEnt)e).C; }
+        List<double[]> o = e.RenderOutline(1e-3);
+        if (o.Count > 0 && o[0].Length >= 6) {
+            List<P2> poly = new List<P2>();
+            for (int i = 0; i + 1 < o[0].Length; i = i + 2) { poly.Add(new P2(o[0][i], o[0][i + 1])); }
+            return Manufacturing.FaceProbe(poly);
+        }
+        if (e is PolyEnt && ((PolyEnt)e).Pts.Count > 0) { return ((PolyEnt)e).Pts[0]; }
+        if (e is SplineEnt && ((SplineEnt)e).Pts.Count > 0) { return ((SplineEnt)e).Pts[0]; }
+        return new P2(0.0, 0.0);
+    }
+
+    // ---- 内部辅助 ----
+
+    static double NormParam(Prim q, P2 x) {
+        double t = q.ParamOf(x);
+        if (!q.IsArc) { return t; }
+        if (q.Rev) {
+            double raw = 1.0 - t;
+            if (raw < 0.0 && raw > -1e-6) { raw = 0.0; }
+            return 1.0 - raw;
+        }
+        return t;
+    }
+
+    static Prim SubPrim(Prim q, double t0, double t1) {
+        if (!q.IsArc) { return Prim.Seg(q.PointAt(t0), q.PointAt(t1)); }
+        double span = q.Sweep * (t1 - t0);
+        if (span <= 1e-6) { return null; }
+        if (q.Rev) {
+            double aStart = q.A0 + q.Sweep * (1.0 - t1);
+            Prim p = Prim.Arc(q.C, q.R, aStart, span);
+            p.Rev = true;
+            return p;
+        }
+        return Prim.Arc(q.C, q.R, q.A0 + q.Sweep * t0, span);
+    }
+
+    static int InternVertGrid(List<P2> verts, Dictionary<long, List<int>> grid, double invCell, P2 p, double tol) {
+        long cx = (long)Math.Floor(p.X * invCell);
+        long cy = (long)Math.Floor(p.Y * invCell);
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                long key = Manufacturing.OverkillCellKey(cx + (long)dx, cy + (long)dy);
+                if (!grid.ContainsKey(key)) { continue; }
+                List<int> bucket = grid[key];
+                for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                    int vi = bucket[bi];
+                    if (verts[vi].DistTo(p) <= tol) { return vi; }
+                }
+            }
+        }
+        int idx = verts.Count;
+        verts.Add(p.Copy());
+        long homeKey = Manufacturing.OverkillCellKey(cx, cy);
+        if (!grid.ContainsKey(homeKey)) { grid.Add(homeKey, new List<int>()); }
+        grid[homeKey].Add(idx);
+        return idx;
+    }
+
+    static void QuickSortIdxByPoint(List<int> idx, P2[] pts, bool byX, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        P2 pp = pts[idx[lo + (hi - lo) / 2]];
+        double pivot = byX ? pp.X : pp.Y;
+        while (i <= j) {
+            while ((byX ? pts[idx[i]].X : pts[idx[i]].Y) < pivot) { i = i + 1; }
+            while ((byX ? pts[idx[j]].X : pts[idx[j]].Y) > pivot) { j = j - 1; }
+            if (i <= j) {
+                int tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { Manufacturing.QuickSortIdxByPoint(idx, pts, byX, lo, j); }
+        if (i < hi) { Manufacturing.QuickSortIdxByPoint(idx, pts, byX, i, hi); }
+    }
+
+    static void QuickSortDoubles(List<double> a, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        double pivot = a[lo + (hi - lo) / 2];
+        while (i <= j) {
+            while (a[i] < pivot) { i = i + 1; }
+            while (a[j] > pivot) { j = j - 1; }
+            if (i <= j) {
+                double tmp = a[i]; a[i] = a[j]; a[j] = tmp;
+                i = i + 1; j = j - 1;
+            }
+        }
+        if (lo < j) { Manufacturing.QuickSortDoubles(a, lo, j); }
+        if (i < hi) { Manufacturing.QuickSortDoubles(a, i, hi); }
+    }
+
+    static void SortDoubles(List<double> a) {
+        if (a.Count <= 16) {
+            for (int i = 1; i < a.Count; i = i + 1) {
+                double key = a[i];
+                int j = i - 1;
+                while (j >= 0 && a[j] > key) { a[j + 1] = a[j]; j = j - 1; }
+                a[j + 1] = key;
+            }
+            return;
+        }
+        Manufacturing.QuickSortDoubles(a, 0, a.Count - 1);
+    }
+
+    static bool HalfAfter(MfgHalf a, MfgHalf b) {
+        if (Math.Abs(a.DeptAng - b.DeptAng) > 1e-6) { return a.DeptAng > b.DeptAng; }
+        return a.Curvature > b.Curvature;
+    }
+
+    static void AppendHalfPts(MfgHalf hh, List<P2> outp) {
+        Prim q = hh.Q;
+        if (!q.IsArc) {
+            if (outp.Count == 0) { outp.Add(hh.Forward ? q.Start() : q.End()); }
+            outp.Add(hh.Forward ? q.End() : q.Start());
+            return;
+        }
+        double tol = Math.Max(q.R / 500.0, 1e-4);
+        int n = (int)Math.Ceiling(q.Sweep / 4.0);
+        if (q.R > tol) {
+            double step = 2.0 * Math.Acos(1.0 - tol / q.R);
+            int nn = (int)Math.Ceiling(Geo.Rad(q.Sweep) / step);
+            if (nn > n) { n = nn; }
+        }
+        if (n < 2) { n = 2; }
+        if (n > 360) { n = 360; }
+        int startI = outp.Count == 0 ? 0 : 1;
+        for (int i = startI; i <= n; i = i + 1) {
+            double t = (double)i / (double)n;
+            if (!hh.Forward) { t = 1.0 - t; }
+            outp.Add(q.PointAt(t));
+        }
+    }
+
+    static double SignedArea(List<P2> pts) {
+        double s = 0.0;
+        int n = pts.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 p = pts[i];
+            P2 q = pts[(i + 1) % n];
+            s = s + p.X * q.Y - q.X * p.Y;
+        }
+        return s / 2.0;
+    }
+
+    static bool PolyContains(List<P2> poly, P2 pt) {
+        bool inside = false;
+        int n = poly.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 a = poly[i];
+            P2 b = poly[(i + 1) % n];
+            if ((a.Y > pt.Y) != (b.Y > pt.Y)) {
+                double xi = a.X + (b.X - a.X) * (pt.Y - a.Y) / (b.Y - a.Y);
+                if (pt.X < xi) { inside = !inside; }
+            }
+        }
+        return inside;
+    }
+
+    static P2 FaceProbe(List<P2> poly) {
+        int n = poly.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 a = poly[i];
+            P2 b = poly[(i + 1) % n];
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len < 1e-8) { continue; }
+            double mx = (a.X + b.X) * 0.5;
+            double my = (a.Y + b.Y) * 0.5;
+            double eps = Math.Min(len * 0.1, 1e-3);
+            P2 left = new P2(mx - dy / len * eps, my + dx / len * eps);
+            if (Manufacturing.PolyContains(poly, left)) { return left; }
+        }
+        double cx = 0.0; double cy = 0.0;
+        for (int i = 0; i < n; i = i + 1) { cx = cx + poly[i].X; cy = cy + poly[i].Y; }
+        return new P2(cx / (double)n, cy / (double)n);
+    }
+}

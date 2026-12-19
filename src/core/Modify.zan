@@ -1,0 +1,2457 @@
+using System;
+
+// 编辑操作：修剪、延伸、打断、偏移、圆角、倒角、分解、矩形阵列。
+// 调用方（Editor）负责先 Checkpoint；这里通过 Document.Add / Remove / NoteModify 记入撤销。
+// 返回 "" 表示成功，否则是英文原文的提示键。
+//
+// 参数约定：图元的"全局参数" g = 原语序号 + 原语内参数 t。
+// 直线、圆弧 g∈[0,1]；圆 g∈[0,1) 循环；多段线 g∈[0,段数]，闭合时循环。
+public class Modify {
+    // ---- 参数域 ----
+
+    public static bool IsCyclic(Entity e) {
+        if (e is CircleEnt) { return true; }
+        if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            return p.Closed && (p.Pts.Count > 2 || (p.Pts.Count == 2 && p.HasArcs()));
+        }
+        if (e is EllipseEnt) { return ((EllipseEnt)e).IsFull(); }
+        if (e is SplineEnt) { return ((SplineEnt)e).Closed; }
+        return false;
+    }
+
+    public static bool CanCut(Entity e) {
+        return e is LineEnt || e is CircleEnt || e is ArcEnt || e is PolyEnt || e is XlineEnt || e is EllipseEnt || e is SplineEnt;
+    }
+
+    // 点 p 在图元上的全局参数（取最近的原语）。
+    public static double ParamAt(Entity e, P2 p) {
+        List<Prim> prims = Kernel.PrimsOf(e);
+        int best = 0;
+        double bestD = 1e300;
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            double d = prims[i].DistTo(p);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        Prim q = prims[best];
+        double t = q.ParamOf(q.Nearest(p));
+        if (q.InfMode > 0) {
+            if (q.InfMode == 1 && t < 0.0) { t = 0.0; }
+            return t;
+        }
+        if (q.IsArc && !q.IsFullCircle() && t > 1.0) { t = 1.0; }
+        if (t < 0.0) { t = 0.0; }
+        if (t > 1.0 && !q.IsFullCircle()) { t = 1.0; }
+        if (q.IsFullCircle() && t >= 1.0) { t = t - 1.0; }
+        return (double)best + t;
+    }
+
+    // e 与指定（或全部）可见图元的交点（全局参数，升序、去重）。
+    static List<double> CutsFrom(Document doc, Entity e, List<Entity> cutters) {
+        List<Prim> mine = Kernel.PrimsOf(e);
+        List<Entity> others = cutters != null && cutters.Count > 0
+            ? cutters
+            : doc.Query(e is XlineEnt ? doc.Extents().Inflate(1e-6) : e.Bounds().Inflate(1e-6));
+        List<double> cuts = new List<double>();
+        List<P2> xs = new List<P2>();
+        for (int oi = 0; oi < others.Count; oi = oi + 1) {
+            Entity o = others[oi];
+            if (o.Id == e.Id || !doc.IsVisible(o)) { continue; }
+            List<Prim> theirs = Kernel.PrimsOf(o);
+            for (int i = 0; i < mine.Count; i = i + 1) {
+                for (int j = 0; j < theirs.Count; j = j + 1) {
+                    xs.Clear();
+                    Kernel.Intersect(mine[i], theirs[j], false, false, xs);
+                    for (int k = 0; k < xs.Count; k = k + 1) {
+                        double t = mine[i].ParamOf(xs[k]);
+                        if (mine[i].InfMode == 0) {
+                            if (mine[i].IsFullCircle() && t >= 1.0) { t = t - 1.0; }
+                            if (t < 0.0) { t = 0.0; }
+                            if (t > 1.0) { t = 1.0; }
+                        } else if (mine[i].InfMode == 1 && t < 0.0) {
+                            t = 0.0;
+                        }
+                        cuts.Add((double)i + t);
+                    }
+                }
+            }
+        }
+        Modify.SortUnique(cuts);
+        return cuts;
+    }
+
+    static void SortUnique(List<double> v) {
+        for (int i = 1; i < v.Count; i = i + 1) {
+            double x = v[i];
+            int j = i - 1;
+            while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j = j - 1; }
+            v[j + 1] = x;
+        }
+        int k = 0;
+        while (k + 1 < v.Count) {
+            if (Math.Abs(v[k + 1] - v[k]) < 1e-9) { v.RemoveAt(k + 1); } else { k = k + 1; }
+        }
+    }
+
+    static int SpanOf(Entity e) {
+        if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            return p.Closed && (p.Pts.Count > 2 || (p.Pts.Count == 2 && p.HasArcs())) ? p.Pts.Count : p.Pts.Count - 1;
+        }
+        if (e is EllipseEnt || e is SplineEnt) {
+            int cnt = Kernel.PrimsOf(e).Count;
+            return cnt > 0 ? cnt : 1;
+        }
+        return 1;
+    }
+
+    // 全局参数处的点。
+    static P2 PointAtG(Entity e, List<Prim> prims, double g) {
+        int n = prims.Count;
+        int i = (int)Math.Floor(g);
+        double t = g - (double)i;
+        if (Modify.IsCyclic(e)) {
+            i = ((i % n) + n) % n;
+        } else {
+            if (i >= n) { i = n - 1; t = 1.0; }
+            if (i < 0) { i = 0; t = 0.0; }
+        }
+        return prims[i].PointAt(t);
+    }
+
+    // 取图元在 [g0, g1] 的一段（循环图元允许 g1 <= g0 表示绕回）。太短返回 null。
+    static Entity Piece(Entity e, double g0, double g1) {
+        List<Prim> prims = Kernel.PrimsOf(e);
+        int n = prims.Count;
+        bool cyc = Modify.IsCyclic(e);
+        if (cyc && g1 <= g0) { g1 = g1 + (double)n; }
+        if (g1 - g0 < 1e-9) { return null; }
+        Entity outp = null;
+        if (e is LineEnt) {
+            P2 a = prims[0].PointAt(g0);
+            P2 b = prims[0].PointAt(g1);
+            if (a.DistTo(b) < 1e-9) { return null; }
+            outp = new LineEnt(a, b);
+        } else if (e is ArcEnt || e is CircleEnt) {
+            Prim q = prims[0];
+            double s0 = q.A0 + q.Sweep * g0;
+            double s1 = q.A0 + q.Sweep * g1;
+            if ((s1 - s0) * q.R * Math.PI / 180.0 < 1e-9) { return null; }
+            outp = new ArcEnt(q.C, q.R, s0, s1);
+        } else if (e is PolyEnt) {
+            // 逐段截取：弧段按截取比例重算凸度，保持圆弧；同步保留全局宽或按 [ta,tb] 线性插值逐段变宽
+            PolyEnt srcP = (PolyEnt)e;
+            bool hasVarW = srcP.HasVariableWidth();
+            List<P2> pts = new List<P2>();
+            List<double> bulges = new List<double>();
+            List<double> sws = hasVarW ? new List<double>() : null;
+            List<double> ews = hasVarW ? new List<double>() : null;
+            pts.Add(Modify.PointAtG(e, prims, g0));
+            double g = g0;
+            double len = 0.0;
+            int guard = 0;
+            while (g < g1 - 1e-9 && guard < 100000) {
+                guard = guard + 1;
+                double fl = Math.Floor(g + 1e-12);
+                double next = Math.Min(fl + 1.0, g1);
+                int idx = (((int)fl % n) + n) % n;
+                Prim q = prims[idx];
+                double ta = g - fl;
+                double tb = next - fl;
+                bulges.Add(Kernel.SubBulge(q, ta, tb));
+                if (hasVarW) {
+                    double w0 = srcP.StartWidthAt(idx);
+                    double w1 = srcP.EndWidthAt(idx);
+                    sws.Add(w0 + (w1 - w0) * ta);
+                    ews.Add(w0 + (w1 - w0) * tb);
+                }
+                P2 pt = Modify.PointAtG(e, prims, next);
+                len = len + q.Length() * (tb - ta);
+                pts.Add(pt);
+                g = next;
+            }
+            bulges.Add(0.0);
+            if (len < 1e-9) { return null; }
+            PolyEnt resP = PolyEnt.WithBulges(pts, bulges, false);
+            if (hasVarW) {
+                sws.Add(0.0);
+                ews.Add(0.0);
+                resP.StartWidths = sws;
+                resP.EndWidths = ews;
+            } else if (srcP.GlobalWidth > 0.0) {
+                resP.GlobalWidth = srcP.GlobalWidth;
+            }
+            outp = resP;
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            double t0 = el.StartParam;
+            double t1 = el.EndParam;
+            bool full = el.IsFull();
+            if (full) { t0 = 0.0; t1 = 2.0 * Math.PI; }
+            else if (t1 <= t0) { t1 = t1 + 2.0 * Math.PI; }
+            double sweep = t1 - t0;
+            double p0Hint = t0 + sweep * (g0 / (double)n);
+            double p1Hint = t0 + sweep * (g1 / (double)n);
+            double p0 = (!cyc && g0 <= 1e-12) ? t0 : el.UnwrapParamNear(Modify.PointAtG(e, prims, g0), p0Hint);
+            double p1 = (!cyc && g1 >= (double)n - 1e-12) ? t1 : el.UnwrapParamNear(Modify.PointAtG(e, prims, g1), p1Hint);
+            double dSweep = p1 - p0;
+            if (dSweep < 1e-7) { return null; }
+            double twopi = 2.0 * Math.PI;
+            double n0 = p0;
+            while (n0 < 0.0) { n0 = n0 + twopi; }
+            while (n0 >= twopi) { n0 = n0 - twopi; }
+            outp = new EllipseEnt(el.C, el.Major, el.Ratio, n0, n0 + dSweep);
+        } else if (e is SplineEnt) {
+            List<P2> dense = new List<P2>();
+            dense.Add(Modify.PointAtG(e, prims, g0));
+            double g = g0;
+            double len = 0.0;
+            int guard = 0;
+            while (g < g1 - 1e-9 && guard < 100000) {
+                guard = guard + 1;
+                double fl = Math.Floor(g + 1e-12);
+                double next = Math.Min(fl + 1.0, g1);
+                int idx = (((int)fl % n) + n) % n;
+                Prim q = prims[idx];
+                len = len + q.Length() * (next - g);
+                P2 pt = Modify.PointAtG(e, prims, next);
+                if (dense[dense.Count - 1].DistTo(pt) > 1e-9) { dense.Add(pt); }
+                g = next;
+            }
+            if (len < 1e-9 || dense.Count < 2) { return null; }
+            List<P2> fit = new List<P2>();
+            int step = dense.Count > 24 ? Math.Max(2, dense.Count / 24) : 1;
+            fit.Add(dense[0]);
+            for (int k = step; k < dense.Count - 1; k = k + step) { fit.Add(dense[k]); }
+            if (fit[fit.Count - 1].DistTo(dense[dense.Count - 1]) > 1e-9) { fit.Add(dense[dense.Count - 1]); }
+            outp = new SplineEnt(fit, false);
+        }
+        if (outp != null) { e.CopyStyleTo(outp); }
+        return outp;
+    }
+
+    static void ReplaceWith(Document doc, Entity e, List<Entity> pieces) {
+        doc.Remove(e);
+        for (int i = 0; i < pieces.Count; i = i + 1) { doc.Add(pieces[i]); }
+    }
+
+    // ---- 修剪 ----
+
+    // 删除拾取点所在、被其他图元（或指定切割边）截断的那一段；没有切割边时整个对象删除（快速修剪）。
+    public static string Trim(Document doc, Entity e, P2 pick) {
+        return Modify.TrimWith(doc, e, pick, null);
+    }
+
+    public static string TrimWith(Document doc, Entity e, P2 pick, List<Entity> cutters) {
+        if (!Modify.CanCut(e)) { return "Cannot trim this object"; }
+        List<double> cuts = Modify.CutsFrom(doc, e, cutters);
+        double gp = Modify.ParamAt(e, pick);
+        if (e is XlineEnt) {
+            XlineEnt xl = (XlineEnt)e;
+            double lo = 0.0; bool hasLo = false;
+            double hi = 0.0; bool hasHi = false;
+            for (int i = 0; i < cuts.Count; i = i + 1) {
+                double c = cuts[i];
+                if (xl.IsRay && c <= 1e-9) { continue; }
+                if (c < gp - 1e-9) { lo = c; hasLo = true; }
+                else if (c > gp + 1e-9 && !hasHi) { hi = c; hasHi = true; }
+            }
+            if (!hasLo && !hasHi) {
+                doc.Remove(e);
+                return "";
+            }
+            List<Entity> outPieces = new List<Entity>();
+            if (hasLo) {
+                P2 pLo = xl.P.Add(xl.Dir.X * lo, xl.Dir.Y * lo);
+                Entity left = xl.IsRay
+                    ? (Entity)new LineEnt(xl.P, pLo)
+                    : (Entity)new XlineEnt(pLo, new P2(-xl.Dir.X, -xl.Dir.Y), true);
+                xl.CopyStyleTo(left);
+                outPieces.Add(left);
+            }
+            if (hasHi) {
+                P2 pHi = xl.P.Add(xl.Dir.X * hi, xl.Dir.Y * hi);
+                Entity right = new XlineEnt(pHi, xl.Dir, true);
+                xl.CopyStyleTo(right);
+                outPieces.Add(right);
+            }
+            Modify.ReplaceWith(doc, e, outPieces);
+            return "";
+        }
+        double span = (double)Modify.SpanOf(e);
+        List<Entity> pieces = new List<Entity>();
+        if (Modify.IsCyclic(e)) {
+            // 快速修剪：没有切割边的对象整体删除（与 AutoCAD 默认的"快速"模式一致）
+            if (cuts.Count < 2) {
+                doc.Remove(e);
+                return "";
+            }
+            int k = 0;
+            while (k < cuts.Count && cuts[k] <= gp) { k = k + 1; }
+            double hi = k < cuts.Count ? cuts[k] : cuts[0];
+            double lo = k > 0 ? cuts[k - 1] : cuts[cuts.Count - 1];
+            Entity keep = Modify.Piece(e, hi, lo);
+            if (keep != null) { pieces.Add(keep); }
+        } else {
+            double lo = -1.0;
+            double hi = -1.0;
+            for (int i = 0; i < cuts.Count; i = i + 1) {
+                double c = cuts[i];
+                if (c <= 1e-9 || c >= span - 1e-9) { continue; }
+                if (c < gp) { lo = c; }
+                if (c > gp && hi < 0.0) { hi = c; }
+            }
+            if (lo < 0.0 && hi < 0.0) {
+                doc.Remove(e);
+                return "";
+            }
+            if (lo >= 0.0) {
+                Entity a = Modify.Piece(e, 0.0, lo);
+                if (a != null) { pieces.Add(a); }
+            }
+            if (hi >= 0.0) {
+                Entity b = Modify.Piece(e, hi, span);
+                if (b != null) { pieces.Add(b); }
+            }
+        }
+        Modify.ReplaceWith(doc, e, pieces);
+        return "";
+    }
+
+    // ---- 打断 ----
+
+    // 删除 p1 与 p2 之间的部分（圆、闭合多段线从 p1 逆时针/正向到 p2）。
+    public static string Break(Document doc, Entity e, P2 p1, P2 p2) {
+        if (!Modify.CanCut(e)) { return "Cannot break this object"; }
+        double g1 = Modify.ParamAt(e, p1);
+        double g2 = Modify.ParamAt(e, p2);
+        if (e is XlineEnt) {
+            XlineEnt xl = (XlineEnt)e;
+            double lo = Math.Min(g1, g2);
+            double hi = Math.Max(g1, g2);
+            List<Entity> outp = new List<Entity>();
+            if (xl.IsRay) {
+                if (lo > 1e-9) {
+                    LineEnt l = new LineEnt(xl.P, xl.P.Add(xl.Dir.X * lo, xl.Dir.Y * lo));
+                    xl.CopyStyleTo(l); outp.Add(l);
+                }
+            } else {
+                XlineEnt r1 = new XlineEnt(xl.P.Add(xl.Dir.X * lo, xl.Dir.Y * lo), new P2(-xl.Dir.X, -xl.Dir.Y), true);
+                xl.CopyStyleTo(r1); outp.Add(r1);
+            }
+            XlineEnt r2 = new XlineEnt(xl.P.Add(xl.Dir.X * hi, xl.Dir.Y * hi), xl.Dir, true);
+            xl.CopyStyleTo(r2); outp.Add(r2);
+            Modify.ReplaceWith(doc, e, outp);
+            return "";
+        }
+        double span = (double)Modify.SpanOf(e);
+        List<Entity> pieces = new List<Entity>();
+        if (Modify.IsCyclic(e)) {
+            if (Math.Abs(g1 - g2) < 1e-9) { return "Break points must differ"; }
+            Entity keep = Modify.Piece(e, g2, g1);
+            if (keep != null) { pieces.Add(keep); }
+        } else {
+            double lo = Math.Min(g1, g2);
+            double hi = Math.Max(g1, g2);
+            Entity a = Modify.Piece(e, 0.0, lo);
+            Entity b = Modify.Piece(e, hi, span);
+            if (a != null) { pieces.Add(a); }
+            if (b != null) { pieces.Add(b); }
+        }
+        Modify.ReplaceWith(doc, e, pieces);
+        return "";
+    }
+
+    // 在单点 p 处打断为两段（等效于 BREAK @）。
+    public static string BreakAtPoint(Document doc, Entity e, P2 p) {
+        if (!Modify.CanCut(e) || e is CircleEnt) { return "Cannot break this object at one point"; }
+        double g = Modify.ParamAt(e, p);
+        if (e is XlineEnt) {
+            XlineEnt xl = (XlineEnt)e;
+            P2 bp = xl.P.Add(xl.Dir.X * g, xl.Dir.Y * g);
+            List<Entity> outp = new List<Entity>();
+            if (xl.IsRay) {
+                if (g <= 1e-9) { return "Break point must be inside object"; }
+                LineEnt l = new LineEnt(xl.P, bp);
+                xl.CopyStyleTo(l); outp.Add(l);
+            } else {
+                XlineEnt r1 = new XlineEnt(bp, new P2(-xl.Dir.X, -xl.Dir.Y), true);
+                xl.CopyStyleTo(r1); outp.Add(r1);
+            }
+            XlineEnt r2 = new XlineEnt(bp, xl.Dir, true);
+            xl.CopyStyleTo(r2); outp.Add(r2);
+            Modify.ReplaceWith(doc, e, outp);
+            return "";
+        }
+        double span = (double)Modify.SpanOf(e);
+        if (Modify.IsCyclic(e)) {
+            Entity open = Modify.Piece(e, g, g);
+            if (open == null) { return "Break point must be inside object"; }
+            List<Entity> one = new List<Entity>();
+            one.Add(open);
+            Modify.ReplaceWith(doc, e, one);
+            return "";
+        }
+        if (g <= 1e-9 || g >= span - 1e-9) { return "Break point must be inside object"; }
+        List<Entity> pieces = new List<Entity>();
+        Entity a = Modify.Piece(e, 0.0, g);
+        Entity b = Modify.Piece(e, g, span);
+        if (a != null) { pieces.Add(a); }
+        if (b != null) { pieces.Add(b); }
+        if (pieces.Count == 0) { return "Break point must be inside object"; }
+        Modify.ReplaceWith(doc, e, pieces);
+        return "";
+    }
+
+    // ---- 延伸 ----
+
+    // 把靠近拾取点的那一端延伸到最近边界（可指定边界集）。
+    public static string Extend(Document doc, Entity e, P2 pick) {
+        return Modify.ExtendWith(doc, e, pick, null);
+    }
+
+    static string ExtendEllipseArc(Document doc, EllipseEnt el, P2 pick, List<Entity> bounds) {
+        double twopi = 2.0 * Math.PI;
+        double t0 = el.StartParam;
+        double t1 = el.EndParam;
+        if (t1 <= t0) { t1 = t1 + twopi; }
+        double sweep = t1 - t0;
+        if (sweep >= twopi - 1e-5) { return "Cannot extend this object"; }
+        double span = (double)Modify.SpanOf(el);
+        bool atEnd = Modify.ParamAt(el, pick) >= span / 2.0;
+        EllipseEnt fullEl = EllipseEnt.Full(el.C, el.Major, el.Ratio);
+        List<Prim> fullPrims = Kernel.PrimsOf(fullEl);
+        bool hasExplicitBounds = bounds != null && bounds.Count > 0;
+        List<Entity> others = hasExplicitBounds ? bounds : doc.Query(fullEl.Bounds().Inflate(1e-6));
+        if (!hasExplicitBounds) {
+            List<Entity> infs = doc.InfiniteEntities();
+            if (infs.Count > 0) {
+                Dictionary<int, bool> seen = new Dictionary<int, bool>();
+                for (int oi = 0; oi < others.Count; oi = oi + 1) {
+                    if (!seen.ContainsKey(others[oi].Id)) { seen.Add(others[oi].Id, true); }
+                }
+                for (int xi = 0; xi < infs.Count; xi = xi + 1) {
+                    if (!seen.ContainsKey(infs[xi].Id)) { others.Add(infs[xi]); }
+                }
+            }
+        }
+        double t0Mod = t0;
+        while (t0Mod < 0.0) { t0Mod = t0Mod + twopi; }
+        while (t0Mod >= twopi) { t0Mod = t0Mod - twopi; }
+        double t1Mod = t0Mod + sweep;
+        while (t1Mod >= twopi) { t1Mod = t1Mod - twopi; }
+        double bestDRad = 1e300;
+        List<P2> xs = new List<P2>();
+        for (int oi = 0; oi < others.Count; oi = oi + 1) {
+            Entity o = others[oi];
+            if (o.Id == el.Id || !doc.IsVisible(o)) { continue; }
+            List<Prim> theirs = Kernel.PrimsOf(o);
+            for (int fi = 0; fi < fullPrims.Count; fi = fi + 1) {
+                for (int j = 0; j < theirs.Count; j = j + 1) {
+                    xs.Clear();
+                    Kernel.Intersect(fullPrims[fi], theirs[j], false, false, xs);
+                    for (int k = 0; k < xs.Count; k = k + 1) {
+                        double hint = twopi * ((double)fi + 0.5) / (double)fullPrims.Count;
+                        double tx = el.UnwrapParamNear(xs[k], hint);
+                        while (tx < 0.0) { tx = tx + twopi; }
+                        while (tx >= twopi) { tx = tx - twopi; }
+                        double dRad = atEnd ? (tx - t1Mod) : (t0Mod - tx);
+                        while (dRad <= 1e-6) { dRad = dRad + twopi; }
+                        if (dRad > 1e-5 && sweep + dRad < twopi - 1e-5 && dRad < bestDRad) {
+                            bestDRad = dRad;
+                        }
+                    }
+                }
+            }
+        }
+        if (bestDRad > twopi) { return "No boundary to extend to"; }
+        doc.NoteModify(el);
+        if (atEnd) {
+            el.StartParam = t0Mod;
+            el.EndParam = t0Mod + sweep + bestDRad;
+        } else {
+            double n0 = t0Mod - bestDRad;
+            while (n0 < 0.0) { n0 = n0 + twopi; }
+            el.StartParam = n0;
+            el.EndParam = n0 + sweep + bestDRad;
+        }
+        el.GeometryChanged();
+        return "";
+    }
+
+    public static string ExtendWith(Document doc, Entity e, P2 pick, List<Entity> bounds) {
+        if (e is EllipseEnt && !((EllipseEnt)e).IsFull()) {
+            return Modify.ExtendEllipseArc(doc, (EllipseEnt)e, pick, bounds);
+        }
+        if (!(e is LineEnt || e is ArcEnt || (e is PolyEnt && !Modify.IsCyclic(e)))) {
+            return "Cannot extend this object";
+        }
+        List<Prim> prims = Kernel.PrimsOf(e);
+        double span = (double)Modify.SpanOf(e);
+        bool atEnd = Modify.ParamAt(e, pick) >= span / 2.0;
+        Prim q = atEnd ? prims[prims.Count - 1] : prims[0];
+        Prim probe = q;
+        if (q.IsArc) { probe = Prim.Arc(q.C, q.R, q.A0, 360.0); }
+        bool hasExplicitBounds = bounds != null && bounds.Count > 0;
+        double[] raySeg = null;
+        List<Entity> others = null;
+        if (hasExplicitBounds) {
+            others = bounds;
+        } else if (q.IsArc) {
+            others = doc.Query(BBox.FromCorners(q.C.X - q.R - 1e-6, q.C.Y - q.R - 1e-6, q.C.X + q.R + 1e-6, q.C.Y + q.R + 1e-6));
+        } else {
+            P2 orig = atEnd ? q.B : q.A;
+            double dx = atEnd ? (q.B.X - q.A.X) : (q.A.X - q.B.X);
+            double dy = atEnd ? (q.B.Y - q.A.Y) : (q.A.Y - q.B.Y);
+            double dirLen = Math.Sqrt(dx * dx + dy * dy);
+            if (dirLen < 1e-12) { return "Cannot extend this object"; }
+            BBox searchBox = doc.Extents().Copy();
+            searchBox.AddPoint(orig);
+            searchBox = searchBox.Inflate(1.0);
+            double maxSpan = searchBox.Width() + searchBox.Height() + 10.0;
+            raySeg = Geo.ClipSegment(orig.X, orig.Y, orig.X + dx / dirLen * maxSpan, orig.Y + dy / dirLen * maxSpan,
+                                     searchBox.MinX, searchBox.MinY, searchBox.MaxX, searchBox.MaxY);
+            others = raySeg != null ? doc.Query(BBox.FromCorners(raySeg[0], raySeg[1], raySeg[2], raySeg[3]).Inflate(1e-3)) : new List<Entity>();
+            List<Entity> infs = doc.InfiniteEntities();
+            if (infs.Count > 0) {
+                Dictionary<int, bool> seen = new Dictionary<int, bool>();
+                for (int oi = 0; oi < others.Count; oi = oi + 1) {
+                    if (!seen.ContainsKey(others[oi].Id)) { seen.Add(others[oi].Id, true); }
+                }
+                for (int xi = 0; xi < infs.Count; xi = xi + 1) {
+                    if (!seen.ContainsKey(infs[xi].Id)) { others.Add(infs[xi]); }
+                }
+            }
+        }
+        double best = 1e300;
+        P2 hit = null;
+        List<P2> xs = new List<P2>();
+        for (int oi = 0; oi < others.Count; oi = oi + 1) {
+            Entity o = others[oi];
+            if (o.Id == e.Id || !doc.IsVisible(o)) { continue; }
+            if (!hasExplicitBounds && !q.IsArc && raySeg != null && !(o is XlineEnt)) {
+                if (!Geo.SegmentHitsBox(raySeg[0], raySeg[1], raySeg[2], raySeg[3], o.Bounds().Inflate(1e-6))) { continue; }
+            }
+            List<Prim> theirs = Kernel.PrimsOf(o);
+            for (int j = 0; j < theirs.Count; j = j + 1) {
+                xs.Clear();
+                Kernel.Intersect(probe, theirs[j], true, false, xs);
+                for (int k = 0; k < xs.Count; k = k + 1) {
+                    double gain = 0.0;
+                    if (!q.IsArc) {
+                        double t = q.ParamOf(xs[k]);
+                        gain = atEnd ? t - 1.0 : -t;
+                    } else {
+                        double ang = Geo.NormDeg(Geo.Deg(Math.Atan2(xs[k].Y - q.C.Y, xs[k].X - q.C.X)));
+                        double aStart = q.Rev ? Geo.NormDeg(q.A0 + q.Sweep) : Geo.NormDeg(q.A0);
+                        double aEnd = q.Rev ? Geo.NormDeg(q.A0) : Geo.NormDeg(q.A0 + q.Sweep);
+                        double dDeg = 0.0;
+                        if (atEnd) {
+                            dDeg = q.Rev ? Geo.SweepCCW(ang, aEnd) : Geo.SweepCCW(aEnd, ang);
+                        } else {
+                            dDeg = q.Rev ? Geo.SweepCCW(aStart, ang) : Geo.SweepCCW(ang, aStart);
+                        }
+                        if (dDeg > 1e-6 && q.Sweep + dDeg < 360.0 - 1e-6) {
+                            gain = dDeg / q.Sweep;
+                        }
+                    }
+                    if (gain > 1e-9 && gain < best) { best = gain; hit = xs[k]; }
+                }
+            }
+        }
+        if (hit == null) { return "No boundary to extend to"; }
+        doc.NoteModify(e);
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            if (atEnd) { l.B = hit.Copy(); } else { l.A = hit.Copy(); }
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            double ang = Geo.NormDeg(Geo.Deg(Math.Atan2(hit.Y - a.C.Y, hit.X - a.C.X)));
+            if (atEnd) { a.A1 = ang; } else { a.A0 = ang; }
+        } else {
+            PolyEnt p = (PolyEnt)e;
+            if (q.IsArc) {
+                int segIdx = atEnd ? p.Pts.Count - 2 : 0;
+                double newSweep = q.Sweep * (1.0 + best);
+                while (p.Bulges.Count < p.Pts.Count) { p.Bulges.Add(0.0); }
+                if (atEnd) { p.Pts[p.Pts.Count - 1] = hit.Copy(); } else { p.Pts[0] = hit.Copy(); }
+                double nb = Math.Tan(Geo.Rad(newSweep) / 4.0);
+                p.Bulges[segIdx] = q.Rev ? -nb : nb;
+            } else {
+                if (atEnd) { p.Pts[p.Pts.Count - 1] = hit.Copy(); } else { p.Pts[0] = hit.Copy(); }
+            }
+        }
+        e.GeometryChanged();
+        return "";
+    }
+
+    // ---- 偏移 ----
+
+    // 在 side 一侧以距离 d 生成平行副本（闭合自交多段线自动裁剪分裂为多环）。
+    public static List<Entity> OffsetMulti(Entity e, double d, P2 side) {
+        List<Entity> outList = new List<Entity>();
+        if (e is PolyEnt) {
+            List<PolyEnt> polys = Modify.OffsetPolyMulti((PolyEnt)e, d, side);
+            for (int i = 0; i < polys.Count; i = i + 1) {
+                e.CopyStyleTo(polys[i]);
+                outList.Add(polys[i]);
+            }
+            return outList;
+        }
+        Entity single = Modify.Offset(e, d, side);
+        if (single != null) { outList.Add(single); }
+        return outList;
+    }
+
+    // 在 side 一侧以距离 d 生成平行副本；不支持的图元返回 null。
+    public static Entity Offset(Entity e, double d, P2 side) {
+        Entity outp = null;
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            P2 n = Modify.LeftNormal(l.A, l.B);
+            double s = Modify.SideSign(l.A, n, side);
+            outp = new LineEnt(l.A.Add(n.X * d * s, n.Y * d * s), l.B.Add(n.X * d * s, n.Y * d * s));
+        } else if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            double r = side.DistTo(c.C) > c.R ? c.R + d : c.R - d;
+            if (r <= 1e-9) { return null; }
+            outp = new CircleEnt(c.C, r);
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            double r = side.DistTo(a.C) > a.R ? a.R + d : a.R - d;
+            if (r <= 1e-9) { return null; }
+            outp = new ArcEnt(a.C, r, a.A0, a.A1);
+        } else if (e is PolyEnt) {
+            List<PolyEnt> polys = Modify.OffsetPolyMulti((PolyEnt)e, d, side);
+            if (polys.Count == 0) { return null; }
+            PolyEnt best = polys[0];
+            double bestArea = best.Area();
+            for (int i = 1; i < polys.Count; i = i + 1) {
+                double a = polys[i].Area();
+                if (a > bestArea) { bestArea = a; best = polys[i]; }
+            }
+            outp = best;
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            double a = el.MajorLen();
+            double b = el.MinorLen();
+            if (a < 1e-9 || b < 1e-9) { return null; }
+            bool full = el.IsFull();
+            double t0 = full ? 0.0 : el.StartParam;
+            double t1 = full ? 2.0 * Math.PI : (el.EndParam <= el.StartParam ? el.EndParam + 2.0 * Math.PI : el.EndParam);
+            double sweep = t1 - t0;
+            double sign = 1.0;
+            if (full) {
+                double ux = el.Major.X / a;
+                double uy = el.Major.Y / a;
+                double dx = side.X - el.C.X;
+                double dy = side.Y - el.C.Y;
+                double lx = dx * ux + dy * uy;
+                double ly = -dx * uy + dy * ux;
+                bool inside = (lx * lx) / (a * a) + (ly * ly) / (b * b) < 1.0;
+                sign = inside ? -1.0 : 1.0;
+                if (sign < 0.0 && d >= Math.Min(a, b) - 1e-6) { return null; }
+            } else {
+                int probeN = 32;
+                double bestDist = 1e300;
+                double bestT = t0;
+                for (int i = 0; i <= probeN; i = i + 1) {
+                    double tt = t0 + sweep * (double)i / (double)probeN;
+                    double dd = el.PointAtParam(tt).DistTo(side);
+                    if (dd < bestDist) { bestDist = dd; bestT = tt; }
+                }
+                P2 pNear = el.PointAtParam(bestT);
+                P2 nNear = el.OutwardNormalAt(bestT);
+                sign = ((side.X - pNear.X) * nNear.X + (side.Y - pNear.Y) * nNear.Y) >= 0.0 ? 1.0 : -1.0;
+            }
+            int m = full ? 36 : Math.Max(16, (int)Math.Ceiling(sweep / (Math.PI / 18.0)));
+            int endIdx = full ? m - 1 : m;
+            List<P2> offPts = new List<P2>();
+            for (int i = 0; i <= endIdx; i = i + 1) {
+                double tt = t0 + sweep * (double)i / (double)m;
+                P2 pt = el.PointAtParam(tt);
+                P2 nm = el.OutwardNormalAt(tt);
+                offPts.Add(new P2(pt.X + nm.X * d * sign, pt.Y + nm.Y * d * sign));
+            }
+            if (offPts.Count < 2) { return null; }
+            outp = new SplineEnt(offPts, full);
+        } else if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            List<P2> samp = sp.SamplePoints(0.0);
+            if (sp.Closed && samp.Count > 2 && samp[0].DistTo(samp[samp.Count - 1]) < 1e-6) {
+                samp.RemoveAt(samp.Count - 1);
+            }
+            int sn = samp.Count;
+            if (sn < 2) { return null; }
+            double[] nx = new double[sn];
+            double[] ny = new double[sn];
+            for (int i = 0; i < sn; i = i + 1) {
+                P2 pPrev = sp.Closed ? samp[(i - 1 + sn) % sn] : (i > 0 ? samp[i - 1] : samp[0]);
+                P2 pNext = sp.Closed ? samp[(i + 1) % sn] : (i + 1 < sn ? samp[i + 1] : samp[sn - 1]);
+                double tx = pNext.X - pPrev.X;
+                double ty = pNext.Y - pPrev.Y;
+                double tl = Math.Sqrt(tx * tx + ty * ty);
+                if (tl > 1e-12) { nx[i] = -ty / tl; ny[i] = tx / tl; }
+                else if (i > 0) { nx[i] = nx[i - 1]; ny[i] = ny[i - 1]; }
+                else { nx[i] = 0.0; ny[i] = 1.0; }
+            }
+            int bestIdx = 0;
+            double bestDist = samp[0].DistTo(side);
+            for (int i = 1; i < sn; i = i + 1) {
+                double dd = samp[i].DistTo(side);
+                if (dd < bestDist) { bestDist = dd; bestIdx = i; }
+            }
+            double sign = ((side.X - samp[bestIdx].X) * nx[bestIdx] + (side.Y - samp[bestIdx].Y) * ny[bestIdx]) >= 0.0 ? 1.0 : -1.0;
+            List<P2> dense = new List<P2>();
+            for (int i = 0; i < sn; i = i + 1) {
+                dense.Add(new P2(samp[i].X + nx[i] * d * sign, samp[i].Y + ny[i] * d * sign));
+            }
+            List<P2> fit = new List<P2>();
+            int step = dense.Count > 40 ? Math.Max(2, dense.Count / 36) : 1;
+            fit.Add(dense[0]);
+            for (int i = step; i < dense.Count - 1; i = i + step) { fit.Add(dense[i]); }
+            if (!sp.Closed && fit[fit.Count - 1].DistTo(dense[dense.Count - 1]) > 1e-9) {
+                fit.Add(dense[dense.Count - 1]);
+            }
+            if (fit.Count < 2) { return null; }
+            outp = new SplineEnt(fit, sp.Closed);
+        }
+        if (outp != null) { e.CopyStyleTo(outp); }
+        return outp;
+    }
+
+    static P2 LeftNormal(P2 a, P2 b) {
+        double len = a.DistTo(b);
+        if (len < 1e-12) { return new P2(0.0, 1.0); }
+        return new P2(-(b.Y - a.Y) / len, (b.X - a.X) / len);
+    }
+
+    static double SideSign(P2 a, P2 n, P2 side) {
+        return (side.X - a.X) * n.X + (side.Y - a.Y) * n.Y >= 0.0 ? 1.0 : -1.0;
+    }
+
+    // 多段线偏移：直线段平移、弧段改半径，相邻两段（无限直线 / 整圆）求交得到新顶点；
+    // 闭合多段线若产生退化弧或自交环，经平面布置图裁剪去除吞尾环并分裂有效区域。
+    static List<PolyEnt> OffsetPolyMulti(PolyEnt p, double d, P2 side) {
+        List<PolyEnt> res = new List<PolyEnt>();
+        int m = p.Pts.Count;
+        if (m < 2) { return res; }
+        bool closed = p.Closed && (m > 2 || (m == 2 && p.HasArcs()));
+        List<Prim> prims = Kernel.PrimsOf(p);
+        int segs = prims.Count;
+        if (segs == 0) { return res; }
+        // 用离 side 最近的一段判断 side 在行进方向的左侧还是右侧
+        int nearest = 0;
+        double nd = 1e300;
+        for (int i = 0; i < segs; i = i + 1) {
+            double dd = prims[i].DistTo(side);
+            if (dd < nd) { nd = dd; nearest = i; }
+        }
+        double s = Modify.LeftSign(prims[nearest], p.BulgeAt(nearest), side) * d;
+        List<Prim> off = new List<Prim>();
+        List<double> offBulgeSign = new List<double>();
+        int collapsedArcs = 0;
+        for (int i = 0; i < segs; i = i + 1) {
+            Prim q = prims[i];
+            double ob = p.BulgeAt(i);
+            if (!q.IsArc) {
+                P2 n = Modify.LeftNormal(q.A, q.B);
+                off.Add(Prim.Seg(q.A.Add(n.X * s, n.Y * s), q.B.Add(n.X * s, n.Y * s)));
+                offBulgeSign.Add(0.0);
+            } else {
+                // 逆时针弧左侧朝圆心，顺时针弧左侧背离圆心
+                double r = ob > 0.0 ? q.R - s : q.R + s;
+                if (r <= 1e-9) {
+                    if (!closed) { return res; }
+                    collapsedArcs = collapsedArcs + 1;
+                    continue;
+                }
+                Prim o = Prim.Arc(q.C, r, q.A0, q.Sweep);
+                o.Rev = q.Rev;
+                off.Add(o);
+                offBulgeSign.Add(ob > 0.0 ? 1.0 : -1.0);
+            }
+        }
+        int kSegs = off.Count;
+        if (kSegs == 0 || (closed && kSegs < 2)) { return res; }
+        int kVerts = closed ? kSegs : kSegs + 1;
+        List<P2> pts = new List<P2>();
+        List<P2> xs = new List<P2>();
+        for (int v = 0; v < kVerts; v = v + 1) {
+            if (!closed && v == 0) { pts.Add(off[0].Start()); continue; }
+            if (!closed && v == kVerts - 1) { pts.Add(off[kSegs - 1].End()); continue; }
+            int prev = v - 1;
+            if (prev < 0) { prev = kSegs - 1; }
+            Prim a = off[prev];
+            Prim b = off[v];
+            P2 hint = a.End();
+            xs.Clear();
+            Kernel.Intersect(Modify.Extended(a), Modify.Extended(b), true, true, xs);
+            P2 best = hint;
+            double bd = 1e300;
+            for (int k = 0; k < xs.Count; k = k + 1) {
+                double dd = xs[k].DistTo(hint);
+                if (dd < bd) { bd = dd; best = xs[k]; }
+            }
+            pts.Add(best);
+        }
+        List<double> bulges = new List<double>();
+        for (int i = 0; i < kVerts; i = i + 1) {
+            if (i >= kSegs) { bulges.Add(0.0); continue; }
+            double bSign = offBulgeSign[i];
+            if (Math.Abs(bSign) < 0.5) { bulges.Add(0.0); continue; }
+            P2 vs = pts[i];
+            P2 ve = pts[(i + 1) % kVerts];
+            P2 c = off[i].C;
+            double as0 = Geo.Deg(Math.Atan2(vs.Y - c.Y, vs.X - c.X));
+            double ae0 = Geo.Deg(Math.Atan2(ve.Y - c.Y, ve.X - c.X));
+            double sweep = bSign > 0.0 ? Geo.SweepCCW(as0, ae0) : -Geo.SweepCCW(ae0, as0);
+            bulges.Add(Math.Tan(Geo.Rad(sweep) / 4.0));
+        }
+        PolyEnt raw = PolyEnt.WithBulges(pts, bulges, closed);
+        if (!closed && collapsedArcs == 0 && p.HasVariableWidth()) {
+            for (int i = 0; i < kSegs; i = i + 1) {
+                raw.SetSegmentWidth(i, p.StartWidthAt(i), p.EndWidthAt(i));
+            }
+        } else if (p.GlobalWidth > 0.0) {
+            raw.GlobalWidth = p.GlobalWidth;
+        }
+        if (!closed) {
+            res.Add(raw);
+            return res;
+        }
+        bool wantInside = Manufacturing.ContourContains(p, side);
+        if (collapsedArcs == 0 && !Manufacturing.HasSelfIntersection(raw) && Manufacturing.IsValidSimpleOffset(raw, p, d, wantInside)) {
+            res.Add(raw);
+            return res;
+        }
+        List<PolyEnt> trimmed = Manufacturing.TrimOffsetLoops(raw, p, d, wantInside);
+        if (p.GlobalWidth > 0.0) {
+            for (int ti = 0; ti < trimmed.Count; ti = ti + 1) { trimmed[ti].GlobalWidth = p.GlobalWidth; }
+        }
+        return trimmed;
+    }
+
+    // 弧原语当作整圆、线段当作无限直线参与求交。
+    static Prim Extended(Prim q) {
+        if (!q.IsArc) { return q; }
+        return Prim.Arc(q.C, q.R, 0.0, 360.0);
+    }
+
+    // side 在原语行进方向左侧返回 +1，右侧 -1。
+    static double LeftSign(Prim q, double bulge, P2 side) {
+        if (!q.IsArc) { return Modify.SideSign(q.A, Modify.LeftNormal(q.A, q.B), side); }
+        bool inside = side.DistTo(q.C) < q.R;
+        if (bulge > 0.0) { return inside ? 1.0 : -1.0; }
+        return inside ? -1.0 : 1.0;
+    }
+
+    // ---- 圆角 / 倒角 ----
+
+    // 两条直线的交点、各自朝拾取一侧的单位方向，以及保留端点。null 表示平行。
+    static List<P2> CornerFrame(LineEnt l1, P2 p1, LineEnt l2, P2 p2) {
+        List<P2> xs = new List<P2>();
+        Kernel.Intersect(Prim.Seg(l1.A, l1.B), Prim.Seg(l2.A, l2.B), true, true, xs);
+        if (xs.Count == 0) { return null; }
+        P2 x = xs[0];
+        P2 k1 = Modify.KeptEnd(l1, x, p1);
+        P2 k2 = Modify.KeptEnd(l2, x, p2);
+        P2 u1 = Modify.Unit(x, k1);
+        P2 u2 = Modify.Unit(x, k2);
+        if (u1 == null || u2 == null) { return null; }
+        List<P2> f = new List<P2>();
+        f.Add(x); f.Add(u1); f.Add(u2); f.Add(k1); f.Add(k2);
+        return f;
+    }
+
+    // 直线上相对交点 x 与拾取点同侧的那个端点（保留端）。
+    static P2 KeptEnd(LineEnt l, P2 x, P2 pick) {
+        Prim q = Prim.Seg(l.A, l.B);
+        double tx = q.ParamOf(x);
+        double tp = q.ParamOf(pick);
+        return tp > tx ? l.B : l.A;
+    }
+
+    static P2 Unit(P2 from, P2 to) {
+        double d = from.DistTo(to);
+        if (d < 1e-12) { return null; }
+        return new P2((to.X - from.X) / d, (to.Y - from.Y) / d);
+    }
+
+    // 半径 r 的圆角（支持两直线、同多段线相邻段、直线与圆弧/圆、圆弧/圆两两相切；r=0 时修剪/延伸到交点）。
+    public static string Fillet(Document doc, Entity e1, P2 p1, Entity e2, P2 p2, double r) {
+        if (e1.Id == e2.Id && e1 is PolyEnt) {
+            return Modify.FilletPolyPair(doc, (PolyEnt)e1, p1, p2, r);
+        }
+        bool c1 = e1 is ArcEnt || e1 is CircleEnt;
+        bool c2 = e2 is ArcEnt || e2 is CircleEnt;
+        if ((e1 is LineEnt && c2) || (c1 && e2 is LineEnt)) {
+            LineEnt ln = e1 is LineEnt ? (LineEnt)e1 : (LineEnt)e2;
+            P2 lp = e1 is LineEnt ? p1 : p2;
+            Entity cv = c1 ? e1 : e2;
+            P2 cp = c1 ? p1 : p2;
+            return Modify.FilletLineCurve(doc, ln, lp, cv, cp, r);
+        }
+        if (c1 && c2 && e1.Id != e2.Id) {
+            return Modify.FilletCurvePair(doc, e1, p1, e2, p2, r);
+        }
+        if (!(e1 is LineEnt) || !(e2 is LineEnt) || e1.Id == e2.Id) { return "Select two different lines"; }
+        LineEnt l1 = (LineEnt)e1;
+        LineEnt l2 = (LineEnt)e2;
+        List<P2> f = Modify.CornerFrame(l1, p1, l2, p2);
+        if (f == null) { return "Lines are parallel"; }
+        P2 x = f[0]; P2 u1 = f[1]; P2 u2 = f[2]; P2 k1 = f[3]; P2 k2 = f[4];
+        if (r <= 1e-12) {
+            Modify.SetLine(doc, l1, k1, x);
+            Modify.SetLine(doc, l2, k2, x);
+            return "";
+        }
+        double cosT = u1.X * u2.X + u1.Y * u2.Y;
+        if (cosT > 1.0) { cosT = 1.0; }
+        if (cosT < -1.0) { cosT = -1.0; }
+        double theta = Math.Acos(cosT);
+        if (theta < 1e-9 || Math.PI - theta < 1e-9) { return "Lines are parallel"; }
+        double dist = r / Math.Tan(theta / 2.0);
+        if (dist > x.DistTo(k1) + 1e-9 || dist > x.DistTo(k2) + 1e-9) { return "Radius is too large"; }
+        P2 t1 = x.Add(u1.X * dist, u1.Y * dist);
+        P2 t2 = x.Add(u2.X * dist, u2.Y * dist);
+        double bx = u1.X + u2.X;
+        double by = u1.Y + u2.Y;
+        double bl = Math.Sqrt(bx * bx + by * by);
+        double h = r / Math.Sin(theta / 2.0);
+        P2 c = x.Add(bx / bl * h, by / bl * h);
+        Modify.SetLine(doc, l1, k1, t1);
+        Modify.SetLine(doc, l2, k2, t2);
+        double a0 = Geo.Deg(Math.Atan2(t1.Y - c.Y, t1.X - c.X));
+        double a1 = Geo.Deg(Math.Atan2(t2.Y - c.Y, t2.X - c.X));
+        if (Geo.SweepCCW(a0, a1) > 180.0) { double tmp = a0; a0 = a1; a1 = tmp; }
+        ArcEnt arc = new ArcEnt(c, r, a0, a1);
+        l1.CopyStyleTo(arc);
+        doc.Add(arc);
+        return "";
+    }
+
+    static bool TangentPointOnCircle(P2 center, double rad, P2 fc, double filletR, out P2 tPt) {
+        double dx = fc.X - center.X;
+        double dy = fc.Y - center.Y;
+        double d = Math.Sqrt(dx * dx + dy * dy);
+        if (d < 1e-12) { tPt = new P2(center.X + rad, center.Y); return false; }
+        double ux = dx / d;
+        double uy = dy / d;
+        P2 pPlus = new P2(center.X + rad * ux, center.Y + rad * uy);
+        P2 pMinus = new P2(center.X - rad * ux, center.Y - rad * uy);
+        double ePlus = Math.Abs(pPlus.DistTo(fc) - filletR);
+        double eMinus = Math.Abs(pMinus.DistTo(fc) - filletR);
+        if (ePlus <= eMinus && ePlus < 1e-3) { tPt = pPlus; return true; }
+        if (eMinus < 1e-3) { tPt = pMinus; return true; }
+        tPt = pPlus;
+        return false;
+    }
+
+    static void TrimArcForFillet(Document doc, ArcEnt a, P2 ap, double angDeg) {
+        doc.NoteModify(a);
+        if (ap.DistTo(a.StartPoint()) <= ap.DistTo(a.EndPoint())) { a.A1 = angDeg; } else { a.A0 = angDeg; }
+        a.GeometryChanged();
+    }
+
+    static string FilletLineCurve(Document doc, LineEnt l, P2 lp, Entity cv, P2 ap, double r) {
+        P2 ac = cv is ArcEnt ? ((ArcEnt)cv).C : ((CircleEnt)cv).C;
+        double ar = cv is ArcEnt ? ((ArcEnt)cv).R : ((CircleEnt)cv).R;
+        if (r <= 1e-12) {
+            List<P2> xs = new List<P2>();
+            Kernel.Intersect(Prim.Seg(l.A, l.B), Prim.Arc(ac, ar, 0.0, 360.0), true, true, xs);
+            if (xs.Count == 0) { return "No intersection"; }
+            P2 midPick0 = new P2((lp.X + ap.X) * 0.5, (lp.Y + ap.Y) * 0.5);
+            P2 x = xs.Count == 1 ? xs[0] : (midPick0.DistTo(xs[0]) <= midPick0.DistTo(xs[1]) ? xs[0] : xs[1]);
+            P2 kl = Modify.KeptEnd(l, x, lp);
+            Modify.SetLine(doc, l, kl, x);
+            if (cv is ArcEnt) {
+                double ang = Geo.NormDeg(Geo.Deg(Math.Atan2(x.Y - ac.Y, x.X - ac.X)));
+                Modify.TrimArcForFillet(doc, (ArcEnt)cv, ap, ang);
+            }
+            return "";
+        }
+        P2 n = Modify.LeftNormal(l.A, l.B);
+        double[] sides = new double[] { 1.0, -1.0 };
+        double[] radii = new double[] { ar + r, Math.Abs(ar - r) };
+        List<P2> cands = new List<P2>();
+        for (int si = 0; si < 2; si = si + 1) {
+            double sd = sides[si];
+            P2 offA = l.A.Add(n.X * r * sd, n.Y * r * sd);
+            P2 offB = l.B.Add(n.X * r * sd, n.Y * r * sd);
+            for (int ri = 0; ri < 2; ri = ri + 1) {
+                if (radii[ri] <= 1e-9) { continue; }
+                Kernel.Intersect(Prim.Seg(offA, offB), Prim.Arc(ac, radii[ri], 0.0, 360.0), true, true, cands);
+            }
+        }
+        if (cands.Count == 0) { return "Radius is too large"; }
+        Prim lPrim = Prim.Seg(l.A, l.B);
+        bool found = false;
+        P2 bestFc = cands[0];
+        P2 bestTLine = l.A;
+        P2 bestTArc = ac;
+        double bestScore = 1e300;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            P2 fc = cands[i];
+            P2 tArc;
+            if (!Modify.TangentPointOnCircle(ac, ar, fc, r, out tArc)) { continue; }
+            double tl = lPrim.ParamOf(fc);
+            P2 tLine = lPrim.PointAt(tl);
+            if (Math.Abs(tLine.DistTo(fc) - r) > 1e-3) { continue; }
+            double score = tLine.DistTo(lp) + tArc.DistTo(ap);
+            if (!found || score < bestScore) {
+                found = true; bestScore = score;
+                bestFc = fc; bestTLine = tLine; bestTArc = tArc;
+            }
+        }
+        if (!found) { return "Radius is too large"; }
+        P2 kl2 = Modify.KeptEnd(l, bestTLine, lp);
+        Modify.SetLine(doc, l, kl2, bestTLine);
+        if (cv is ArcEnt) {
+            double tang = Geo.NormDeg(Geo.Deg(Math.Atan2(bestTArc.Y - ac.Y, bestTArc.X - ac.X)));
+            Modify.TrimArcForFillet(doc, (ArcEnt)cv, ap, tang);
+        }
+        double fa0 = Geo.Deg(Math.Atan2(bestTLine.Y - bestFc.Y, bestTLine.X - bestFc.X));
+        double fa1 = Geo.Deg(Math.Atan2(bestTArc.Y - bestFc.Y, bestTArc.X - bestFc.X));
+        if (Geo.SweepCCW(fa0, fa1) > 180.0) { double tmp = fa0; fa0 = fa1; fa1 = tmp; }
+        ArcEnt farc = new ArcEnt(bestFc, r, fa0, fa1);
+        l.CopyStyleTo(farc);
+        doc.Add(farc);
+        return "";
+    }
+
+    static string FilletCurvePair(Document doc, Entity e1, P2 p1, Entity e2, P2 p2, double r) {
+        P2 c1 = e1 is ArcEnt ? ((ArcEnt)e1).C : ((CircleEnt)e1).C;
+        double r1 = e1 is ArcEnt ? ((ArcEnt)e1).R : ((CircleEnt)e1).R;
+        P2 c2 = e2 is ArcEnt ? ((ArcEnt)e2).C : ((CircleEnt)e2).C;
+        double r2 = e2 is ArcEnt ? ((ArcEnt)e2).R : ((CircleEnt)e2).R;
+        if (r <= 1e-12) {
+            List<P2> xs = new List<P2>();
+            Kernel.Intersect(Prim.Arc(c1, r1, 0.0, 360.0), Prim.Arc(c2, r2, 0.0, 360.0), true, true, xs);
+            if (xs.Count == 0) { return "No intersection"; }
+            P2 midPick0 = new P2((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5);
+            P2 x = xs.Count == 1 ? xs[0] : (midPick0.DistTo(xs[0]) <= midPick0.DistTo(xs[1]) ? xs[0] : xs[1]);
+            if (e1 is ArcEnt) {
+                Modify.TrimArcForFillet(doc, (ArcEnt)e1, p1, Geo.NormDeg(Geo.Deg(Math.Atan2(x.Y - c1.Y, x.X - c1.X))));
+            }
+            if (e2 is ArcEnt) {
+                Modify.TrimArcForFillet(doc, (ArcEnt)e2, p2, Geo.NormDeg(Geo.Deg(Math.Atan2(x.Y - c2.Y, x.X - c2.X))));
+            }
+            return "";
+        }
+        double[] rads1 = new double[] { r1 + r, Math.Abs(r1 - r) };
+        double[] rads2 = new double[] { r2 + r, Math.Abs(r2 - r) };
+        List<P2> cands = new List<P2>();
+        for (int i = 0; i < 2; i = i + 1) {
+            if (rads1[i] <= 1e-9) { continue; }
+            for (int j = 0; j < 2; j = j + 1) {
+                if (rads2[j] <= 1e-9) { continue; }
+                Kernel.Intersect(Prim.Arc(c1, rads1[i], 0.0, 360.0), Prim.Arc(c2, rads2[j], 0.0, 360.0), true, true, cands);
+            }
+        }
+        if (cands.Count == 0) { return "Radius is too large"; }
+        bool found = false;
+        P2 bestFc = cands[0];
+        P2 bestT1 = c1;
+        P2 bestT2 = c2;
+        double bestScore = 1e300;
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            P2 fc = cands[i];
+            P2 t1; P2 t2;
+            if (!Modify.TangentPointOnCircle(c1, r1, fc, r, out t1)) { continue; }
+            if (!Modify.TangentPointOnCircle(c2, r2, fc, r, out t2)) { continue; }
+            double score = t1.DistTo(p1) + t2.DistTo(p2);
+            if (!found || score < bestScore) {
+                found = true; bestScore = score;
+                bestFc = fc; bestT1 = t1; bestT2 = t2;
+            }
+        }
+        if (!found) { return "Radius is too large"; }
+        if (e1 is ArcEnt) {
+            Modify.TrimArcForFillet(doc, (ArcEnt)e1, p1, Geo.NormDeg(Geo.Deg(Math.Atan2(bestT1.Y - c1.Y, bestT1.X - c1.X))));
+        }
+        if (e2 is ArcEnt) {
+            Modify.TrimArcForFillet(doc, (ArcEnt)e2, p2, Geo.NormDeg(Geo.Deg(Math.Atan2(bestT2.Y - c2.Y, bestT2.X - c2.X))));
+        }
+        double fa0 = Geo.Deg(Math.Atan2(bestT1.Y - bestFc.Y, bestT1.X - bestFc.X));
+        double fa1 = Geo.Deg(Math.Atan2(bestT2.Y - bestFc.Y, bestT2.X - bestFc.X));
+        if (Geo.SweepCCW(fa0, fa1) > 180.0) { double tmp = fa0; fa0 = fa1; fa1 = tmp; }
+        ArcEnt farc = new ArcEnt(bestFc, r, fa0, fa1);
+        e1.CopyStyleTo(farc);
+        doc.Add(farc);
+        return "";
+    }
+
+    static int NearestSegIdx(PolyEnt p, P2 pick) {
+        List<Prim> prims = Kernel.PrimsOf(p);
+        int best = 0;
+        double bestD = 1e300;
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            double d = prims[i].DistTo(pick);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+    }
+
+    // 在多段线的第 v 顶点处做圆角或倒角（d1/d2 为沿两边退让距离，r > 0 时加圆弧凸度）。
+    static string PolyCornerEdit(Document doc, PolyEnt p, int s1, int s2, double d1, double d2, double r) {
+        int m = p.Pts.Count;
+        int segs = p.Closed && m > 2 ? m : m - 1;
+        if (segs < 2 || s1 == s2) { return "Select two adjacent segments"; }
+        if (Math.Abs(p.BulgeAt(s1)) > 1e-12 || Math.Abs(p.BulgeAt(s2)) > 1e-12) { return "Cannot fillet arc segments in polyline"; }
+        // 找到共享顶点 v，以及先后段索引
+        int first = -1; int second = -1;
+        if ((s1 + 1) % segs == s2 && (p.Closed || s1 + 1 == s2)) { first = s1; second = s2; }
+        else if ((s2 + 1) % segs == s1 && (p.Closed || s2 + 1 == s1)) { first = s2; second = s1; double tmp = d1; d1 = d2; d2 = tmp; }
+        else { return "Select two adjacent segments"; }
+        int v = (first + 1) % m;
+        int prev = first;
+        int next = (v + 1) % m;
+        P2 pv = p.Pts[v];
+        P2 pa = p.Pts[prev];
+        P2 pb = p.Pts[next];
+        P2 u1 = Modify.Unit(pv, pa);
+        P2 u2 = Modify.Unit(pv, pb);
+        if (u1 == null || u2 == null) { return "Lines are parallel"; }
+        double dd1 = d1;
+        double dd2 = d2;
+        if (r > 1e-12) {
+            double cosT = u1.X * u2.X + u1.Y * u2.Y;
+            if (cosT > 1.0) { cosT = 1.0; }
+            if (cosT < -1.0) { cosT = -1.0; }
+            double theta = Math.Acos(cosT);
+            if (theta < 1e-9 || Math.PI - theta < 1e-9) { return "Lines are parallel"; }
+            dd1 = r / Math.Tan(theta / 2.0);
+            dd2 = dd1;
+        }
+        if (dd1 > pv.DistTo(pa) - 1e-9 || dd2 > pv.DistTo(pb) - 1e-9) {
+            return r > 1e-12 ? "Radius is too large" : "Chamfer distance is too large";
+        }
+        P2 t1 = pv.Add(u1.X * dd1, u1.Y * dd1);
+        P2 t2 = pv.Add(u2.X * dd2, u2.Y * dd2);
+        double bulge = 0.0;
+        if (r > 1e-12) {
+            double cosT = u1.X * u2.X + u1.Y * u2.Y;
+            if (cosT > 1.0) { cosT = 1.0; }
+            if (cosT < -1.0) { cosT = -1.0; }
+            double theta = Math.Acos(cosT);
+            double sweep = Math.PI - theta;
+            double cross = u1.X * u2.Y - u1.Y * u2.X;
+            // u1 指向 prev，u2 指向 next；切线方向从 t1->pv 到 pv->t2 的转角与 (-u1) x u2 同号
+            double turn = (-u1.X) * u2.Y - (-u1.Y) * u2.X;
+            double bAbs = Math.Tan(sweep / 4.0);
+            bulge = turn >= 0.0 ? bAbs : -bAbs;
+        }
+        if (doc != null) { doc.NoteModify(p); }
+        bool hasVarW = p.HasVariableWidth();
+        if (hasVarW) {
+            double len1 = pa.DistTo(pv);
+            double len2 = pv.DistTo(pb);
+            double t1Frac = len1 > 1e-12 ? Math.Max(0.0, 1.0 - dd1 / len1) : 1.0;
+            double t2Frac = len2 > 1e-12 ? Math.Min(1.0, dd2 / len2) : 0.0;
+            double w1s = p.StartWidthAt(first);
+            double w1e = p.EndWidthAt(first);
+            double w2s = p.StartWidthAt(second);
+            double w2e = p.EndWidthAt(second);
+            double wCut1 = w1s + (w1e - w1s) * t1Frac;
+            double wCut2 = w2s + (w2e - w2s) * t2Frac;
+            while (p.StartWidths.Count < m) { p.StartWidths.Add(p.StartWidthAt(p.StartWidths.Count)); }
+            while (p.EndWidths.Count < m) { p.EndWidths.Add(p.EndWidthAt(p.EndWidths.Count)); }
+            p.EndWidths[first] = wCut1;
+            p.StartWidths[v] = wCut1;
+            p.EndWidths[v] = wCut2;
+            p.StartWidths.Insert(v + 1, wCut2);
+            p.EndWidths.Insert(v + 1, w2e);
+        }
+        while (p.Bulges.Count < m) { p.Bulges.Add(0.0); }
+        p.Pts[v] = t1;
+        p.Bulges[v] = bulge;
+        p.Pts.Insert(v + 1, t2);
+        p.Bulges.Insert(v + 1, 0.0);
+        p.GeometryChanged();
+        return "";
+    }
+
+    static string FilletPolyPair(Document doc, PolyEnt p, P2 p1, P2 p2, double r) {
+        int s1 = Modify.NearestSegIdx(p, p1);
+        int s2 = Modify.NearestSegIdx(p, p2);
+        if (r <= 1e-12) {
+            // R=0 时若两直线段中间正好隔着 1 段圆角/倒角过渡段，求交并移除过渡段复原尖角
+            int m = p.Pts.Count;
+            int segs = p.Closed && m > 2 ? m : m - 1;
+            if (segs < 3 || s1 == s2 || Math.Abs(p.BulgeAt(s1)) > 1e-12 || Math.Abs(p.BulgeAt(s2)) > 1e-12) { return ""; }
+            int first = -1; int mid = -1; int second = -1;
+            if ((s1 + 2) % segs == s2 && (p.Closed || s1 + 2 == s2)) { first = s1; mid = (s1 + 1) % segs; second = s2; }
+            else if ((s2 + 2) % segs == s1 && (p.Closed || s2 + 2 == s1)) { first = s2; mid = (s2 + 1) % segs; second = s1; }
+            else { return ""; }
+            P2 a0 = p.Pts[first]; P2 a1 = p.Pts[(first + 1) % m];
+            P2 b0 = p.Pts[second]; P2 b1 = p.Pts[(second + 1) % m];
+            List<P2> xs = new List<P2>();
+            Kernel.Intersect(Prim.Seg(a0, a1), Prim.Seg(b0, b1), true, true, xs);
+            if (xs.Count == 0) { return "Lines are parallel"; }
+            int vKeep = (first + 1) % m;
+            int vDrop = second;
+            if (doc != null) { doc.NoteModify(p); }
+            while (p.Bulges.Count < m) { p.Bulges.Add(0.0); }
+            p.Pts[vKeep] = xs[0].Copy();
+            p.Bulges[mid] = p.BulgeAt(second);
+            if (p.HasVariableWidth()) {
+                while (p.StartWidths.Count < m) { p.StartWidths.Add(p.StartWidthAt(p.StartWidths.Count)); }
+                while (p.EndWidths.Count < m) { p.EndWidths.Add(p.EndWidthAt(p.EndWidths.Count)); }
+                p.StartWidths[mid] = p.StartWidthAt(second);
+                p.EndWidths[mid] = p.EndWidthAt(second);
+                p.StartWidths.RemoveAt(vDrop);
+                p.EndWidths.RemoveAt(vDrop);
+            }
+            p.Pts.RemoveAt(vDrop);
+            p.Bulges.RemoveAt(vDrop);
+            p.GeometryChanged();
+            return "";
+        }
+        return Modify.PolyCornerEdit(doc, p, s1, s2, r, r, r);
+    }
+
+    // 对整条多段线所有直线拐角一次性圆角。返回圆角顶点数。
+    public static int FilletPoly(Document doc, PolyEnt p, double r) {
+        if (r <= 1e-12 || p.Pts.Count < 3) { return 0; }
+        int done = 0;
+        int i = 0;
+        int guard = 0;
+        while (guard < 5000) {
+            guard = guard + 1;
+            int m = p.Pts.Count;
+            int segs = p.Closed && m > 2 ? m : m - 1;
+            if (i >= (p.Closed ? segs : segs - 1)) { break; }
+            int s2 = (i + 1) % segs;
+            if (Math.Abs(p.BulgeAt(i)) < 1e-12 && Math.Abs(p.BulgeAt(s2)) < 1e-12) {
+                if (Modify.PolyCornerEdit(done == 0 ? doc : null, p, i, s2, r, r, r) == "") {
+                    done = done + 1;
+                    i = i + 2;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        return done;
+    }
+
+    // 对整条多段线所有直线拐角一次性倒角（距离 d1、d2）。返回倒角顶点数。
+    public static int ChamferPoly(Document doc, PolyEnt p, double d1, double d2) {
+        if ((d1 <= 1e-12 && d2 <= 1e-12) || d1 < 0.0 || d2 < 0.0 || p.Pts.Count < 3) { return 0; }
+        int done = 0;
+        int i = 0;
+        int guard = 0;
+        while (guard < 5000) {
+            guard = guard + 1;
+            int m = p.Pts.Count;
+            int segs = p.Closed && m > 2 ? m : m - 1;
+            if (i >= (p.Closed ? segs : segs - 1)) { break; }
+            int s2 = (i + 1) % segs;
+            if (Math.Abs(p.BulgeAt(i)) < 1e-12 && Math.Abs(p.BulgeAt(s2)) < 1e-12) {
+                if (Modify.PolyCornerEdit(done == 0 ? doc : null, p, i, s2, d1, d2, 0.0) == "") {
+                    done = done + 1;
+                    i = i + 2;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        return done;
+    }
+
+    // 距离 d1、d2 的倒角（支持两直线或同多段线相邻段）。
+    public static string Chamfer(Document doc, Entity e1, P2 p1, Entity e2, P2 p2, double d1, double d2) {
+        if (e1.Id == e2.Id && e1 is PolyEnt) {
+            PolyEnt pe = (PolyEnt)e1;
+            int s1 = Modify.NearestSegIdx(pe, p1);
+            int s2 = Modify.NearestSegIdx(pe, p2);
+            return Modify.PolyCornerEdit(doc, pe, s1, s2, d1, d2, 0.0);
+        }
+        if (!(e1 is LineEnt) || !(e2 is LineEnt) || e1.Id == e2.Id) { return "Select two different lines"; }
+        LineEnt l1 = (LineEnt)e1;
+        LineEnt l2 = (LineEnt)e2;
+        List<P2> f = Modify.CornerFrame(l1, p1, l2, p2);
+        if (f == null) { return "Lines are parallel"; }
+        P2 x = f[0]; P2 u1 = f[1]; P2 u2 = f[2]; P2 k1 = f[3]; P2 k2 = f[4];
+        if (d1 > x.DistTo(k1) + 1e-9 || d2 > x.DistTo(k2) + 1e-9) { return "Chamfer distance is too large"; }
+        P2 t1 = x.Add(u1.X * d1, u1.Y * d1);
+        P2 t2 = x.Add(u2.X * d2, u2.Y * d2);
+        Modify.SetLine(doc, l1, k1, t1);
+        Modify.SetLine(doc, l2, k2, t2);
+        if (t1.DistTo(t2) > 1e-9) {
+            LineEnt c = new LineEnt(t1, t2);
+            l1.CopyStyleTo(c);
+            doc.Add(c);
+        }
+        return "";
+    }
+
+    // 保留端 kept 不动，另一端移到 p；保持直线原来的方向。
+    static void SetLine(Document doc, LineEnt l, P2 kept, P2 p) {
+        doc.NoteModify(l);
+        if (kept.Same(l.B)) { l.A = p.Copy(); } else { l.B = p.Copy(); }
+        l.GeometryChanged();
+    }
+
+    // ---- 拉伸 / 合并 / 拉长 / 多段线编辑 ----
+
+    // 把图元按交叉窗 crossing 进行顶点级拉伸；返回变形后的副本，若完全不受影响返回 null。
+    public static Entity StretchClone(Entity e, BBox crossing, Xform delta) {
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            bool aIn = crossing.Contains(l.A.X, l.A.Y);
+            bool bIn = crossing.Contains(l.B.X, l.B.Y);
+            if (!aIn && !bIn) { return null; }
+            LineEnt outL = (LineEnt)l.Clone();
+            if (aIn) { outL.A = delta.Apply(outL.A); }
+            if (bIn) { outL.B = delta.Apply(outL.B); }
+            outL.GeometryChanged();
+            return outL;
+        }
+        if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            bool any = false;
+            for (int i = 0; i < p.Pts.Count; i = i + 1) {
+                if (crossing.Contains(p.Pts[i].X, p.Pts[i].Y)) { any = true; break; }
+            }
+            if (!any) { return null; }
+            PolyEnt outP = (PolyEnt)p.Clone();
+            for (int i = 0; i < outP.Pts.Count; i = i + 1) {
+                if (crossing.Contains(outP.Pts[i].X, outP.Pts[i].Y)) { outP.Pts[i] = delta.Apply(outP.Pts[i]); }
+            }
+            outP.GeometryChanged();
+            return outP;
+        }
+        if (e is DimEnt) {
+            DimEnt d = (DimEnt)e;
+            bool aIn = crossing.Contains(d.A.X, d.A.Y);
+            bool bIn = crossing.Contains(d.B.X, d.B.Y);
+            bool lIn = crossing.Contains(d.Loc.X, d.Loc.Y);
+            bool tIn = d.HasTextPos && d.TextPos != null && crossing.Contains(d.TextPos.X, d.TextPos.Y);
+            if (!aIn && !bIn && !lIn && !tIn) { return null; }
+            DimEnt outD = (DimEnt)d.Clone();
+            if (aIn) { outD.A = delta.Apply(outD.A); }
+            if (bIn) { outD.B = delta.Apply(outD.B); }
+            if (lIn) { outD.Loc = delta.Apply(outD.Loc); }
+            if (tIn) { outD.TextPos = delta.Apply(outD.TextPos); }
+            outD.GeometryChanged();
+            return outD;
+        }
+        if (e is OrdinateDim) {
+            OrdinateDim od = (OrdinateDim)e;
+            bool pIn = crossing.Contains(od.P.X, od.P.Y);
+            bool lIn = crossing.Contains(od.Loc.X, od.Loc.Y);
+            bool tIn = od.HasTextPos && od.TextPos != null && crossing.Contains(od.TextPos.X, od.TextPos.Y);
+            if (!pIn && !lIn && !tIn) { return null; }
+            OrdinateDim outO = (OrdinateDim)od.Clone();
+            if (pIn) { outO.P = delta.Apply(outO.P); }
+            if (lIn) { outO.Loc = delta.Apply(outO.Loc); }
+            if (tIn) { outO.TextPos = delta.Apply(outO.TextPos); }
+            outO.GeometryChanged();
+            return outO;
+        }
+        if (e is AngularDim) {
+            AngularDim ad = (AngularDim)e;
+            bool vIn = crossing.Contains(ad.V.X, ad.V.Y);
+            bool p1In = crossing.Contains(ad.P1.X, ad.P1.Y);
+            bool p2In = crossing.Contains(ad.P2p.X, ad.P2p.Y);
+            bool lIn = crossing.Contains(ad.Loc.X, ad.Loc.Y);
+            bool tIn = ad.HasTextPos && ad.TextPos != null && crossing.Contains(ad.TextPos.X, ad.TextPos.Y);
+            if (!vIn && !p1In && !p2In && !lIn && !tIn) { return null; }
+            AngularDim outA = (AngularDim)ad.Clone();
+            if (vIn) { outA.V = delta.Apply(outA.V); }
+            if (p1In) { outA.P1 = delta.Apply(outA.P1); }
+            if (p2In) { outA.P2p = delta.Apply(outA.P2p); }
+            if (lIn) { outA.Loc = delta.Apply(outA.Loc); }
+            if (tIn) { outA.TextPos = delta.Apply(outA.TextPos); }
+            outA.GeometryChanged();
+            return outA;
+        }
+        if (e is RadialDim) {
+            RadialDim rd = (RadialDim)e;
+            P2 tip = rd.Tip();
+            bool cIn = crossing.Contains(rd.C.X, rd.C.Y);
+            bool tipIn = crossing.Contains(tip.X, tip.Y);
+            bool tIn = rd.HasTextPos && rd.TextPos != null && crossing.Contains(rd.TextPos.X, rd.TextPos.Y);
+            if (!cIn && !tipIn && !tIn) { return null; }
+            RadialDim outR = (RadialDim)rd.Clone();
+            if (cIn) {
+                outR.C = delta.Apply(outR.C);
+                if (outR.HasTextPos && outR.TextPos != null && (tIn || tipIn)) { outR.TextPos = delta.Apply(outR.TextPos); }
+            } else if (tipIn) {
+                P2 ntip = delta.Apply(tip);
+                double nr = outR.C.DistTo(ntip);
+                if (nr > 1e-6) {
+                    outR.R = nr;
+                    outR.Ang = Geo.NormDeg(Geo.Deg(Math.Atan2(ntip.Y - outR.C.Y, ntip.X - outR.C.X)));
+                }
+                if (tIn) { outR.TextPos = delta.Apply(outR.TextPos); }
+            } else if (tIn) {
+                outR.TextPos = delta.Apply(outR.TextPos);
+            }
+            outR.GeometryChanged();
+            return outR;
+        }
+        if (e is ArcLenDim) {
+            ArcLenDim al = (ArcLenDim)e;
+            bool cIn = crossing.Contains(al.C.X, al.C.Y);
+            bool lIn = crossing.Contains(al.Loc.X, al.Loc.Y);
+            bool tIn = al.HasTextPos && al.TextPos != null && crossing.Contains(al.TextPos.X, al.TextPos.Y);
+            if (!cIn && !lIn && !tIn) { return null; }
+            ArcLenDim outAl = (ArcLenDim)al.Clone();
+            if (cIn) { outAl.C = delta.Apply(outAl.C); }
+            if (cIn || lIn) { outAl.Loc = delta.Apply(outAl.Loc); }
+            if (tIn) { outAl.TextPos = delta.Apply(outAl.TextPos); }
+            outAl.GeometryChanged();
+            return outAl;
+        }
+        if (e is HatchEnt) {
+            HatchEnt h = (HatchEnt)e;
+            bool any = false;
+            for (int li = 0; li < h.Loops.Count && !any; li = li + 1) {
+                List<P2> lp = h.Loops[li];
+                for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                    if (crossing.Contains(lp[pi].X, lp[pi].Y)) { any = true; break; }
+                }
+            }
+            if (!any) { return null; }
+            HatchEnt outH = (HatchEnt)h.Clone();
+            for (int li = 0; li < outH.Loops.Count; li = li + 1) {
+                List<P2> lp = outH.Loops[li];
+                for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                    if (crossing.Contains(lp[pi].X, lp[pi].Y)) { lp[pi] = delta.Apply(lp[pi]); }
+                }
+            }
+            outH.GeometryChanged();
+            return outH;
+        }
+        if (e is LeaderEnt) {
+            LeaderEnt ld = (LeaderEnt)e;
+            bool any = false;
+            for (int pi = 0; pi < ld.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(ld.Pts[pi].X, ld.Pts[pi].Y)) { any = true; break; }
+            }
+            for (int bi = 0; bi < ld.ExtraBranches.Count && !any; bi = bi + 1) {
+                List<P2> br = ld.ExtraBranches[bi];
+                for (int pi = 0; pi < br.Count; pi = pi + 1) {
+                    if (crossing.Contains(br[pi].X, br[pi].Y)) { any = true; break; }
+                }
+            }
+            if (!any) { return null; }
+            LeaderEnt outLd = (LeaderEnt)ld.Clone();
+            for (int pi = 0; pi < outLd.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(outLd.Pts[pi].X, outLd.Pts[pi].Y)) { outLd.Pts[pi] = delta.Apply(outLd.Pts[pi]); }
+            }
+            for (int bi = 0; bi < outLd.ExtraBranches.Count; bi = bi + 1) {
+                List<P2> br = outLd.ExtraBranches[bi];
+                for (int pi = 0; pi < br.Count; pi = pi + 1) {
+                    if (crossing.Contains(br[pi].X, br[pi].Y)) { br[pi] = delta.Apply(br[pi]); }
+                }
+            }
+            outLd.GeometryChanged();
+            return outLd;
+        }
+        if (e is SplineEnt) {
+            SplineEnt sp = (SplineEnt)e;
+            bool any = false;
+            for (int pi = 0; pi < sp.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(sp.Pts[pi].X, sp.Pts[pi].Y)) { any = true; break; }
+            }
+            if (!any) { return null; }
+            SplineEnt outSp = (SplineEnt)sp.Clone();
+            for (int pi = 0; pi < outSp.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(outSp.Pts[pi].X, outSp.Pts[pi].Y)) { outSp.Pts[pi] = delta.Apply(outSp.Pts[pi]); }
+            }
+            outSp.GeometryChanged();
+            return outSp;
+        }
+        if (e is WipeoutEnt) {
+            WipeoutEnt wo = (WipeoutEnt)e;
+            bool any = false;
+            for (int pi = 0; pi < wo.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(wo.Pts[pi].X, wo.Pts[pi].Y)) { any = true; break; }
+            }
+            if (!any) { return null; }
+            WipeoutEnt outWo = (WipeoutEnt)wo.Clone();
+            for (int pi = 0; pi < outWo.Pts.Count; pi = pi + 1) {
+                if (crossing.Contains(outWo.Pts[pi].X, outWo.Pts[pi].Y)) { outWo.Pts[pi] = delta.Apply(outWo.Pts[pi]); }
+            }
+            outWo.GeometryChanged();
+            return outWo;
+        }
+        if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            P2 s = a.StartPoint();
+            P2 en = a.EndPoint();
+            bool cIn = crossing.Contains(a.C.X, a.C.Y);
+            bool sIn = crossing.Contains(s.X, s.Y);
+            bool eIn = crossing.Contains(en.X, en.Y);
+            if (!cIn && !sIn && !eIn) { return null; }
+            if (cIn || (sIn && eIn)) {
+                Entity outA = a.Clone();
+                outA.Transform(delta);
+                return outA;
+            }
+            // 仅一个端点落在框内：保持圆上一点重新三点构弧
+            P2 mid = Prim.Arc(a.C, a.R, a.A0, a.Sweep()).PointAt(0.5);
+            ArcEnt moved = ArcEnt.ThreePoint(sIn ? delta.Apply(s) : s, mid, eIn ? delta.Apply(en) : en);
+            if (moved != null) { a.CopyStyleTo(moved); return moved; }
+            return null;
+        }
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            if (!crossing.Contains(c.C.X, c.C.Y)) { return null; }
+            Entity outC = c.Clone();
+            outC.Transform(delta);
+            return outC;
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (!crossing.Contains(el.C.X, el.C.Y)) { return null; }
+            Entity outEl = el.Clone();
+            outEl.Transform(delta);
+            return outEl;
+        }
+        if (e is TextEnt) {
+            TextEnt te = (TextEnt)e;
+            if (!crossing.Contains(te.P.X, te.P.Y)) { return null; }
+            Entity outT = te.Clone();
+            outT.Transform(delta);
+            return outT;
+        }
+        if (e is MTextEnt) {
+            MTextEnt mt = (MTextEnt)e;
+            if (!crossing.Contains(mt.P.X, mt.P.Y)) { return null; }
+            Entity outM = mt.Clone();
+            outM.Transform(delta);
+            return outM;
+        }
+        if (e is InsertEnt) {
+            InsertEnt ins = (InsertEnt)e;
+            if (!crossing.Contains(ins.P.X, ins.P.Y)) { return null; }
+            Entity outI = ins.Clone();
+            outI.Transform(delta);
+            return outI;
+        }
+        if (e is XlineEnt) {
+            XlineEnt xl = (XlineEnt)e;
+            if (!crossing.Contains(xl.P.X, xl.P.Y)) { return null; }
+            Entity outX = xl.Clone();
+            outX.Transform(delta);
+            return outX;
+        }
+        if (e.Bounds().InsideOf(crossing)) {
+            Entity outE = e.Clone();
+            outE.Transform(delta);
+            return outE;
+        }
+        return null;
+    }
+
+    public static int Stretch(Document doc, List<Entity> sel, BBox crossing, Xform delta) {
+        int n = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            Entity next = Modify.StretchClone(e, crossing, delta);
+            if (next == null) { continue; }
+            if (e.Kind() == next.Kind()) {
+                doc.NoteModify(e);
+                if (e is LineEnt) {
+                    LineEnt l = (LineEnt)e; LineEnt nl = (LineEnt)next;
+                    l.A = nl.A; l.B = nl.B; l.GeometryChanged();
+                } else if (e is PolyEnt) {
+                    PolyEnt p = (PolyEnt)e; PolyEnt np = (PolyEnt)next;
+                    p.Pts = np.Pts; p.Bulges = np.Bulges; p.GeometryChanged();
+                } else if (e is DimEnt) {
+                    DimEnt d = (DimEnt)e; DimEnt nd = (DimEnt)next;
+                    d.A = nd.A; d.B = nd.B; d.Loc = nd.Loc; d.TextPos = nd.TextPos; d.GeometryChanged();
+                } else if (e is OrdinateDim) {
+                    OrdinateDim od = (OrdinateDim)e; OrdinateDim no = (OrdinateDim)next;
+                    od.P = no.P; od.Loc = no.Loc; od.TextPos = no.TextPos; od.GeometryChanged();
+                } else if (e is AngularDim) {
+                    AngularDim ad = (AngularDim)e; AngularDim na = (AngularDim)next;
+                    ad.V = na.V; ad.P1 = na.P1; ad.P2p = na.P2p; ad.Loc = na.Loc; ad.TextPos = na.TextPos; ad.GeometryChanged();
+                } else if (e is RadialDim) {
+                    RadialDim rd = (RadialDim)e; RadialDim nr = (RadialDim)next;
+                    rd.C = nr.C; rd.R = nr.R; rd.Ang = nr.Ang; rd.TextPos = nr.TextPos; rd.GeometryChanged();
+                } else if (e is ArcLenDim) {
+                    ArcLenDim al = (ArcLenDim)e; ArcLenDim nal = (ArcLenDim)next;
+                    al.C = nal.C; al.Loc = nal.Loc; al.TextPos = nal.TextPos; al.GeometryChanged();
+                } else if (e is HatchEnt) {
+                    HatchEnt h = (HatchEnt)e; HatchEnt nh = (HatchEnt)next;
+                    h.Loops = nh.Loops; h.GeometryChanged();
+                } else if (e is LeaderEnt) {
+                    LeaderEnt ld = (LeaderEnt)e; LeaderEnt nld = (LeaderEnt)next;
+                    ld.Pts = nld.Pts; ld.ExtraBranches = nld.ExtraBranches; ld.GeometryChanged();
+                } else if (e is SplineEnt) {
+                    SplineEnt sp = (SplineEnt)e; SplineEnt nsp = (SplineEnt)next;
+                    sp.Pts = nsp.Pts; sp.GeometryChanged();
+                } else if (e is WipeoutEnt) {
+                    WipeoutEnt wo = (WipeoutEnt)e; WipeoutEnt nwo = (WipeoutEnt)next;
+                    wo.Pts = nwo.Pts; wo.GeometryChanged();
+                } else if (e is ArcEnt) {
+                    ArcEnt a = (ArcEnt)e; ArcEnt na = (ArcEnt)next;
+                    a.C = na.C; a.R = na.R; a.A0 = na.A0; a.A1 = na.A1; a.GeometryChanged();
+                } else {
+                    e.Transform(delta);
+                }
+            } else {
+                List<Entity> one = new List<Entity>();
+                one.Add(next);
+                Modify.ReplaceWith(doc, e, one);
+            }
+            n = n + 1;
+        }
+        return n;
+    }
+
+    static long JoinCellKey(long cx, long cy) {
+        return ((cx & 0xFFFFFFFFL) << 32) | (cy & 0xFFFFFFFFL);
+    }
+
+    static void JoinEndpointOf(Entity e, out P2 s, out P2 t) {
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            s = l.A; t = l.B;
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            s = a.StartPoint(); t = a.EndPoint();
+        } else {
+            PolyEnt p = (PolyEnt)e;
+            s = p.Pts[0]; t = p.Pts[p.Pts.Count - 1];
+        }
+    }
+
+    static void JoinAddBucket(Dictionary<long, List<int>> grid, P2 pt, int idx, double invCell) {
+        long cx = (long)Math.Floor(pt.X * invCell);
+        long cy = (long)Math.Floor(pt.Y * invCell);
+        long k = Modify.JoinCellKey(cx, cy);
+        if (!grid.ContainsKey(k)) { grid.Add(k, new List<int>()); }
+        grid[k].Add(idx);
+    }
+
+    static int JoinFindMatch(Dictionary<long, List<int>> grid, P2 target, bool[] used,
+                             List<P2> starts, List<P2> ends, double invCell, out int matchEnd) {
+        long cx = (long)Math.Floor(target.X * invCell);
+        long cy = (long)Math.Floor(target.Y * invCell);
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                long k = Modify.JoinCellKey(cx + (long)dx, cy + (long)dy);
+                if (!grid.ContainsKey(k)) { continue; }
+                List<int> bucket = grid[k];
+                for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                    int j = bucket[bi];
+                    if (used[j]) { continue; }
+                    if (starts[j].DistTo(target) < 1e-6) { matchEnd = 0; return j; }
+                    if (ends[j].DistTo(target) < 1e-6) { matchEnd = 1; return j; }
+                }
+            }
+        }
+        matchEnd = -1;
+        return -1;
+    }
+
+    // 合并同椭圆接续/重叠椭圆弧（满 2π 自动闭合为整椭圆）。
+    static int MergeEllipticalArcs(Document doc, List<Entity> sel) {
+        List<EllipseEnt> cands = new List<EllipseEnt>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)sel[i];
+                if (!el.IsFull() && el.MajorLen() > 1e-9 && el.MinorLen() > 1e-9) { cands.Add(el); }
+            }
+        }
+        int n = cands.Count;
+        if (n < 2) { return 0; }
+        bool[] used = new bool[n];
+        int groups = 0;
+        double twopi = 2.0 * Math.PI;
+        double angTol = 1e-3;
+        for (int i = 0; i < n; i = i + 1) {
+            if (used[i]) { continue; }
+            EllipseEnt baseE = cands[i];
+            List<int> grp = new List<int>();
+            List<bool> flipped = new List<bool>();
+            grp.Add(i);
+            flipped.Add(false);
+            for (int j = i + 1; j < n; j = j + 1) {
+                if (used[j]) { continue; }
+                EllipseEnt o = cands[j];
+                if (o.C.DistTo(baseE.C) > 1e-5 || Math.Abs(o.Ratio - baseE.Ratio) > 1e-4) { continue; }
+                if (o.Major.DistTo(baseE.Major) <= 1e-5) {
+                    grp.Add(j); flipped.Add(false);
+                } else if (o.Major.DistTo(new P2(-baseE.Major.X, -baseE.Major.Y)) <= 1e-5) {
+                    grp.Add(j); flipped.Add(true);
+                }
+            }
+            if (grp.Count < 2) { continue; }
+            List<double> s0 = new List<double>();
+            List<double> s1 = new List<double>();
+            for (int g = 0; g < grp.Count; g = g + 1) {
+                EllipseEnt ge = cands[grp[g]];
+                double t0 = ge.StartParam + (flipped[g] ? Math.PI : 0.0);
+                double sw = ge.EndParam <= ge.StartParam ? ge.EndParam + twopi - ge.StartParam : ge.EndParam - ge.StartParam;
+                while (t0 < 0.0) { t0 = t0 + twopi; }
+                while (t0 >= twopi) { t0 = t0 - twopi; }
+                if (t0 + sw > twopi + 1e-9) {
+                    s0.Add(t0); s1.Add(twopi);
+                    s0.Add(0.0); s1.Add(t0 + sw - twopi);
+                } else {
+                    s0.Add(t0); s1.Add(t0 + sw);
+                }
+            }
+            // 按起始参数排序
+            for (int a = 1; a < s0.Count; a = a + 1) {
+                double k0 = s0[a]; double k1 = s1[a];
+                int b = a - 1;
+                while (b >= 0 && s0[b] > k0) {
+                    s0[b + 1] = s0[b]; s1[b + 1] = s1[b];
+                    b = b - 1;
+                }
+                s0[b + 1] = k0; s1[b + 1] = k1;
+            }
+            List<double> m0 = new List<double>();
+            List<double> m1 = new List<double>();
+            double c0 = s0[0]; double c1 = s1[0];
+            for (int g = 1; g < s0.Count; g = g + 1) {
+                if (s0[g] <= c1 + angTol) {
+                    if (s1[g] > c1) { c1 = s1[g]; }
+                } else {
+                    m0.Add(c0); m1.Add(c1);
+                    c0 = s0[g]; c1 = s1[g];
+                }
+            }
+            m0.Add(c0); m1.Add(c1);
+            if (m0.Count > 1 && m0[0] <= angTol && m1[m1.Count - 1] >= twopi - angTol) {
+                double wrappedStart = m0[m0.Count - 1];
+                double wrappedEnd = m1[0] + twopi;
+                m0[0] = wrappedStart;
+                m1[0] = wrappedEnd;
+                m0.RemoveAt(m0.Count - 1);
+                m1.RemoveAt(m1.Count - 1);
+            }
+            bool full = m0.Count == 1 && (m1[0] - m0[0]) >= twopi - angTol;
+            if (!full && m0.Count >= grp.Count) { continue; }
+            for (int g = 0; g < grp.Count; g = g + 1) {
+                used[grp[g]] = true;
+                doc.Remove(cands[grp[g]]);
+            }
+            if (full) {
+                EllipseEnt fe = EllipseEnt.Full(baseE.C, baseE.Major, baseE.Ratio);
+                baseE.CopyStyleTo(fe);
+                doc.Add(fe);
+            } else {
+                for (int g = 0; g < m0.Count; g = g + 1) {
+                    EllipseEnt ne = new EllipseEnt(baseE.C, baseE.Major, baseE.Ratio, m0[g], m1[g]);
+                    baseE.CopyStyleTo(ne);
+                    doc.Add(ne);
+                }
+            }
+            groups = groups + 1;
+        }
+        return groups;
+    }
+
+    // 合并相邻的直线、圆弧、椭圆弧与多段线。返回合并后的新图元数量（0 表示无可合并）。
+    public static int Join(Document doc, List<Entity> sel) {
+        int groups = Modify.MergeEllipticalArcs(doc, sel);
+        List<Entity> cands = new List<Entity>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            if (e is LineEnt || e is ArcEnt || (e is PolyEnt && !((PolyEnt)e).Closed)) { cands.Add(e); }
+        }
+        int n = cands.Count;
+        if (n < 2) { return groups; }
+        bool[] used = new bool[n];
+        List<P2> starts = new List<P2>();
+        List<P2> ends = new List<P2>();
+        double invCell = 10000.0; // 1e-4 网格桶，3x3 邻格探测覆盖 1e-6 焊接容差
+        Dictionary<long, List<int>> ptGrid = new Dictionary<long, List<int>>();
+        Dictionary<long, List<int>> arcGrid = new Dictionary<long, List<int>>();
+        for (int i = 0; i < n; i = i + 1) {
+            P2 s = null; P2 t = null;
+            Modify.JoinEndpointOf(cands[i], out s, out t);
+            starts.Add(s);
+            ends.Add(t);
+            Modify.JoinAddBucket(ptGrid, s, i, invCell);
+            Modify.JoinAddBucket(ptGrid, t, i, invCell);
+            if (cands[i] is ArcEnt) {
+                Modify.JoinAddBucket(arcGrid, ((ArcEnt)cands[i]).C, i, invCell);
+            }
+        }
+        List<P2> ap = new List<P2>();
+        List<double> ab = new List<double>();
+        List<double> asw = new List<double>();
+        List<double> aew = new List<double>();
+        for (int i = 0; i < n; i = i + 1) {
+            if (used[i]) { continue; }
+            // 先尝试同圆共弧合并（按圆心空间哈希桶 O(1) 收集同心候选）
+            if (cands[i] is ArcEnt) {
+                ArcEnt baseA = (ArcEnt)cands[i];
+                List<int> arcIdx = new List<int>();
+                arcIdx.Add(i);
+                long acx = (long)Math.Floor(baseA.C.X * invCell);
+                long acy = (long)Math.Floor(baseA.C.Y * invCell);
+                for (int dx = -1; dx <= 1; dx = dx + 1) {
+                    for (int dy = -1; dy <= 1; dy = dy + 1) {
+                        long ak = Modify.JoinCellKey(acx + (long)dx, acy + (long)dy);
+                        if (!arcGrid.ContainsKey(ak)) { continue; }
+                        List<int> abk = arcGrid[ak];
+                        for (int bi = 0; bi < abk.Count; bi = bi + 1) {
+                            int j = abk[bi];
+                            if (j <= i || used[j]) { continue; }
+                            ArcEnt o = (ArcEnt)cands[j];
+                            if (o.C.DistTo(baseA.C) < 1e-6 && Math.Abs(o.R - baseA.R) < 1e-6) { arcIdx.Add(j); }
+                        }
+                    }
+                }
+                if (arcIdx.Count > 1) {
+                    Entity mergedArc = Modify.TryMergeArcs(cands, arcIdx, used);
+                    if (mergedArc != null) {
+                        baseA.CopyStyleTo(mergedArc);
+                        for (int k = 0; k < arcIdx.Count; k = k + 1) {
+                            if (used[arcIdx[k]]) { doc.Remove(cands[arcIdx[k]]); }
+                        }
+                        doc.Add(mergedArc);
+                        groups = groups + 1;
+                        continue;
+                    }
+                }
+            }
+            // 通用端点 O(1) 空间哈希双向拼接（头端逆序 O(1) 缓冲，尾端顺序 O(1) 缓冲，同步保留起止段宽）
+            List<P2> tailPts = new List<P2>();
+            List<double> tailBulges = new List<double>();
+            List<double> tailSw = new List<double>();
+            List<double> tailEw = new List<double>();
+            List<P2> headPts = new List<P2>();
+            List<double> headSegBulges = new List<double>();
+            List<double> headSegSw = new List<double>();
+            List<double> headSegEw = new List<double>();
+            Modify.SeedChain(cands[i], tailPts, tailBulges, tailSw, tailEw);
+            List<int> chainIdx = new List<int>();
+            chainIdx.Add(i);
+            used[i] = true;
+            P2 head = tailPts[0];
+            P2 tail = tailPts[tailPts.Count - 1];
+            bool grew = true;
+            while (grew) {
+                grew = false;
+                int mEnd = -1;
+                int j = Modify.JoinFindMatch(ptGrid, tail, used, starts, ends, invCell, out mEnd);
+                if (j >= 0) {
+                    ap.Clear(); ab.Clear(); asw.Clear(); aew.Clear();
+                    Modify.SeedChain(cands[j], ap, ab, asw, aew);
+                    if (mEnd == 1) { Modify.ReverseChain(ap, ab, asw, aew); }
+                    Modify.AppendChainEnd(tailPts, tailBulges, tailSw, tailEw, ap, ab, asw, aew);
+                    tail = tailPts[tailPts.Count - 1];
+                    used[j] = true; chainIdx.Add(j); grew = true;
+                    continue;
+                }
+                j = Modify.JoinFindMatch(ptGrid, head, used, starts, ends, invCell, out mEnd);
+                if (j >= 0) {
+                    ap.Clear(); ab.Clear(); asw.Clear(); aew.Clear();
+                    Modify.SeedChain(cands[j], ap, ab, asw, aew);
+                    if (mEnd == 0) { Modify.ReverseChain(ap, ab, asw, aew); }
+                    for (int k = ap.Count - 2; k >= 0; k = k - 1) {
+                        headPts.Add(ap[k]);
+                        headSegBulges.Add(ab[k]);
+                        headSegSw.Add(asw[k]);
+                        headSegEw.Add(aew[k]);
+                    }
+                    head = headPts[headPts.Count - 1];
+                    used[j] = true; chainIdx.Add(j); grew = true;
+                }
+            }
+            if (chainIdx.Count < 2) { used[i] = false; continue; }
+            List<P2> pts = tailPts;
+            List<double> bulges = tailBulges;
+            List<double> sws = tailSw;
+            List<double> ews = tailEw;
+            if (headPts.Count > 0) {
+                pts = new List<P2>();
+                bulges = new List<double>();
+                sws = new List<double>();
+                ews = new List<double>();
+                for (int k = headPts.Count - 1; k >= 0; k = k - 1) {
+                    pts.Add(headPts[k]);
+                    bulges.Add(headSegBulges[k]);
+                    sws.Add(headSegSw[k]);
+                    ews.Add(headSegEw[k]);
+                }
+                for (int k = 0; k < tailPts.Count; k = k + 1) {
+                    pts.Add(tailPts[k]);
+                    bulges.Add(tailBulges[k]);
+                    sws.Add(tailSw[k]);
+                    ews.Add(tailEw[k]);
+                }
+            }
+            bool closed = pts.Count > 2 && pts[0].DistTo(pts[pts.Count - 1]) < 1e-6;
+            if (closed) {
+                pts.RemoveAt(pts.Count - 1);
+                bulges.RemoveAt(bulges.Count - 1);
+                sws.RemoveAt(sws.Count - 1);
+                ews.RemoveAt(ews.Count - 1);
+            }
+            int segN = closed ? pts.Count : pts.Count - 1;
+            bool anyWidth = false;
+            bool uniformW = true;
+            double firstW = segN > 0 ? sws[0] : 0.0;
+            for (int k = 0; k < segN; k = k + 1) {
+                if (sws[k] > 1e-9 || ews[k] > 1e-9) { anyWidth = true; }
+                if (Math.Abs(sws[k] - firstW) > 1e-6 || Math.Abs(ews[k] - firstW) > 1e-6) { uniformW = false; }
+            }
+            // 检查是否全部共线直线段（且未闭合、无宽度）
+            bool allLines = !closed && !anyWidth;
+            if (allLines) {
+                for (int k = 0; k < bulges.Count; k = k + 1) {
+                    if (Math.Abs(bulges[k]) > 1e-12) { allLines = false; break; }
+                }
+            }
+            Entity res = null;
+            if (allLines && Modify.AreCollinear(pts)) {
+                res = new LineEnt(pts[0], pts[pts.Count - 1]);
+            } else {
+                PolyEnt rp = PolyEnt.WithBulges(pts, bulges, closed);
+                if (anyWidth) {
+                    if (uniformW && firstW > 1e-9) {
+                        rp.GlobalWidth = firstW;
+                    } else {
+                        rp.StartWidths = sws;
+                        rp.EndWidths = ews;
+                    }
+                }
+                res = rp;
+            }
+            cands[i].CopyStyleTo(res);
+            for (int k = 0; k < chainIdx.Count; k = k + 1) { doc.Remove(cands[chainIdx[k]]); }
+            doc.Add(res);
+            groups = groups + 1;
+        }
+        return groups;
+    }
+
+    static Entity TryMergeArcs(List<Entity> cands, List<int> idx, bool[] used) {
+        ArcEnt a0 = (ArcEnt)cands[idx[0]];
+        double cur0 = a0.A0;
+        double curSw = a0.Sweep();
+        used[idx[0]] = true;
+        int merged = 1;
+        bool grew = true;
+        while (grew && curSw < 360.0 - 1e-6) {
+            grew = false;
+            for (int k = 1; k < idx.Count; k = k + 1) {
+                int j = idx[k];
+                if (used[j]) { continue; }
+                ArcEnt b = (ArcEnt)cands[j];
+                double cur1 = Geo.NormDeg(cur0 + curSw);
+                double b1 = Geo.NormDeg(b.A0 + b.Sweep());
+                if (Math.Abs(Geo.NormDeg(b.A0 - cur1)) < 1e-4 || Math.Abs(Geo.NormDeg(cur1 - b.A0)) < 1e-4) {
+                    curSw = curSw + b.Sweep();
+                    used[j] = true; merged = merged + 1; grew = true; break;
+                }
+                if (Math.Abs(Geo.NormDeg(b1 - cur0)) < 1e-4 || Math.Abs(Geo.NormDeg(cur0 - b1)) < 1e-4) {
+                    cur0 = b.A0;
+                    curSw = curSw + b.Sweep();
+                    used[j] = true; merged = merged + 1; grew = true; break;
+                }
+            }
+        }
+        if (merged < 2) { used[idx[0]] = false; return null; }
+        if (curSw >= 360.0 - 1e-4) { return new CircleEnt(a0.C, a0.R); }
+        return new ArcEnt(a0.C, a0.R, cur0, cur0 + curSw);
+    }
+
+    static void SeedChain(Entity e, List<P2> pts, List<double> bulges, List<double> sws, List<double> ews) {
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            pts.Add(l.A.Copy()); pts.Add(l.B.Copy());
+            bulges.Add(0.0); bulges.Add(0.0);
+            sws.Add(0.0); sws.Add(0.0);
+            ews.Add(0.0); ews.Add(0.0);
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            pts.Add(a.StartPoint()); pts.Add(a.EndPoint());
+            bulges.Add(Math.Tan(Geo.Rad(a.Sweep()) / 4.0)); bulges.Add(0.0);
+            sws.Add(0.0); sws.Add(0.0);
+            ews.Add(0.0); ews.Add(0.0);
+        } else if (e is PolyEnt) {
+            PolyEnt p = (PolyEnt)e;
+            for (int i = 0; i < p.Pts.Count; i = i + 1) {
+                pts.Add(p.Pts[i].Copy());
+                bool hasSeg = i + 1 < p.Pts.Count;
+                bulges.Add(hasSeg ? p.BulgeAt(i) : 0.0);
+                sws.Add(hasSeg ? p.StartWidthAt(i) : 0.0);
+                ews.Add(hasSeg ? p.EndWidthAt(i) : 0.0);
+            }
+        }
+    }
+
+    static void ReverseChain(List<P2> pts, List<double> bulges, List<double> sws, List<double> ews) {
+        int n = pts.Count;
+        List<P2> np = new List<P2>();
+        List<double> nb = new List<double>();
+        List<double> nsw = new List<double>();
+        List<double> neww = new List<double>();
+        for (int i = 0; i < n; i = i + 1) { np.Add(pts[n - 1 - i]); }
+        for (int i = 0; i < n - 1; i = i + 1) {
+            nb.Add(-bulges[n - 2 - i]);
+            nsw.Add(ews[n - 2 - i]);
+            neww.Add(sws[n - 2 - i]);
+        }
+        nb.Add(0.0); nsw.Add(0.0); neww.Add(0.0);
+        pts.Clear(); bulges.Clear(); sws.Clear(); ews.Clear();
+        for (int i = 0; i < n; i = i + 1) { pts.Add(np[i]); bulges.Add(nb[i]); sws.Add(nsw[i]); ews.Add(neww[i]); }
+    }
+
+    static void AppendChainEnd(List<P2> pts, List<double> bulges, List<double> sws, List<double> ews,
+                               List<P2> ap, List<double> ab, List<double> asw, List<double> aew) {
+        int last = bulges.Count - 1;
+        bulges[last] = ab[0];
+        sws[last] = asw[0];
+        ews[last] = aew[0];
+        for (int i = 1; i < ap.Count; i = i + 1) {
+            pts.Add(ap[i]);
+            bulges.Add(ab[i]);
+            sws.Add(asw[i]);
+            ews.Add(aew[i]);
+        }
+    }
+
+    static bool AreCollinear(List<P2> pts) {
+        if (pts.Count < 2) { return false; }
+        P2 a = pts[0];
+        P2 b = pts[pts.Count - 1];
+        double len = a.DistTo(b);
+        if (len < 1e-12) { return false; }
+        for (int i = 1; i + 1 < pts.Count; i = i + 1) {
+            double area2 = Math.Abs(Geo.Cross(a, b, pts[i]));
+            if (area2 > 1e-6 * len) { return false; }
+            double t = ((pts[i].X - a.X) * (b.X - a.X) + (pts[i].Y - a.Y) * (b.Y - a.Y)) / (len * len);
+            if (t < -1e-6 || t > 1.0 + 1e-6) { return false; }
+        }
+        return true;
+    }
+
+    // 拉长（mode: "delta" | "percent" | "total"）。调整靠近 pick 的那一端（支持直线、圆弧、椭圆弧与开放多段线）。
+    public static string Lengthen(Document doc, Entity e, P2 pick, string mode, double val) {
+        if (!(e is LineEnt || e is ArcEnt || (e is EllipseEnt && !((EllipseEnt)e).IsFull()) || (e is PolyEnt && !Modify.IsCyclic(e)))) {
+            return "Cannot lengthen this object";
+        }
+        double curLen = 0.0;
+        if (e is LineEnt) { curLen = ((LineEnt)e).Length(); }
+        else if (e is ArcEnt) { ArcEnt a = (ArcEnt)e; curLen = Geo.Rad(a.Sweep()) * a.R; }
+        else if (e is EllipseEnt) { curLen = ((EllipseEnt)e).ArcLength(); }
+        else { curLen = ((PolyEnt)e).Length(); }
+        if (curLen < 1e-12) { return "Invalid input"; }
+        double delta = 0.0;
+        if (mode == "delta") { delta = val; }
+        else if (mode == "percent") { delta = curLen * (val / 100.0 - 1.0); }
+        else if (mode == "total") { delta = val - curLen; }
+        else { return "Invalid input"; }
+        if (curLen + delta <= 1e-9) { return "Resulting length must be positive"; }
+
+        double span = (double)Modify.SpanOf(e);
+        bool atEnd = Modify.ParamAt(e, pick) >= span / 2.0;
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            P2 dir = Modify.Unit(l.A, l.B);
+            if (dir == null) { return "Invalid input"; }
+            doc.NoteModify(l);
+            if (atEnd) { l.B = l.B.Add(dir.X * delta, dir.Y * delta); }
+            else { l.A = l.A.Add(-dir.X * delta, -dir.Y * delta); }
+            l.GeometryChanged();
+            return "";
+        }
+        if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            double dDeg = Geo.Deg(delta / a.R);
+            if (a.Sweep() + dDeg <= 1e-6 || a.Sweep() + dDeg >= 360.0 - 1e-6) { return "Resulting angle out of range"; }
+            doc.NoteModify(a);
+            if (atEnd) { a.A1 = Geo.NormDeg(a.A1 + dDeg); } else { a.A0 = Geo.NormDeg(a.A0 - dDeg); }
+            a.GeometryChanged();
+            return "";
+        }
+        if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            double twopi = 2.0 * Math.PI;
+            double fullLen = el.ArcLengthSpan(0.0, twopi);
+            if (curLen + delta >= fullLen - 1e-6) { return "Resulting angle out of range"; }
+            double t0 = el.StartParam;
+            double t1 = el.EndParam <= t0 ? el.EndParam + twopi : el.EndParam;
+            double nt0 = t0;
+            double nt1 = t1;
+            if (atEnd) { nt1 = el.ParamAtArcDelta(t1, delta); }
+            else { nt0 = el.ParamAtArcDelta(t0, -delta); }
+            double sweep = nt1 - nt0;
+            if (sweep <= 1e-6 || sweep >= twopi - 1e-6) { return "Resulting angle out of range"; }
+            while (nt0 < 0.0) { nt0 = nt0 + twopi; }
+            while (nt0 >= twopi) { nt0 = nt0 - twopi; }
+            doc.NoteModify(el);
+            el.StartParam = nt0;
+            el.EndParam = nt0 + sweep;
+            el.GeometryChanged();
+            return "";
+        }
+        PolyEnt p = (PolyEnt)e;
+        int segIdx = atEnd ? p.Pts.Count - 2 : 0;
+        double segB = p.BulgeAt(segIdx);
+        if (Math.Abs(segB) > 1e-12) {
+            Prim aq = Kernel.BulgePrim(p.Pts[segIdx], p.Pts[segIdx + 1], segB);
+            if (!aq.IsArc || aq.R <= 1e-12) { return "Invalid input"; }
+            double dDeg = Geo.Deg(delta / aq.R);
+            double newSweep = aq.Sweep + dDeg;
+            if (newSweep <= 1e-6 || newSweep >= 360.0 - 1e-6) { return "Resulting angle out of range"; }
+            bool ccw = segB > 0.0;
+            double aStart = aq.Rev ? Geo.NormDeg(aq.A0 + aq.Sweep) : Geo.NormDeg(aq.A0);
+            double aEnd = aq.Rev ? Geo.NormDeg(aq.A0) : Geo.NormDeg(aq.A0 + aq.Sweep);
+            doc.NoteModify(p);
+            while (p.Bulges.Count < p.Pts.Count) { p.Bulges.Add(0.0); }
+            if (atEnd) {
+                double nEnd = ccw ? Geo.NormDeg(aEnd + dDeg) : Geo.NormDeg(aEnd - dDeg);
+                double rEnd = Geo.Rad(nEnd);
+                p.Pts[p.Pts.Count - 1] = new P2(aq.C.X + aq.R * Math.Cos(rEnd), aq.C.Y + aq.R * Math.Sin(rEnd));
+            } else {
+                double nStart = ccw ? Geo.NormDeg(aStart - dDeg) : Geo.NormDeg(aStart + dDeg);
+                double rStart = Geo.Rad(nStart);
+                p.Pts[0] = new P2(aq.C.X + aq.R * Math.Cos(rStart), aq.C.Y + aq.R * Math.Sin(rStart));
+            }
+            double nb = Math.Tan(Geo.Rad(newSweep) / 4.0);
+            p.Bulges[segIdx] = ccw ? nb : -nb;
+            p.GeometryChanged();
+            return "";
+        }
+        P2 pStart = p.Pts[segIdx];
+        P2 pEnd = p.Pts[segIdx + 1];
+        double segLen = pStart.DistTo(pEnd);
+        if (segLen + delta <= 1e-9) { return "Resulting length must be positive"; }
+        P2 u = Modify.Unit(pStart, pEnd);
+        if (u == null) { return "Invalid input"; }
+        doc.NoteModify(p);
+        if (atEnd) { p.Pts[p.Pts.Count - 1] = pEnd.Add(u.X * delta, u.Y * delta); }
+        else { p.Pts[0] = pStart.Add(-u.X * delta, -u.Y * delta); }
+        p.GeometryChanged();
+        return "";
+    }
+
+    // 直线 / 圆弧 → 单段多段线（供 PEDIT 使用）。
+    public static PolyEnt ToPoly(Document doc, Entity e) {
+        if (e is PolyEnt) { return (PolyEnt)e; }
+        PolyEnt pe = null;
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            List<P2> pts = new List<P2>();
+            pts.Add(l.A); pts.Add(l.B);
+            pe = new PolyEnt(pts, false);
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            List<P2> pts = new List<P2>();
+            List<double> bs = new List<double>();
+            pts.Add(a.StartPoint()); pts.Add(a.EndPoint());
+            bs.Add(Math.Tan(Geo.Rad(a.Sweep()) / 4.0)); bs.Add(0.0);
+            pe = PolyEnt.WithBulges(pts, bs, false);
+        }
+        if (pe == null) { return null; }
+        e.CopyStyleTo(pe);
+        List<Entity> one = new List<Entity>();
+        one.Add(pe);
+        Modify.ReplaceWith(doc, e, one);
+        return pe;
+    }
+
+    // PEDIT 编辑（op: "close" | "open" | "reverse" | "decurve"）。
+    public static string Pedit(Document doc, PolyEnt p, string op) {
+        if (op == "close") {
+            if (p.Closed || p.Pts.Count < 3) { return ""; }
+            doc.NoteModify(p);
+            if (p.Pts[0].DistTo(p.Pts[p.Pts.Count - 1]) < 1e-6) {
+                int lastIdx = p.Pts.Count - 1;
+                p.Pts.RemoveAt(lastIdx);
+                p.Bulges.RemoveAt(lastIdx);
+                if (p.StartWidths != null && p.StartWidths.Count > lastIdx) { p.StartWidths.RemoveAt(lastIdx); }
+                if (p.EndWidths != null && p.EndWidths.Count > lastIdx) { p.EndWidths.RemoveAt(lastIdx); }
+            }
+            p.Closed = true;
+            p.GeometryChanged();
+            return "";
+        }
+        if (op == "open") {
+            if (!p.Closed) { return ""; }
+            doc.NoteModify(p);
+            p.Closed = false;
+            p.GeometryChanged();
+            return "";
+        }
+        if (op == "decurve") {
+            doc.NoteModify(p);
+            for (int i = 0; i < p.Bulges.Count; i = i + 1) { p.Bulges[i] = 0.0; }
+            p.GeometryChanged();
+            return "";
+        }
+        if (op == "reverse") {
+            doc.NoteModify(p);
+            int n = p.Pts.Count;
+            bool hasVarW = p.HasVariableWidth();
+            List<P2> np = new List<P2>();
+            List<double> nb = new List<double>();
+            List<double> nsw = hasVarW ? new List<double>() : null;
+            List<double> neww = hasVarW ? new List<double>() : null;
+            for (int i = 0; i < n; i = i + 1) { np.Add(p.Pts[n - 1 - i]); }
+            if (p.Closed && n > 2) {
+                for (int i = 0; i < n; i = i + 1) {
+                    int origEdge = (n - 2 - i + n) % n;
+                    nb.Add(-p.BulgeAt(origEdge));
+                    if (hasVarW) {
+                        double osw = p.StartWidths != null && origEdge < p.StartWidths.Count ? p.StartWidths[origEdge] : -1.0;
+                        double oew = p.EndWidths != null && origEdge < p.EndWidths.Count ? p.EndWidths[origEdge] : -1.0;
+                        nsw.Add(oew);
+                        neww.Add(osw);
+                    }
+                }
+            } else {
+                for (int i = 0; i < n - 1; i = i + 1) {
+                    int origEdge = n - 2 - i;
+                    nb.Add(-p.BulgeAt(origEdge));
+                    if (hasVarW) {
+                        double osw = p.StartWidths != null && origEdge < p.StartWidths.Count ? p.StartWidths[origEdge] : -1.0;
+                        double oew = p.EndWidths != null && origEdge < p.EndWidths.Count ? p.EndWidths[origEdge] : -1.0;
+                        nsw.Add(oew);
+                        neww.Add(osw);
+                    }
+                }
+                nb.Add(0.0);
+                if (hasVarW) { nsw.Add(-1.0); neww.Add(-1.0); }
+            }
+            p.Pts = np;
+            p.Bulges = nb;
+            if (hasVarW) {
+                p.StartWidths = nsw;
+                p.EndWidths = neww;
+            }
+            p.GeometryChanged();
+            return "";
+        }
+        return "Invalid input";
+    }
+
+    // ---- 分解 / 阵列 ----
+
+    // 多段线 → 直线；标注 → 直线 + 文字。返回分解的图元数。
+    public static int Explode(Document doc, List<Entity> sel) {
+        int n = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            List<Entity> parts = new List<Entity>();
+            if (e is MLineEnt) {
+                MLineEnt ml = (MLineEnt)e;
+                List<List<P2>> eps = ml.ElementPolys();
+                for (int ei = 0; ei < eps.Count; ei = ei + 1) {
+                    if (eps[ei].Count >= 2) { parts.Add(new PolyEnt(eps[ei], ml.Closed)); }
+                }
+                if (!ml.Closed && eps.Count >= 2 && ml.Pts.Count >= 2) {
+                    int lastI = ml.Pts.Count - 1;
+                    if (ml.CapStart) { parts.Add(new LineEnt(eps[0][0], eps[eps.Count - 1][0])); }
+                    if (ml.CapEnd) { parts.Add(new LineEnt(eps[0][lastI], eps[eps.Count - 1][lastI])); }
+                }
+            } else if (e is PolyEnt) {
+                List<Prim> prims = Kernel.PrimsOf(e);
+                for (int k = 0; k < prims.Count; k = k + 1) {
+                    Prim pr = prims[k];
+                    if (pr.IsArc) {
+                        if (pr.R > 1e-12 && pr.Sweep > 1e-9) {
+                            if (pr.IsFullCircle()) { parts.Add(new CircleEnt(pr.C, pr.R)); }
+                            else { parts.Add(new ArcEnt(pr.C, pr.R, pr.A0, pr.A0 + pr.Sweep)); }
+                        }
+                    } else if (pr.A.DistTo(pr.B) > 1e-12) {
+                        parts.Add(new LineEnt(pr.A, pr.B));
+                    }
+                }
+            } else if (e is InsertEnt) {
+                List<Entity> w = ((InsertEnt)e).World();
+                for (int k = 0; k < w.Count; k = k + 1) {
+                    Entity c = w[k].Clone();
+                    bool onZero = c.Layer == "0";
+                    if (c.Color == Entity.ColorByBlock || (onZero && c.Color == 0)) { c.Color = e.Color; }
+                    if (c.LineType == "ByBlock" || (onZero && (c.LineType == "" || c.LineType == "ByLayer"))) { c.LineType = e.LineType; }
+                    if (c.LineWeight == -2 || (onZero && c.LineWeight == -1)) { c.LineWeight = e.LineWeight; }
+                    if (onZero) { c.Layer = e.Layer; }
+                    parts.Add(c);
+                }
+                Modify.ReplaceWith(doc, e, parts);
+                n = n + 1;
+                continue;
+            } else if (e is DimBase) {
+                DimBase d = (DimBase)e;
+                List<List<P2>> polys = new List<List<P2>>();
+                d.Outline(polys, 0.0);
+                for (int k = 0; k < polys.Count; k = k + 1) {
+                    List<P2> pl = polys[k];
+                    for (int j = 0; j + 1 < pl.Count; j = j + 1) { parts.Add(new LineEnt(pl[j], pl[j + 1])); }
+                }
+                parts.Add(d.LabelText());
+            } else if (e is MTextEnt) {
+                MTextEnt mt = (MTextEnt)e;
+                List<string> lines = mt.WrappedLines();
+                double bw = mt.BlockWidth();
+                double bh = mt.BlockHeight();
+                for (int k = 0; k < lines.Count; k = k + 1) {
+                    if (lines[k] == "") { continue; }
+                    TextEnt te = new TextEnt(mt.LineOrigin(k, lines, bw, bh), mt.H, lines[k]);
+                    te.Rot = mt.Rot;
+                    te.StyleName = mt.StyleName;
+                    if (mt.FlipY) { te.GenFlags = te.GenFlags | 4; }
+                    parts.Add(te);
+                }
+                if (parts.Count == 0) { continue; }
+            } else if (e is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)e;
+                List<P2> pts = el.SamplePoints(0.0);
+                if (pts.Count < 2) { continue; }
+                if (el.IsFull() && pts.Count > 2) { pts.RemoveAt(pts.Count - 1); }
+                parts.Add(new PolyEnt(pts, el.IsFull()));
+            } else if (e is SplineEnt) {
+                SplineEnt sp = (SplineEnt)e;
+                List<P2> pts = sp.SamplePoints(0.0);
+                if (pts.Count < 2) { continue; }
+                parts.Add(new PolyEnt(pts, sp.Closed));
+            } else if (e is LeaderEnt) {
+                LeaderEnt ld = (LeaderEnt)e;
+                List<List<P2>> polys = new List<List<P2>>();
+                ld.Outline(polys, 0.0);
+                for (int k = 0; k < polys.Count; k = k + 1) {
+                    List<P2> pl = polys[k];
+                    for (int j = 0; j + 1 < pl.Count; j = j + 1) { parts.Add(new LineEnt(pl[j], pl[j + 1])); }
+                }
+                List<TextEnt> lts = ld.LabelTexts();
+                for (int k = 0; k < lts.Count; k = k + 1) { parts.Add(lts[k]); }
+            } else if (e is ToleranceEnt) {
+                ToleranceEnt te = (ToleranceEnt)e;
+                List<List<P2>> polys = new List<List<P2>>();
+                te.Outline(polys, 0.0);
+                for (int k = 0; k < polys.Count; k = k + 1) {
+                    List<P2> pl = polys[k];
+                    for (int j = 0; j + 1 < pl.Count; j = j + 1) { parts.Add(new LineEnt(pl[j], pl[j + 1])); }
+                }
+                List<TextEnt> lts = te.LabelTexts();
+                for (int k = 0; k < lts.Count; k = k + 1) { parts.Add(lts[k]); }
+            } else if (e is TableEnt) {
+                TableEnt tb = (TableEnt)e;
+                List<List<P2>> polys = new List<List<P2>>();
+                tb.Outline(polys, 0.0);
+                for (int k = 0; k < polys.Count; k = k + 1) {
+                    List<P2> pl = polys[k];
+                    for (int j = 0; j + 1 < pl.Count; j = j + 1) { parts.Add(new LineEnt(pl[j], pl[j + 1])); }
+                }
+                List<TextEnt> lts = tb.LabelTexts();
+                for (int k = 0; k < lts.Count; k = k + 1) { parts.Add(lts[k]); }
+            } else if (e is WipeoutEnt) {
+                WipeoutEnt wo = (WipeoutEnt)e;
+                if (wo.Pts.Count < 3) { continue; }
+                parts.Add(new PolyEnt(wo.Pts, true));
+            } else if (e is ImageEnt) {
+                ImageEnt im = (ImageEnt)e;
+                List<P2> bnd = im.BoundaryWorld();
+                if (bnd.Count < 3) { continue; }
+                parts.Add(new PolyEnt(bnd, true));
+            } else if (e is HatchEnt) {
+                HatchEnt hh = (HatchEnt)e;
+                if (!hh.IsSolid()) {
+                    List<double> segs = hh.PatternSegments();
+                    for (int si = 0; si + 3 < segs.Count; si = si + 4) {
+                        P2 pa = new P2(segs[si], segs[si + 1]);
+                        P2 pb = new P2(segs[si + 2], segs[si + 3]);
+                        if (pa.DistTo(pb) > 1e-12) { parts.Add(new LineEnt(pa, pb)); }
+                    }
+                } else {
+                    List<List<P2>> loops = hh.EffectiveLoops();
+                    for (int li = 0; li < loops.Count; li = li + 1) {
+                        if (loops[li].Count >= 3) { parts.Add(new PolyEnt(loops[li], true)); }
+                    }
+                }
+                if (parts.Count == 0) { continue; }
+            } else if (e is TextEnt) {
+                TextEnt te = (TextEnt)e;
+                TextStyle ts = doc.FindTextStyle(te.StyleName);
+                if (ts == null || !ts.IsShx()) { continue; }
+                ShxFont sf = ts.ResolveShx();
+                if (sf == null || !sf.CanStroke(te.Text)) { continue; }
+                double effWf = (ts.WidthFactor > 1e-4 ? ts.WidthFactor : 1.0) * (te.WidthFactor > 1e-4 ? te.WidthFactor : 1.0);
+                double effOb = ts.Oblique + te.Oblique;
+                List<double> segs = new List<double>();
+                List<string> lines = te.Lines();
+                for (int li = 0; li < lines.Count; li = li + 1) {
+                    P2 lo = te.LineOrigin(li);
+                    if (ts.Vertical) {
+                        sf.StrokeTextVerticalFlatEx(lines[li], lo.X, lo.Y, te.H, effWf, effOb, te.Rot, te.GenFlags, segs);
+                    } else {
+                        sf.StrokeTextFlatEx(lines[li], lo.X, lo.Y, te.H, effWf, effOb, te.Rot, te.GenFlags, segs);
+                    }
+                }
+                if (segs.Count < 4) { continue; }
+                List<P2> cur = null;
+                for (int si = 0; si + 3 < segs.Count; si = si + 4) {
+                    P2 a = new P2(segs[si], segs[si + 1]);
+                    P2 b = new P2(segs[si + 2], segs[si + 3]);
+                    if (cur != null && cur[cur.Count - 1].DistTo(a) < 1e-6) {
+                        cur.Add(b);
+                    } else {
+                        if (cur != null && cur.Count >= 2) { parts.Add(new PolyEnt(cur, false)); }
+                        cur = new List<P2>();
+                        cur.Add(a);
+                        cur.Add(b);
+                    }
+                }
+                if (cur != null && cur.Count >= 2) { parts.Add(new PolyEnt(cur, false)); }
+            } else {
+                continue;
+            }
+            for (int k = 0; k < parts.Count; k = k + 1) { e.CopyStyleTo(parts[k]); }
+            Modify.ReplaceWith(doc, e, parts);
+            n = n + 1;
+        }
+        return n;
+    }
+
+    // 矩形阵列：rows 行 cols 列，行距 dy、列距 dx（原对象占 [0,0] 位置）。返回新增数量。
+    public static int ArrayRect(Document doc, List<Entity> sel, int rows, int cols, double dy, double dx) {
+        int n = 0;
+        for (int r = 0; r < rows; r = r + 1) {
+            for (int c = 0; c < cols; c = c + 1) {
+                if (r == 0 && c == 0) { continue; }
+                Xform t = Xform.Translate((double)c * dx, (double)r * dy);
+                for (int i = 0; i < sel.Count; i = i + 1) {
+                    Entity copy = sel[i].Clone();
+                    copy.Transform(t);
+                    doc.Add(copy);
+                    n = n + 1;
+                }
+            }
+        }
+        return n;
+    }
+
+    // 环形阵列：绕 center 在 totalAngle 度内均匀放置 count 份（原对象占第 0 份）。
+    public static int ArrayPolar(Document doc, List<Entity> sel, P2 center, int count, double totalAngle, bool rotateItems) {
+        if (count < 2 || sel.Count == 0) { return 0; }
+        double step = Math.Abs(Math.Abs(totalAngle) - 360.0) < 1e-6
+            ? totalAngle / (double)count
+            : totalAngle / (double)(count - 1);
+        int n = 0;
+        for (int k = 1; k < count; k = k + 1) {
+            double ang = step * (double)k;
+            Xform rot = Xform.Rotate(center, ang);
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                Entity copy = sel[i].Clone();
+                if (rotateItems) {
+                    copy.Transform(rot);
+                } else {
+                    BBox b = sel[i].Bounds();
+                    P2 c0 = b.Empty ? center : new P2((b.MinX + b.MaxX) / 2.0, (b.MinY + b.MaxY) / 2.0);
+                    P2 c1 = rot.Apply(c0);
+                    copy.Transform(Xform.Translate(c1.X - c0.X, c1.Y - c0.Y));
+                }
+                doc.Add(copy);
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+}

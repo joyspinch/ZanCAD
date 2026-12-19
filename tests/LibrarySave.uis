@@ -1,0 +1,53 @@
+redraw full
+wait 4000
+redraw full
+clickid AssistButton
+wait 210
+clickid EditSelection
+wait 210
+clickid PlateParameters
+wait 210
+clickid Param_angle
+keydown 65 1
+keyup 65 1
+type 30
+wait 210
+clickid LibraryToggle
+wait 210
+clickid LibraryName
+keydown 65 1
+keyup 65 1
+type Fixture-A
+wait 210
+clickid LibrarySave
+wait 210
+dump tree first.json
+clickid Param_angle
+keydown 65 1
+keyup 65 1
+type 45
+wait 210
+clickid LibrarySave
+wait 210
+dump tree confirm.json
+clickid LibrarySave
+wait 210
+dump tree updated.json
+clickid LibraryFavorite
+wait 210
+dump tree star.json
+clickid LibraryName
+keydown 65 1
+keyup 65 1
+type Fixture-B
+wait 210
+clickid LibrarySave
+wait 210
+dump tree second.json
+clickid LibraryPrev
+wait 210
+dump tree browse.json
+clickid PlanCancel
+wait 210
+dump tree cancelled.json
+quit

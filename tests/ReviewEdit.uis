@@ -1,0 +1,23 @@
+redraw full
+clickid AssistButton
+wait 150
+clickid InspectButton
+wait 150
+clickid IssuePrev
+wait 150
+dump tree last.json
+clickid IssueNext
+wait 150
+dump tree first.json
+clickid IssueBridge
+wait 150
+clickid GapLimit
+keydown 65 1
+keyup 65 1
+type 0.1
+wait 150
+dump tree stale.json
+char 13
+wait 150
+dump tree checked.json
+quit

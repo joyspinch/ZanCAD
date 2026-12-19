@@ -1,0 +1,238 @@
+// Phase 6 商业级三维实体真平面切分 (SLICE3D) 与 3D 装配物料明细表 (BOM3D) 核心引擎。
+
+// ---- 1. 真·3D 实体平面切分（将单个实体沿任意平面/WorkPlane/SectionPlane 切分为水密双侧独立实体） ----
+public class Slice3D {
+    // keepMode: 0=both(保留双侧两件), 1=pos(仅保留法向正侧), -1=neg(仅保留法向负侧)
+    public static List<Solid3DEnt> SliceSolid(Solid3DEnt src, P3 planeOrig, P3 planeNorm, int keepMode) {
+        List<Solid3DEnt> outSolids = new List<Solid3DEnt>();
+        if (src == null || src.Mesh == null || src.Mesh.TriCount() == 0) { return outSolids; }
+        P3 n = planeNorm != null ? planeNorm.Norm() : new P3(0.0, 0.0, 1.0);
+        if (n.LenSq() < 1e-20) { n = new P3(0.0, 0.0, 1.0); }
+        P3 o = planeOrig != null ? planeOrig : src.Bounds3().Center();
+
+        BBox3 bb = src.Bounds3();
+        if (bb.Empty) { return outSolids; }
+        double diag = Math.Max(10.0, bb.Diagonal());
+        double halfSpan = diag * 1.8 + 25.0;
+        double depth = diag * 2.2 + 30.0;
+
+        // 将平面原点投影到实体的平面内质心，保证半空间盒子完全居中包裹目标实体
+        P3 cen = bb.Center();
+        double distC = cen.Sub(o).Dot(n);
+        P3 projOrig = cen.Sub(n.Scale(distC));
+
+        WorkPlane3D wp = new WorkPlane3D();
+        wp.Origin = projOrig;
+        wp.ZAxis = n;
+        P3 uAx; P3 vAx;
+        Features3D.MakePlaneBasis(n, out uAx, out vAx);
+        wp.XAxis = uAx;
+        wp.YAxis = vAx;
+        wp.Active = true;
+
+        List<P2> bigRect = WorkPlaneSketch3D.MakeRectProfile(0.0, 0.0, halfSpan * 2.0, halfSpan * 2.0);
+        string baseName = src.Label != "" ? src.Label : src.SolidKind;
+
+        if (keepMode == 0 || keepMode > 0) {
+            TriMesh3D posHalf = WorkPlaneSketch3D.BuildProfileOnPlane(wp, bigRect, 0.0, depth);
+            TriMesh3D mPos = Csg3D.Boolean(src.Mesh, posHalf, Csg3D.Intersect);
+            if (mPos.TriCount() >= 4 && Math.Abs(mPos.SignedVolume()) > 1e-3) {
+                Features3D.EnsurePositiveVolume(mPos);
+                mPos.ExtractCreaseEdges(25.0);
+                Solid3DEnt sPos = new Solid3DEnt("slice3d", mPos);
+                src.CopyStyleTo(sPos);
+                sPos.MaterialName = src.MaterialName;
+                sPos.EdgeColor = src.EdgeColor;
+                sPos.Label = keepMode == 0 ? (baseName + " (Half +)") : baseName;
+                outSolids.Add(sPos);
+            }
+        }
+        if (keepMode == 0 || keepMode < 0) {
+            TriMesh3D negHalf = WorkPlaneSketch3D.BuildProfileOnPlane(wp, bigRect, -depth, 0.0);
+            TriMesh3D mNeg = Csg3D.Boolean(src.Mesh, negHalf, Csg3D.Intersect);
+            if (mNeg.TriCount() >= 4 && Math.Abs(mNeg.SignedVolume()) > 1e-3) {
+                Features3D.EnsurePositiveVolume(mNeg);
+                mNeg.ExtractCreaseEdges(25.0);
+                Solid3DEnt sNeg = new Solid3DEnt("slice3d", mNeg);
+                src.CopyStyleTo(sNeg);
+                sNeg.MaterialName = src.MaterialName;
+                sNeg.EdgeColor = src.EdgeColor;
+                sNeg.Label = keepMode == 0 ? (baseName + " (Half -)") : baseName;
+                outSolids.Add(sNeg);
+            }
+        }
+        return outSolids;
+    }
+}
+
+// ---- 2. 商业级 3D 装配体 BOM 物料明细表生成器（智能归并标准件/阵列件/镜像件 + 生成 TableEnt） ----
+public class Bom3DItem {
+    public int Index;
+    public string PartName;
+    public string Material;
+    public int Qty;
+    public double UnitVolMm3;
+    public double UnitMassG;
+    public double TotalMassG;
+
+    public Bom3DItem(string name, string mat, double unitVol, double unitMass) {
+        Index = 1;
+        PartName = name;
+        Material = mat;
+        Qty = 1;
+        UnitVolMm3 = unitVol;
+        UnitMassG = unitMass;
+        TotalMassG = unitMass;
+    }
+}
+
+public class Bom3DReport {
+    public List<Bom3DItem> Items;
+    public int TotalParts;
+    public double TotalMassG;
+    public double TotalVolMm3;
+
+    public Bom3DReport() {
+        Items = new List<Bom3DItem>();
+        TotalParts = 0;
+        TotalMassG = 0.0;
+        TotalVolMm3 = 0.0;
+    }
+
+    public List<string> FormatConsoleLines() {
+        List<string> lines = new List<string>();
+        lines.Add("3D ASSEMBLY BOM (" + Convert.ToString(Items.Count) + " unique item(s), "
+            + Convert.ToString(TotalParts) + " total parts, Total Mass=" + Geo.FmtPrec(TotalMassG, 2) + " g):");
+        for (int i = 0; i < Items.Count; i = i + 1) {
+            Bom3DItem it = Items[i];
+            lines.Add("  #" + Convert.ToString(it.Index) + "  " + it.PartName
+                + "  [" + it.Material + "]  x" + Convert.ToString(it.Qty)
+                + "  |  Unit=" + Geo.FmtPrec(it.UnitMassG, 2) + " g  |  Sub=" + Geo.FmtPrec(it.TotalMassG, 2) + " g");
+        }
+        return lines;
+    }
+
+    public TableEnt BuildTable(P2 insertPt, double scale) {
+        double sc = scale > 0.05 ? scale : 1.0;
+        int rows = Items.Count + 3; // Title + Header + Items + Total
+        int cols = 6;
+        TableEnt tb = new TableEnt(insertPt, rows, cols, 34.0 * sc, 9.0 * sc, 3.0 * sc);
+        tb.ColWidths[0] = 14.0 * sc;
+        tb.ColWidths[1] = 68.0 * sc;
+        tb.ColWidths[2] = 28.0 * sc;
+        tb.ColWidths[3] = 16.0 * sc;
+        tb.ColWidths[4] = 26.0 * sc;
+        tb.ColWidths[5] = 28.0 * sc;
+
+        tb.SetCell(0, 0, "3D ASSEMBLY BILL OF MATERIALS");
+        tb.SetCellAlign(0, 0, 1);
+
+        tb.SetCell(1, 0, "NO.");       tb.SetCellAlign(1, 0, 1);
+        tb.SetCell(1, 1, "PART NAME"); tb.SetCellAlign(1, 1, 0);
+        tb.SetCell(1, 2, "MATERIAL");  tb.SetCellAlign(1, 2, 1);
+        tb.SetCell(1, 3, "QTY");       tb.SetCellAlign(1, 3, 2);
+        tb.SetCell(1, 4, "UNIT (g)");  tb.SetCellAlign(1, 4, 2);
+        tb.SetCell(1, 5, "TOTAL (g)"); tb.SetCellAlign(1, 5, 2);
+
+        for (int i = 0; i < Items.Count; i = i + 1) {
+            Bom3DItem it = Items[i];
+            int r = i + 2;
+            tb.SetCell(r, 0, Convert.ToString(it.Index));            tb.SetCellAlign(r, 0, 1);
+            tb.SetCell(r, 1, it.PartName);                           tb.SetCellAlign(r, 1, 0);
+            tb.SetCell(r, 2, it.Material);                           tb.SetCellAlign(r, 2, 1);
+            tb.SetCell(r, 3, Convert.ToString(it.Qty));              tb.SetCellAlign(r, 3, 2);
+            tb.SetCell(r, 4, Geo.FmtPrec(it.UnitMassG, 2));          tb.SetCellAlign(r, 4, 2);
+            tb.SetCell(r, 5, Geo.FmtPrec(it.TotalMassG, 2));         tb.SetCellAlign(r, 5, 2);
+        }
+
+        int tr = Items.Count + 2;
+        tb.SetCell(tr, 0, "SUM");                                    tb.SetCellAlign(tr, 0, 1);
+        tb.SetCell(tr, 1, "TOTAL ASSEMBLY");                         tb.SetCellAlign(tr, 1, 0);
+        tb.SetCell(tr, 2, "-");                                      tb.SetCellAlign(tr, 2, 1);
+        tb.SetCell(tr, 3, Convert.ToString(TotalParts));             tb.SetCellAlign(tr, 3, 2);
+        tb.SetCell(tr, 4, "-");                                      tb.SetCellAlign(tr, 4, 2);
+        tb.SetCell(tr, 5, Geo.FmtPrec(TotalMassG, 2));               tb.SetCellAlign(tr, 5, 2);
+        return tb;
+    }
+}
+
+public class Bom3D {
+    // 归一化阵列/镜像实例后缀（例如 "M6 Brass Cap Bolt #1 #5" -> "M6 Brass Cap Bolt"，"Lug (Mirrored)" -> "Lug"）
+    public static string NormalizePartName(string label, string fallbackKind) {
+        string s = label != null ? label.Trim() : "";
+        if (s == "") { return (fallbackKind != null && fallbackKind != "") ? fallbackKind : "Solid3D"; }
+        bool changed = true;
+        while (changed && s.Length > 0) {
+            changed = false;
+            s = s.Trim();
+            if (s.EndsWith("(Mirrored)")) {
+                s = s.Substring(0, s.Length - 10).Trim();
+                changed = true;
+                continue;
+            }
+            // 剥离尾部 " #123"
+            int hashIdx = s.LastIndexOf(" #");
+            if (hashIdx > 0 && IsAllDigits(s.Substring(hashIdx + 2))) {
+                s = s.Substring(0, hashIdx).Trim();
+                changed = true;
+                continue;
+            }
+            // 剥离尾部 " [1,2,1]" 矩形阵列坐标
+            int brIdx = s.LastIndexOf(" [");
+            if (brIdx > 0 && s.EndsWith("]")) {
+                s = s.Substring(0, brIdx).Trim();
+                changed = true;
+                continue;
+            }
+        }
+        return s != "" ? s : "Solid3D";
+    }
+
+    static bool IsAllDigits(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if (c < '0' || c > '9') { return false; }
+        }
+        return true;
+    }
+
+    public static Bom3DReport Generate(List<Solid3DEnt> solids) {
+        Bom3DReport rep = new Bom3DReport();
+        if (solids == null || solids.Count == 0) { return rep; }
+
+        for (int i = 0; i < solids.Count; i = i + 1) {
+            Solid3DEnt s = solids[i];
+            if (s == null || s.Mesh == null || s.Mesh.TriCount() == 0) { continue; }
+            string pname = NormalizePartName(s.Label, s.SolidKind);
+            string mat = s.MaterialName != "" ? s.MaterialName : "Default";
+            double vol = s.Volume();
+            double mass = s.MassGrams();
+
+            Bom3DItem matched = null;
+            for (int k = 0; k < rep.Items.Count; k = k + 1) {
+                Bom3DItem it = rep.Items[k];
+                if (it.PartName == pname && it.Material == mat) {
+                    double refV = Math.Max(1.0, it.UnitVolMm3);
+                    if (Math.Abs(vol - it.UnitVolMm3) / refV < 0.025) {
+                        matched = it;
+                        break;
+                    }
+                }
+            }
+            if (matched != null) {
+                matched.Qty = matched.Qty + 1;
+                matched.TotalMassG = matched.TotalMassG + mass;
+            } else {
+                rep.Items.Add(new Bom3DItem(pname, mat, vol, mass));
+            }
+            rep.TotalParts = rep.TotalParts + 1;
+            rep.TotalVolMm3 = rep.TotalVolMm3 + vol;
+            rep.TotalMassG = rep.TotalMassG + mass;
+        }
+        for (int i = 0; i < rep.Items.Count; i = i + 1) {
+            rep.Items[i].Index = i + 1;
+        }
+        return rep;
+    }
+}

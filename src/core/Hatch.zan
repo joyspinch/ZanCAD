@@ -1,0 +1,1200 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// 单条填充线族定义（对应 .pat 文件的一行）：
+// angle, x-origin, y-origin, delta-x, delta-y [, dash1, dash2, ...]
+public class HatchPatLine {
+    public double Angle;
+    public double OriginX;
+    public double OriginY;
+    public double DeltaX;
+    public double DeltaY;
+    public List<double> Dashes;
+
+    public HatchPatLine(double ang, double ox, double oy, double dx, double dy) {
+        Angle = ang;
+        OriginX = ox;
+        OriginY = oy;
+        DeltaX = dx;
+        DeltaY = dy;
+        Dashes = new List<double>();
+    }
+
+    public HatchPatLine Copy() {
+        HatchPatLine c = new HatchPatLine(Angle, OriginX, OriginY, DeltaX, DeltaY);
+        for (int i = 0; i < Dashes.Count; i = i + 1) { c.Dashes.Add(Dashes[i]); }
+        return c;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue a = JsonValue.NewArray();
+        a.AppendDouble(Angle);
+        a.AppendDouble(OriginX);
+        a.AppendDouble(OriginY);
+        a.AppendDouble(DeltaX);
+        a.AppendDouble(DeltaY);
+        for (int i = 0; i < Dashes.Count; i = i + 1) {
+            a.AppendDouble(Dashes[i]);
+        }
+        return a;
+    }
+
+    public static HatchPatLine FromJson(JsonValue a) {
+        if (a == null || !a.IsArray() || a.Count() < 5) { return null; }
+        HatchPatLine l = new HatchPatLine(
+            a.At(0).AsDouble(0.0),
+            a.At(1).AsDouble(0.0),
+            a.At(2).AsDouble(0.0),
+            a.At(3).AsDouble(0.0),
+            a.At(4).AsDouble(1.0)
+        );
+        for (int i = 5; i < a.Count(); i = i + 1) {
+            l.Dashes.Add(a.At(i).AsDouble(0.0));
+        }
+        return l;
+    }
+}
+
+// 填充图案定义（对应 .pat 文件里的一个 *NAME 区块）。
+public class HatchPatDef {
+    public string Name;
+    public string Description;
+    public List<HatchPatLine> Lines;
+
+    public HatchPatDef(string name, string desc) {
+        Name = name.Trim().ToUpper();
+        Description = desc.Trim();
+        Lines = new List<HatchPatLine>();
+    }
+
+    public HatchPatDef Copy() {
+        HatchPatDef d = new HatchPatDef(Name, Description);
+        for (int i = 0; i < Lines.Count; i = i + 1) { d.Lines.Add(Lines[i].Copy()); }
+        return d;
+    }
+}
+
+// 平面布置图的原子半边节点（BHATCH 内部点追踪用）。
+class BhEdge {
+    public Prim Q;
+    public int U;
+    public int V;
+    public P2 Mid;
+    public bool Alive = true;
+}
+
+class BhHalf {
+    public int U;
+    public int V;
+    public Prim Q;
+    public bool Forward;
+    public double DeptAng;
+    public double Curvature;
+    public int Next = -1;
+    public bool Visited = false;
+}
+
+class BhFace {
+    public List<P2> Poly;
+    public double SignedArea;
+}
+
+// 填充：若干闭合边界环（奇偶规则，内环是孔），图案为实心或 .pat 线族（支持虚线/错位）。
+// 图案线以世界原点为基准生成，相邻填充能对齐；结果按版本缓存。
+public class HatchEnt : Entity {
+    public List<List<P2>> Loops;
+    public string Pattern;   // SOLID / ANSI31 / ANSI37 / NET / LINE / BRICK / HONEY / DASH / DOT / 自定义 .pat
+    public double Angle;
+    public double Scale;
+    public int HatchStyle;   // DXF 75: 0 = Normal (奇偶), 1 = Outermost (仅最外环), 2 = Ignore (忽略所有孤岛)
+    public bool Associative; // DXF 71: 关联边界标志，边界图元编辑时自动重算填充环与图案线
+    public List<int> BoundaryIds;
+    public List<HatchPatLine> CustomLines;
+    List<double> segCache;
+    int segVersion = -1;
+    public bool TooDense;
+    public const int MaxSegments = 40000;
+
+    static List<HatchPatDef> customDefs;
+
+    public HatchEnt(List<List<P2>> loops, string pattern, double scale, double angle) {
+        Loops = new List<List<P2>>();
+        for (int i = 0; i < loops.Count; i = i + 1) {
+            List<P2> l = new List<P2>();
+            for (int k = 0; k < loops[i].Count; k = k + 1) { l.Add(loops[i][k].Copy()); }
+            if (l.Count >= 3) { Loops.Add(l); }
+        }
+        Pattern = HatchEnt.CanonicalPattern(pattern);
+        if (Pattern == "" && pattern != null && pattern.Trim() != "") { Pattern = pattern.Trim().ToUpper(); }
+        Scale = scale > 0.0 ? scale : 1.0;
+        Angle = angle;
+        Associative = false;
+        BoundaryIds = new List<int>();
+        HatchPatDef reg = HatchEnt.FindCustomPattern(Pattern);
+        if (reg != null) {
+            CustomLines = new List<HatchPatLine>();
+            for (int i = 0; i < reg.Lines.Count; i = i + 1) { CustomLines.Add(reg.Lines[i].Copy()); }
+        }
+        Layer = "0"; Color = 0;
+    }
+
+    public static List<string> Patterns() {
+        List<string> p = new List<string>();
+        p.Add("SOLID"); p.Add("ANSI31"); p.Add("ANSI37"); p.Add("NET"); p.Add("LINE");
+        p.Add("BRICK"); p.Add("HONEY"); p.Add("DASH"); p.Add("DOT");
+        if (HatchEnt.customDefs != null) {
+            for (int i = 0; i < HatchEnt.customDefs.Count; i = i + 1) {
+                string nm = HatchEnt.customDefs[i].Name;
+                bool dup = false;
+                for (int k = 0; k < p.Count; k = k + 1) { if (p[k] == nm) { dup = true; break; } }
+                if (!dup) { p.Add(nm); }
+            }
+        }
+        return p;
+    }
+
+    public static string CanonicalPattern(string name) {
+        if (name == null) { return ""; }
+        string u = name.Trim().ToUpper();
+        List<string> p = HatchEnt.Patterns();
+        for (int i = 0; i < p.Count; i = i + 1) {
+            if (p[i] == u) { return u; }
+        }
+        return "";
+    }
+
+    public static HatchPatDef FindCustomPattern(string name) {
+        if (HatchEnt.customDefs == null || name == null) { return null; }
+        string u = name.Trim().ToUpper();
+        for (int i = 0; i < HatchEnt.customDefs.Count; i = i + 1) {
+            if (HatchEnt.customDefs[i].Name == u) { return HatchEnt.customDefs[i]; }
+        }
+        return null;
+    }
+
+    public static void RegisterPattern(HatchPatDef def) {
+        if (def == null || def.Name == "" || def.Lines.Count == 0) { return; }
+        if (HatchEnt.customDefs == null) { HatchEnt.customDefs = new List<HatchPatDef>(); }
+        for (int i = 0; i < HatchEnt.customDefs.Count; i = i + 1) {
+            if (HatchEnt.customDefs[i].Name == def.Name) {
+                HatchEnt.customDefs[i] = def.Copy();
+                return;
+            }
+        }
+        HatchEnt.customDefs.Add(def.Copy());
+    }
+
+    // 解析 AutoCAD .pat 文件文本，返回其中包含的所有图案定义。
+    public static List<HatchPatDef> ParsePat(string text) {
+        List<HatchPatDef> defs = new List<HatchPatDef>();
+        if (text == null || text == "") { return defs; }
+        string norm = text.Replace("\r", "");
+        List<string> rows = norm.Split("\n");
+        HatchPatDef cur = null;
+        for (int i = 0; i < rows.Count; i = i + 1) {
+            string line = rows[i];
+            int semi = line.IndexOf(";");
+            if (semi >= 0) { line = line.Substring(0, semi); }
+            line = line.Trim();
+            if (line == "") { continue; }
+            if (line.StartsWith("*")) {
+                string rest = line.Substring(1).Trim();
+                int comma = rest.IndexOf(",");
+                string name = comma >= 0 ? rest.Substring(0, comma).Trim() : rest;
+                string desc = comma >= 0 ? rest.Substring(comma + 1).Trim() : "";
+                if (name != "") {
+                    cur = new HatchPatDef(name, desc);
+                    defs.Add(cur);
+                } else {
+                    cur = null;
+                }
+                continue;
+            }
+            if (cur == null) { continue; }
+            List<string> toks = line.Split(",");
+            if (toks.Count < 5) { continue; }
+            double ang = 0.0; double ox = 0.0; double oy = 0.0; double dx = 0.0; double dy = 0.0;
+            if (!double.TryParse(toks[0].Trim(), out ang)) { continue; }
+            if (!double.TryParse(toks[1].Trim(), out ox)) { continue; }
+            if (!double.TryParse(toks[2].Trim(), out oy)) { continue; }
+            if (!double.TryParse(toks[3].Trim(), out dx)) { continue; }
+            if (!double.TryParse(toks[4].Trim(), out dy)) { continue; }
+            HatchPatLine pl = new HatchPatLine(ang, ox, oy, dx, dy);
+            for (int k = 5; k < toks.Count; k = k + 1) {
+                string dt = toks[k].Trim();
+                if (dt == "") { continue; }
+                double dv = 0.0;
+                if (double.TryParse(dt, out dv)) { pl.Dashes.Add(dv); }
+            }
+            cur.Lines.Add(pl);
+        }
+        return defs;
+    }
+
+    // 从 .pat 文件读取并注册所有图案；返回成功加载的图案名称列表。
+    public static List<string> LoadPatFile(string path) {
+        List<string> names = new List<string>();
+        if (path == null || path == "" || !File.Exists(path)) { return names; }
+        string txt = File.ReadAllText(path);
+        List<HatchPatDef> defs = HatchEnt.ParsePat(txt);
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            if (defs[i].Lines.Count == 0) { continue; }
+            HatchEnt.RegisterPattern(defs[i]);
+            names.Add(defs[i].Name);
+        }
+        return names;
+    }
+
+    public bool IsSolid() { return Pattern == "SOLID"; }
+
+    public override string Kind() { return "hatch"; }
+
+    public override Entity Clone() {
+        HatchEnt e = new HatchEnt(Loops, Pattern == "" ? "ANSI31" : Pattern, Scale, Angle);
+        e.Pattern = Pattern;
+        e.HatchStyle = HatchStyle;
+        e.Associative = Associative;
+        if (BoundaryIds != null) {
+            for (int i = 0; i < BoundaryIds.Count; i = i + 1) { e.BoundaryIds.Add(BoundaryIds[i]); }
+        }
+        if (CustomLines != null) {
+            e.CustomLines = new List<HatchPatLine>();
+            for (int i = 0; i < CustomLines.Count; i = i + 1) { e.CustomLines.Add(CustomLines[i].Copy()); }
+        }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    // 返回按孤岛样式（HatchStyle: 0=Normal / 1=Outermost / 2=Ignore）过滤后的有效边界环。
+    // 过滤后的环集直接遵循标准奇偶规则，统一驱动图案扫描、三角剖分、面积、命中测试与 PDF/SVG 导出。
+    public List<List<P2>> EffectiveLoops() {
+        if (HatchStyle == 0 || Loops.Count <= 1) { return Loops; }
+        int m = Loops.Count;
+        List<double> areas = new List<double>();
+        List<P2> probes = new List<P2>();
+        for (int i = 0; i < m; i = i + 1) {
+            areas.Add(Geo.PolygonArea(Loops[i]));
+            probes.Add(HatchEnt.LoopProbe(Loops[i]));
+        }
+        int maxDepth = HatchStyle == 2 ? 0 : 1;
+        List<List<P2>> res = new List<List<P2>>();
+        for (int i = 0; i < m; i = i + 1) {
+            int depth = 0;
+            P2 probe = probes[i];
+            for (int j = 0; j < m; j = j + 1) {
+                if (j == i || areas[j] <= areas[i] + 1e-12) { continue; }
+                if (HatchEnt.LoopContainsPoint(Loops[j], probe)) { depth = depth + 1; }
+            }
+            if (depth <= maxDepth) { res.Add(Loops[i]); }
+        }
+        return res.Count > 0 ? res : Loops;
+    }
+
+    static P2 LoopProbe(List<P2> poly) {
+        if (poly == null || poly.Count == 0) { return new P2(0.0, 0.0); }
+        int n = poly.Count;
+        for (int k = 0; k < n; k = k + 1) {
+            P2 a = poly[k];
+            P2 b = poly[(k + 1) % n];
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len > 1e-9) {
+                double mx = (a.X + b.X) * 0.5;
+                double my = (a.Y + b.Y) * 0.5;
+                double eps = Math.Min(len * 0.05, 1e-3);
+                P2 left = new P2(mx - dy / len * eps, my + dx / len * eps);
+                if (HatchEnt.LoopContainsPoint(poly, left)) { return left; }
+                P2 right = new P2(mx + dy / len * eps, my - dx / len * eps);
+                if (HatchEnt.LoopContainsPoint(poly, right)) { return right; }
+            }
+        }
+        return poly[0];
+    }
+
+    protected override void DoTransform(Xform t) {
+        for (int i = 0; i < Loops.Count; i = i + 1) {
+            List<P2> l = Loops[i];
+            for (int k = 0; k < l.Count; k = k + 1) { l[k] = t.Apply(l[k]); }
+        }
+        double sf = t.ScaleFactor();
+        double newScale = sf > 1e-12 ? Scale * sf : Scale;
+        double newAngle = Geo.NormDeg(t.MapAngle(Angle));
+        if (!IsSolid() && t.Mirrored()) {
+            List<HatchPatLine> src = PatLines();
+            if (src.Count > 0) {
+                double oldCos = Math.Cos(Geo.Rad(Angle));
+                double oldSin = Math.Sin(Geo.Rad(Angle));
+                double invCos = Math.Cos(Geo.Rad(-newAngle));
+                double invSin = Math.Sin(Geo.Rad(-newAngle));
+                double divSc = newScale > 1e-12 ? newScale : 1.0;
+                List<HatchPatLine> refl = new List<HatchPatLine>();
+                for (int i = 0; i < src.Count; i = i + 1) {
+                    HatchPatLine ln = src[i];
+                    double ox0 = ln.OriginX * Scale;
+                    double oy0 = ln.OriginY * Scale;
+                    P2 wOrg = new P2(ox0 * oldCos - oy0 * oldSin, ox0 * oldSin + oy0 * oldCos);
+                    P2 tOrg = t.Apply(wOrg);
+                    double nox = (tOrg.X * invCos - tOrg.Y * invSin) / divSc;
+                    double noy = (tOrg.X * invSin + tOrg.Y * invCos) / divSc;
+                    double a0 = ln.Angle + Angle;
+                    double a1 = t.MapAngle(a0);
+                    double npa = Geo.NormDeg(a1 - newAngle);
+                    double r0 = Geo.Rad(a0);
+                    double c0 = Math.Cos(r0);
+                    double s0 = Math.Sin(r0);
+                    double wdx = (ln.DeltaX * c0 - ln.DeltaY * s0) * Scale;
+                    double wdy = (ln.DeltaX * s0 + ln.DeltaY * c0) * Scale;
+                    double tdx = t.A * wdx + t.B * wdy;
+                    double tdy = t.C * wdx + t.D * wdy;
+                    double r1 = Geo.Rad(a1);
+                    double c1 = Math.Cos(r1);
+                    double s1 = Math.Sin(r1);
+                    double ndx = (tdx * c1 + tdy * s1) / divSc;
+                    double ndy = (-tdx * s1 + tdy * c1) / divSc;
+                    if (ndy < 0.0) { ndy = -ndy; ndx = -ndx; }
+                    HatchPatLine nln = new HatchPatLine(npa, nox, noy, ndx, ndy);
+                    for (int di = 0; di < ln.Dashes.Count; di = di + 1) { nln.Dashes.Add(ln.Dashes[di]); }
+                    refl.Add(nln);
+                }
+                CustomLines = refl;
+            }
+        }
+        Angle = newAngle;
+        Scale = newScale;
+    }
+
+    public List<HatchPatLine> ResolvedPatLines() {
+        return PatLines();
+    }
+
+    List<HatchPatLine> PatLines() {
+        if (CustomLines != null && CustomLines.Count > 0) { return CustomLines; }
+        HatchPatDef reg = HatchEnt.FindCustomPattern(Pattern);
+        if (reg != null && reg.Lines.Count > 0) { return reg.Lines; }
+        List<HatchPatLine> f = new List<HatchPatLine>();
+        double sp = 3.175;
+        if (Pattern == "ANSI31") {
+            f.Add(new HatchPatLine(45.0, 0.0, 0.0, 0.0, sp));
+        } else if (Pattern == "ANSI37") {
+            f.Add(new HatchPatLine(45.0, 0.0, 0.0, 0.0, sp));
+            f.Add(new HatchPatLine(135.0, 0.0, 0.0, 0.0, sp));
+        } else if (Pattern == "NET") {
+            f.Add(new HatchPatLine(0.0, 0.0, 0.0, 0.0, sp));
+            f.Add(new HatchPatLine(90.0, 0.0, 0.0, 0.0, sp));
+        } else if (Pattern == "LINE") {
+            f.Add(new HatchPatLine(0.0, 0.0, 0.0, 0.0, sp));
+        } else if (Pattern == "BRICK") {
+            f.Add(new HatchPatLine(0.0, 0.0, 0.0, 0.0, 3.175));
+            HatchPatLine v = new HatchPatLine(90.0, 0.0, 0.0, 3.175, 6.35);
+            v.Dashes.Add(3.175); v.Dashes.Add(-3.175);
+            f.Add(v);
+        } else if (Pattern == "DASH") {
+            HatchPatLine d = new HatchPatLine(45.0, 0.0, 0.0, 3.175, 3.175);
+            d.Dashes.Add(3.175); d.Dashes.Add(-1.5875);
+            f.Add(d);
+        } else if (Pattern == "DOT") {
+            HatchPatLine dt = new HatchPatLine(0.0, 0.0, 0.0, 1.5875, 3.175);
+            dt.Dashes.Add(0.0); dt.Dashes.Add(-3.175);
+            f.Add(dt);
+        } else if (Pattern == "HONEY") {
+            HatchPatLine h0 = new HatchPatLine(0.0, 0.0, 0.0, 4.7625, 2.7496);
+            h0.Dashes.Add(3.175); h0.Dashes.Add(-6.35);
+            HatchPatLine h1 = new HatchPatLine(120.0, 0.0, 0.0, 4.7625, 2.7496);
+            h1.Dashes.Add(3.175); h1.Dashes.Add(-6.35);
+            HatchPatLine h2 = new HatchPatLine(60.0, 3.175, 0.0, 4.7625, 2.7496);
+            h2.Dashes.Add(3.175); h2.Dashes.Add(-6.35);
+            f.Add(h0); f.Add(h1); f.Add(h2);
+        }
+        return f;
+    }
+
+    // 图案线段（每段 4 个数）。太密时截断并置 TooDense。
+    public List<double> PatternSegments() {
+        if (segCache != null && segVersion == Version) { return segCache; }
+        List<double> outp = new List<double>();
+        TooDense = false;
+        List<HatchPatLine> lines = PatLines();
+        double patCos = Math.Cos(Geo.Rad(Angle));
+        double patSin = Math.Sin(Geo.Rad(Angle));
+        for (int fi = 0; fi < lines.Count; fi = fi + 1) {
+            HatchPatLine ln = lines[fi];
+            double dy = ln.DeltaY * Scale;
+            double dx = ln.DeltaX * Scale;
+            if (dy < 0.0) { dy = -dy; dx = -dx; }
+            if (dy <= 1e-9) { continue; }
+            double ang = Geo.Rad(ln.Angle + Angle);
+            double c = Math.Cos(ang);
+            double s = Math.Sin(ang);
+            // 图案基准点按全局 Angle 旋转
+            double ox0 = ln.OriginX * Scale;
+            double oy0 = ln.OriginY * Scale;
+            double rx = ox0 * patCos - oy0 * patSin;
+            double ry = ox0 * patSin + oy0 * patCos;
+
+            double minV = 1e300;
+            double maxV = -1e300;
+            List<List<P2>> eff = EffectiveLoops();
+            for (int i = 0; i < eff.Count; i = i + 1) {
+                for (int k = 0; k < eff[i].Count; k = k + 1) {
+                    double px = eff[i][k].X - rx;
+                    double py = eff[i][k].Y - ry;
+                    double v = -px * s + py * c;
+                    if (v < minV) { minV = v; }
+                    if (v > maxV) { maxV = v; }
+                }
+            }
+            if ((maxV - minV) / dy > (double)HatchEnt.MaxSegments) { TooDense = true; continue; }
+
+            double patLen = 0.0;
+            for (int di = 0; di < ln.Dashes.Count; di = di + 1) {
+                patLen = patLen + Math.Abs(ln.Dashes[di]) * Scale;
+            }
+            bool hasDash = ln.Dashes.Count > 0 && patLen > 1e-9;
+
+            List<double> xs = new List<double>();
+            long row0 = (long)Math.Ceiling(minV / dy);
+            long row1 = (long)Math.Floor(maxV / dy);
+            for (long row = row0; row <= row1; row = row + 1) {
+                double v = (double)row * dy;
+                xs.Clear();
+                for (int i = 0; i < eff.Count; i = i + 1) {
+                    List<P2> l = eff[i];
+                    int n = l.Count;
+                    for (int k = 0; k < n; k = k + 1) {
+                        P2 a = l[k];
+                        P2 b = l[(k + 1) % n];
+                        double av = -(a.X - rx) * s + (a.Y - ry) * c;
+                        double bv = -(b.X - rx) * s + (b.Y - ry) * c;
+                        if ((av <= v && v < bv) || (bv <= v && v < av)) {
+                            double au = (a.X - rx) * c + (a.Y - ry) * s;
+                            double bu = (b.X - rx) * c + (b.Y - ry) * s;
+                            xs.Add(au + (bu - au) * (v - av) / (bv - av));
+                        }
+                    }
+                }
+                HatchEnt.Sort(xs);
+                for (int k = 0; k + 1 < xs.Count; k = k + 2) {
+                    double u0 = xs[k];
+                    double u1 = xs[k + 1];
+                    if (u1 - u0 <= 1e-9) { continue; }
+                    if (!hasDash) {
+                        outp.Add(rx + u0 * c - v * s); outp.Add(ry + u0 * s + v * c);
+                        outp.Add(rx + u1 * c - v * s); outp.Add(ry + u1 * s + v * c);
+                    } else {
+                        double shift = (double)row * dx;
+                        double tStart = shift + Math.Floor((u0 - shift) / patLen) * patLen;
+                        double pos = tStart;
+                        int guard = 0;
+                        while (pos < u1 - 1e-9 && guard < 20000) {
+                            guard = guard + 1;
+                            for (int di = 0; di < ln.Dashes.Count && pos < u1 - 1e-9; di = di + 1) {
+                                double d = ln.Dashes[di] * Scale;
+                                if (d > 0.0) {
+                                    double s0 = Math.Max(pos, u0);
+                                    double s1 = Math.Min(pos + d, u1);
+                                    if (s1 > s0 + 1e-9) {
+                                        outp.Add(rx + s0 * c - v * s); outp.Add(ry + s0 * s + v * c);
+                                        outp.Add(rx + s1 * c - v * s); outp.Add(ry + s1 * s + v * c);
+                                    }
+                                    pos = pos + d;
+                                } else if (d == 0.0) {
+                                    double dotW = Math.Max(0.05 * Scale, 1e-4);
+                                    if (pos >= u0 - 1e-9 && pos <= u1 + 1e-9) {
+                                        double s0 = Math.Max(pos, u0);
+                                        double s1 = Math.Min(pos + dotW, u1);
+                                        if (s1 > s0) {
+                                            outp.Add(rx + s0 * c - v * s); outp.Add(ry + s0 * s + v * c);
+                                            outp.Add(rx + s1 * c - v * s); outp.Add(ry + s1 * s + v * c);
+                                        }
+                                    }
+                                } else {
+                                    pos = pos + (-d);
+                                }
+                                if (outp.Count / 4 > HatchEnt.MaxSegments) { TooDense = true; break; }
+                            }
+                            if (TooDense) { break; }
+                        }
+                    }
+                    if (outp.Count / 4 > HatchEnt.MaxSegments) { TooDense = true; break; }
+                }
+                if (TooDense) { break; }
+            }
+        }
+        segCache = outp;
+        segVersion = Version;
+        return outp;
+    }
+
+    static void Sort(List<double> v) {
+        for (int i = 1; i < v.Count; i = i + 1) {
+            double x = v[i];
+            int j = i - 1;
+            while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j = j - 1; }
+            v[j + 1] = x;
+        }
+    }
+
+    public override void ComputeBounds(BBox b) {
+        for (int i = 0; i < Loops.Count; i = i + 1) {
+            for (int k = 0; k < Loops[i].Count; k = k + 1) { b.AddPoint(Loops[i][k]); }
+        }
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        // 边界环（选择、导出 SVG 时的轮廓）；图案线由视图与导出另行绘制
+        for (int i = 0; i < Loops.Count; i = i + 1) {
+            List<P2> pl = new List<P2>();
+            for (int k = 0; k < Loops[i].Count; k = k + 1) { pl.Add(Loops[i][k]); }
+            pl.Add(Loops[i][0]);
+            outp.Add(pl);
+        }
+    }
+
+    // 奇偶规则（结合孤岛样式 HatchStyle）：点在有效填充区域内。
+    public bool ContainsPoint(P2 p) {
+        List<List<P2>> eff = EffectiveLoops();
+        bool inside = false;
+        for (int i = 0; i < eff.Count; i = i + 1) {
+            if (HatchEnt.LoopContainsPoint(eff[i], p)) { inside = !inside; }
+        }
+        return inside;
+    }
+
+    public static bool LoopContainsPoint(List<P2> l, P2 p) {
+        bool inside = false;
+        int n = l.Count;
+        for (int k = 0; k < n; k = k + 1) {
+            P2 a = l[k];
+            P2 b = l[(k + 1) % n];
+            if ((a.Y > p.Y) != (b.Y > p.Y)) {
+                double x = a.X + (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y);
+                if (p.X < x) { inside = !inside; }
+            }
+        }
+        return inside;
+    }
+
+    public override double Distance(P2 p, double tol) {
+        if (ContainsPoint(p)) { return 0.0; }
+        return base.Distance(p, tol);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) { }
+
+    // 面积：按有效环集（已应用孤岛样式）外环减孔。
+    public double Area() {
+        List<List<P2>> eff = EffectiveLoops();
+        double total = 0.0;
+        for (int i = 0; i < eff.Count; i = i + 1) {
+            double a = Geo.PolygonArea(eff[i]);
+            int depth = 0;
+            P2 probe = HatchEnt.LoopProbe(eff[i]);
+            for (int j = 0; j < eff.Count; j = j + 1) {
+                if (j == i) { continue; }
+                if (Geo.PolygonArea(eff[j]) <= a + 1e-12) { continue; }
+                if (HatchEnt.LoopContainsPoint(eff[j], probe)) { depth = depth + 1; }
+            }
+            total = total + (depth % 2 == 0 ? a : -a);
+        }
+        return Math.Abs(total);
+    }
+
+    public bool HasBoundaries() {
+        return Associative && BoundaryIds != null && BoundaryIds.Count > 0;
+    }
+
+    // 根据关联边界图元重建填充环（边界移动/拉伸/缩放/夹点修改后自动刷新；若所有边界已删除则自动解除关联）
+    public bool RebuildFromBoundaries(Document doc) {
+        if (!HasBoundaries() || doc == null) { return false; }
+        List<List<P2>> nextLoops = new List<List<P2>>();
+        List<int> aliveIds = new List<int>();
+        for (int i = 0; i < BoundaryIds.Count; i = i + 1) {
+            Entity be = doc.FindById(BoundaryIds[i]);
+            if (be == null) { continue; }
+            List<P2> lp = HatchEnt.LoopOf(be);
+            if (lp != null && lp.Count >= 3) {
+                nextLoops.Add(lp);
+                aliveIds.Add(be.Id);
+            }
+        }
+        if (nextLoops.Count == 0) {
+            Associative = false;
+            BoundaryIds.Clear();
+            return false;
+        }
+        Loops = nextLoops;
+        BoundaryIds = aliveIds;
+        segCache = null;
+        segVersion = -1;
+        GeometryChanged();
+        return true;
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        JsonValue ls = JsonValue.NewArray();
+        for (int i = 0; i < Loops.Count; i = i + 1) {
+            JsonValue l = JsonValue.NewArray();
+            for (int k = 0; k < Loops[i].Count; k = k + 1) { l.Append(Entity.PointJson(Loops[i][k])); }
+            ls.Append(l);
+        }
+        o.Put("loops", ls);
+        o.PutStr("pat", Pattern);
+        o.PutDouble("sc", Scale);
+        o.PutDouble("ang", Angle);
+        if (HatchStyle != 0) { o.PutInt("style", HatchStyle); }
+        if (Associative && BoundaryIds != null && BoundaryIds.Count > 0) {
+            o.PutBool("assoc", true);
+            JsonValue ba = JsonValue.NewArray();
+            for (int i = 0; i < BoundaryIds.Count; i = i + 1) { ba.AppendInt(BoundaryIds[i]); }
+            o.Put("bnds", ba);
+        }
+        if (CustomLines != null && CustomLines.Count > 0) {
+            JsonValue pl = JsonValue.NewArray();
+            for (int i = 0; i < CustomLines.Count; i = i + 1) { pl.Append(CustomLines[i].ToJson()); }
+            o.Put("patlines", pl);
+        }
+    }
+
+    public static HatchEnt FromJson(JsonValue o) {
+        List<List<P2>> loops = new List<List<P2>>();
+        JsonValue ls = o.Get("loops");
+        if (ls != null && ls.IsArray()) {
+            for (int i = 0; i < ls.Count(); i = i + 1) {
+                JsonValue l = ls.At(i);
+                if (l == null || !l.IsArray()) { continue; }
+                List<P2> pts = new List<P2>();
+                for (int k = 0; k < l.Count(); k = k + 1) {
+                    JsonValue pa = l.At(k);
+                    if (pa == null || !pa.IsArray() || pa.Count() < 2) { continue; }
+                    JsonValue x = pa.At(0);
+                    JsonValue y = pa.At(1);
+                    if (x == null || y == null) { continue; }
+                    pts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0)));
+                }
+                loops.Add(pts);
+            }
+        }
+        string rawPat = o.Str("pat", "SOLID");
+        HatchEnt h = new HatchEnt(loops, rawPat, o.Double("sc", 1.0), o.Double("ang", 0.0));
+        if (h.Pattern == "") { h.Pattern = "SOLID"; }
+        int st = o.Int("style", 0);
+        h.HatchStyle = st >= 0 && st <= 2 ? st : 0;
+        h.Associative = o.Bool("assoc", false);
+        JsonValue ba = o.Get("bnds");
+        if (ba != null && ba.IsArray()) {
+            for (int i = 0; i < ba.Count(); i = i + 1) {
+                JsonValue bv = ba.At(i);
+                if (bv != null) { h.BoundaryIds.Add((int)bv.AsLong(0)); }
+            }
+        }
+        JsonValue pl = o.Get("patlines");
+        if (pl != null && pl.IsArray() && pl.Count() > 0) {
+            h.CustomLines = new List<HatchPatLine>();
+            for (int i = 0; i < pl.Count(); i = i + 1) {
+                HatchPatLine ln = HatchPatLine.FromJson(pl.At(i));
+                if (ln != null) { h.CustomLines.Add(ln); }
+            }
+            if (h.CustomLines.Count > 0) {
+                string rawUp = rawPat != null ? rawPat.Trim().ToUpper() : "";
+                if (rawUp != "") { h.Pattern = rawUp; }
+                // 仅注册非内置自定义图案名，避免镜像/DXF内联版 ANSI31 等覆盖全局内置图案表
+                if (rawUp != "" && rawUp != "_USER" && rawUp != "USER" && HatchEnt.CanonicalPattern(rawUp) == "") {
+                    HatchPatDef def = new HatchPatDef(rawUp, "");
+                    for (int i = 0; i < h.CustomLines.Count; i = i + 1) { def.Lines.Add(h.CustomLines[i].Copy()); }
+                    HatchEnt.RegisterPattern(def);
+                }
+            }
+        }
+        h.ReadBase(o);
+        return h;
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Pattern|" + Pattern);
+        outp.Add("Area|" + Geo.Fmt(Area()));
+        outp.Add("Scale|" + Geo.Fmt(Scale));
+        outp.Add("Angle|" + Geo.FmtPrec(Angle, 2) + "°");
+    }
+
+    // 闭合对象 → 边界环（多段线弧段与圆按尺寸离散）。开放对象返回 null。
+    public static List<P2> LoopOf(Entity e) {
+        List<P2> outp = new List<P2>();
+        if (e is CircleEnt) {
+            CircleEnt c = (CircleEnt)e;
+            Entity.ArcPoints(outp, c.C, c.R, 0.0, 360.0, c.R / 500.0);
+            outp.RemoveAt(outp.Count - 1);
+            return outp;
+        }
+        if (e is PolyEnt && ((PolyEnt)e).Closed) {
+            List<Prim> prims = Kernel.PrimsOf(e);
+            BBox b = e.Bounds();
+            double tol = Math.Max(b.Width(), b.Height()) / 1000.0;
+            for (int i = 0; i < prims.Count; i = i + 1) { Kernel.Tessellate(prims[i], tol, outp, i == 0); }
+            if (outp.Count > 1 && outp[0].DistTo(outp[outp.Count - 1]) < 1e-9) { outp.RemoveAt(outp.Count - 1); }
+            return outp;
+        }
+        if (e is EllipseEnt && ((EllipseEnt)e).IsFull()) {
+            EllipseEnt el = (EllipseEnt)e;
+            List<P2> pts = el.SamplePoints(Math.Max(el.MajorLen() / 500.0, 1e-4));
+            if (pts.Count > 1 && pts[0].DistTo(pts[pts.Count - 1]) < 1e-6) { pts.RemoveAt(pts.Count - 1); }
+            return pts.Count >= 3 ? pts : null;
+        }
+        if (e is SplineEnt && ((SplineEnt)e).Closed) {
+            List<P2> pts = ((SplineEnt)e).SamplePoints(0.0);
+            if (pts.Count > 1 && pts[0].DistTo(pts[pts.Count - 1]) < 1e-6) { pts.RemoveAt(pts.Count - 1); }
+            return pts.Count >= 3 ? pts : null;
+        }
+        return null;
+    }
+
+    // ---- BHATCH 内部点边界追踪（平面布置 + 半边 DCEL + 孤岛检测）----
+
+    static bool IsBoundaryCandidate(Entity e) {
+        if (e is HatchEnt || e is DimBase || e is TextEnt || e is MTextEnt || e is XlineEnt
+            || e is ToleranceEnt || e is TableEnt || e is LeaderEnt || e is WipeoutEnt || e is ImageEnt) {
+            return false;
+        }
+        return true;
+    }
+
+    static void CollectBoundaryEntityPrims(Document doc, Entity e, List<Prim> prims, List<BBox> boxes, int maxPrims, int depth) {
+        if (prims.Count >= maxPrims || !doc.IsVisible(e) || !HatchEnt.IsBoundaryCandidate(e)) { return; }
+        if (e is InsertEnt) {
+            if (depth >= 8) { return; }
+            List<Entity> sub = ((InsertEnt)e).World();
+            for (int i = 0; i < sub.Count && prims.Count < maxPrims; i = i + 1) {
+                Entity part = sub[i];
+                if (part.Layer != "0" && !doc.IsVisible(part)) { continue; }
+                HatchEnt.CollectBoundaryEntityPrims(doc, part, prims, boxes, maxPrims, depth + 1);
+            }
+            return;
+        }
+        List<Prim> ps = Kernel.PrimsOf(e);
+        for (int k = 0; k < ps.Count && prims.Count < maxPrims; k = k + 1) {
+            Prim q = ps[k];
+            if (q.InfMode != 0 || q.Length() < 1e-6) { continue; }
+            if (q.IsFullCircle()) {
+                Prim h1 = Prim.Arc(q.C, q.R, q.A0, 180.0);
+                Prim h2 = Prim.Arc(q.C, q.R, q.A0 + 180.0, 180.0);
+                HatchEnt.AddBoundaryPrim(h1, prims, boxes);
+                HatchEnt.AddBoundaryPrim(h2, prims, boxes);
+            } else {
+                HatchEnt.AddBoundaryPrim(q, prims, boxes);
+            }
+        }
+    }
+
+    static void QuickSortBoundaryPrims(List<Prim> prims, List<BBox> boxes, int lo, int hi) {
+        if (lo >= hi) { return; }
+        int i = lo;
+        int j = hi;
+        double pivot = boxes[(lo + hi) / 2].MinX;
+        while (i <= j) {
+            while (boxes[i].MinX < pivot) { i = i + 1; }
+            while (boxes[j].MinX > pivot) { j = j - 1; }
+            if (i <= j) {
+                Prim tp = prims[i]; prims[i] = prims[j]; prims[j] = tp;
+                BBox tb = boxes[i]; boxes[i] = boxes[j]; boxes[j] = tb;
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if (lo < j) { HatchEnt.QuickSortBoundaryPrims(prims, boxes, lo, j); }
+        if (i < hi) { HatchEnt.QuickSortBoundaryPrims(prims, boxes, i, hi); }
+    }
+
+    static long CellKey(long cx, long cy) {
+        return ((cx & 0xFFFFFFFFL) << 32) | (cy & 0xFFFFFFFFL);
+    }
+
+    static int InternVertexFast(List<P2> verts, Dictionary<long, List<int>> grid, P2 p, double tol) {
+        double inv = 1.0 / tol;
+        long cx = (long)Math.Floor(p.X * inv);
+        long cy = (long)Math.Floor(p.Y * inv);
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            for (int dy = -1; dy <= 1; dy = dy + 1) {
+                long k = HatchEnt.CellKey(cx + (long)dx, cy + (long)dy);
+                if (!grid.ContainsKey(k)) { continue; }
+                List<int> bucket = grid[k];
+                for (int i = 0; i < bucket.Count; i = i + 1) {
+                    int idx = bucket[i];
+                    if (verts[idx].DistTo(p) <= tol) { return idx; }
+                }
+            }
+        }
+        int newIdx = verts.Count;
+        verts.Add(p.Copy());
+        long own = HatchEnt.CellKey(cx, cy);
+        if (!grid.ContainsKey(own)) { grid.Add(own, new List<int>()); }
+        grid[own].Add(newIdx);
+        return newIdx;
+    }
+
+    public static List<List<P2>> TraceBoundary(Document doc, P2 seed) {
+        List<List<P2>> result = new List<List<P2>>();
+        if (doc == null || seed == null) { return result; }
+        int maxPrims = 4000;
+        // 1. 收集局部可见有限边界原语：大图纸按 seed 局部扩展 R-tree 探测窗 + 四向围合，避免线性扫描漏检或全图求交
+        List<Prim> prims = new List<Prim>();
+        List<BBox> boxes = new List<BBox>();
+        if (doc.Entities.Count <= 512) {
+            for (int i = 0; i < doc.Entities.Count && prims.Count < maxPrims; i = i + 1) {
+                HatchEnt.CollectBoundaryEntityPrims(doc, doc.Entities[i], prims, boxes, maxPrims, 0);
+            }
+        } else {
+            BBox ext = doc.Extents();
+            double span = ext.Empty ? 200.0 : Math.Max(ext.Width(), ext.Height());
+            if (span < 20.0) { span = 20.0; }
+            double r = Math.Max(16.0, span * 0.02);
+            Dictionary<int, bool> seenEnt = new Dictionary<int, bool>();
+            BBox enclosure = new BBox();
+            bool hitPosX = false; bool hitNegX = false; bool hitPosY = false; bool hitNegY = false;
+            for (int step = 0; step < 12 && prims.Count < maxPrims; step = step + 1) {
+                BBox qbox = BBox.FromCorners(seed.X - r, seed.Y - r, seed.X + r, seed.Y + r);
+                List<Entity> cands = doc.Query(qbox);
+                for (int ci = 0; ci < cands.Count && prims.Count < maxPrims; ci = ci + 1) {
+                    Entity e = cands[ci];
+                    if (seenEnt.ContainsKey(e.Id) || !doc.IsVisible(e) || !HatchEnt.IsBoundaryCandidate(e)) { continue; }
+                    seenEnt.Add(e.Id, true);
+                    HatchEnt.CollectBoundaryEntityPrims(doc, e, prims, boxes, maxPrims, 0);
+                    BBox eb = e.Bounds();
+                    if (!eb.Empty) {
+                        if (eb.MinY <= seed.Y + 1e-6 && eb.MaxY >= seed.Y - 1e-6) {
+                            if (eb.MaxX >= seed.X) { hitPosX = true; enclosure.AddBox(eb); }
+                            if (eb.MinX <= seed.X) { hitNegX = true; enclosure.AddBox(eb); }
+                        }
+                        if (eb.MinX <= seed.X + 1e-6 && eb.MaxX >= seed.X - 1e-6) {
+                            if (eb.MaxY >= seed.Y) { hitPosY = true; enclosure.AddBox(eb); }
+                            if (eb.MinY <= seed.Y) { hitNegY = true; enclosure.AddBox(eb); }
+                        }
+                    }
+                }
+                if (hitPosX && hitNegX && hitPosY && hitNegY && !enclosure.Empty) {
+                    // 一次补全围合盒内的远端边壁（例如长走廊端墙）
+                    List<Entity> rest = doc.Query(enclosure.Inflate(1e-3));
+                    for (int ri = 0; ri < rest.Count && prims.Count < maxPrims; ri = ri + 1) {
+                        Entity re = rest[ri];
+                        if (seenEnt.ContainsKey(re.Id)) { continue; }
+                        seenEnt.Add(re.Id, true);
+                        HatchEnt.CollectBoundaryEntityPrims(doc, re, prims, boxes, maxPrims, 0);
+                    }
+                    break;
+                }
+                if (r >= span * 1.5) { break; }
+                r = r * 2.0;
+            }
+        }
+        if (prims.Count == 0) { return result; }
+
+        // 2. X 轴 Sweep-and-Prune 排序裁剪求交，将原语切分为互不相交的原子段
+        HatchEnt.QuickSortBoundaryPrims(prims, boxes, 0, prims.Count - 1);
+        List<List<double>> splits = new List<List<double>>();
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            List<double> ts = new List<double>();
+            ts.Add(0.0); ts.Add(1.0);
+            splits.Add(ts);
+        }
+        List<P2> xs = new List<P2>();
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            BBox bi = boxes[i];
+            double maxXi = bi.MaxX;
+            for (int j = i + 1; j < prims.Count; j = j + 1) {
+                BBox bj = boxes[j];
+                if (bj.MinX > maxXi) { break; }
+                if (bj.MaxY < bi.MinY || bj.MinY > bi.MaxY) { continue; }
+                xs.Clear();
+                Kernel.Intersect(prims[i], prims[j], false, false, xs);
+                for (int k = 0; k < xs.Count; k = k + 1) {
+                    P2 x = xs[k];
+                    double ti = HatchEnt.NormUnitParam(prims[i], x);
+                    double tj = HatchEnt.NormUnitParam(prims[j], x);
+                    if (ti > 1e-7 && ti < 1.0 - 1e-7) { splits[i].Add(ti); }
+                    if (tj > 1e-7 && tj < 1.0 - 1e-7) { splits[j].Add(tj); }
+                }
+            }
+        }
+
+        List<P2> verts = new List<P2>();
+        Dictionary<long, List<int>> vertGrid = new Dictionary<long, List<int>>();
+        List<BhEdge> edges = new List<BhEdge>();
+        Dictionary<long, List<int>> edgeBuckets = new Dictionary<long, List<int>>();
+        double weldTol = 1e-5;
+        for (int i = 0; i < prims.Count; i = i + 1) {
+            Prim q = prims[i];
+            List<double> ts = splits[i];
+            HatchEnt.Sort(ts);
+            double prev = ts[0];
+            for (int k = 1; k < ts.Count; k = k + 1) {
+                double cur = ts[k];
+                if (cur - prev <= 1e-7) { continue; }
+                Prim sub = HatchEnt.SubPrim(q, prev, cur);
+                prev = cur;
+                if (sub == null || sub.Length() < 1e-5) { continue; }
+                int u = HatchEnt.InternVertexFast(verts, vertGrid, sub.Start(), weldTol);
+                int v = HatchEnt.InternVertexFast(verts, vertGrid, sub.End(), weldTol);
+                if (u == v) { continue; }
+                P2 mid = sub.PointAt(0.5);
+                int ea = u < v ? u : v;
+                int eb = u < v ? v : u;
+                long ekey = (((long)ea) << 32) | (long)eb;
+                bool dup = false;
+                if (edgeBuckets.ContainsKey(ekey)) {
+                    List<int> ebList = edgeBuckets[ekey];
+                    for (int ei = 0; ei < ebList.Count; ei = ei + 1) {
+                        if (edges[ebList[ei]].Mid.DistTo(mid) < 1e-4) { dup = true; break; }
+                    }
+                }
+                if (dup) { continue; }
+                int newEdgeIdx = edges.Count;
+                BhEdge be = new BhEdge();
+                be.Q = sub;
+                be.U = u;
+                be.V = v;
+                be.Mid = mid;
+                edges.Add(be);
+                if (!edgeBuckets.ContainsKey(ekey)) { edgeBuckets.Add(ekey, new List<int>()); }
+                edgeBuckets[ekey].Add(newEdgeIdx);
+            }
+        }
+        if (edges.Count < 2) { return result; }
+
+        // 3. 迭代裁剪悬挂分支（度 <= 1 的端点不可能参与闭合边界）
+        int[] deg = new int[verts.Count];
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = 0; i < deg.Length; i = i + 1) { deg[i] = 0; }
+            for (int i = 0; i < edges.Count; i = i + 1) {
+                if (edges[i].Alive) { deg[edges[i].U] = deg[edges[i].U] + 1; deg[edges[i].V] = deg[edges[i].V] + 1; }
+            }
+            for (int i = 0; i < edges.Count; i = i + 1) {
+                if (edges[i].Alive && (deg[edges[i].U] <= 1 || deg[edges[i].V] <= 1)) {
+                    edges[i].Alive = false;
+                    changed = true;
+                }
+            }
+        }
+
+        // 4. 构建半边表，在每个顶点按 (出发切角, 有符号曲率) 逆时针排序
+        List<BhHalf> halfs = new List<BhHalf>();
+        List<List<int>> outEdges = new List<List<int>>();
+        for (int i = 0; i < verts.Count; i = i + 1) { outEdges.Add(new List<int>()); }
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            if (!edges[i].Alive) { continue; }
+            BhEdge be = edges[i];
+            Prim q = be.Q;
+            P2 t0 = q.TangentAt(0.0);
+            P2 t1 = q.TangentAt(1.0);
+            double curv = !q.IsArc ? 0.0 : (q.Rev ? -1.0 / q.R : 1.0 / q.R);
+
+            int h0Id = halfs.Count;
+            BhHalf h0 = new BhHalf();
+            h0.U = be.U; h0.V = be.V; h0.Q = q; h0.Forward = true;
+            h0.DeptAng = Math.Atan2(t0.Y, t0.X);
+            h0.Curvature = curv;
+            halfs.Add(h0);
+            outEdges[be.U].Add(h0Id);
+
+            int h1Id = halfs.Count;
+            BhHalf h1 = new BhHalf();
+            h1.U = be.V; h1.V = be.U; h1.Q = q; h1.Forward = false;
+            h1.DeptAng = Math.Atan2(-t1.Y, -t1.X);
+            h1.Curvature = -curv;
+            halfs.Add(h1);
+            outEdges[be.V].Add(h1Id);
+        }
+        if (halfs.Count == 0) { return result; }
+
+        for (int vi = 0; vi < outEdges.Count; vi = vi + 1) {
+            List<int> list = outEdges[vi];
+            for (int i = 1; i < list.Count; i = i + 1) {
+                int key = list[i];
+                int j = i - 1;
+                while (j >= 0 && HatchEnt.HalfAfter(halfs[list[j]], halfs[key])) {
+                    list[j + 1] = list[j];
+                    j = j - 1;
+                }
+                list[j + 1] = key;
+            }
+        }
+
+        // next(h)：到达 h.V 后从孪生半边 twin(h) 顺时针退一步（即左转贴紧当前面）
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            int twin = (hi % 2 == 0) ? hi + 1 : hi - 1;
+            List<int> adj = outEdges[halfs[hi].V];
+            int idx = -1;
+            for (int k = 0; k < adj.Count; k = k + 1) {
+                if (adj[k] == twin) { idx = k; break; }
+            }
+            if (idx >= 0 && adj.Count > 0) {
+                halfs[hi].Next = adj[(idx - 1 + adj.Count) % adj.Count];
+            }
+        }
+
+        // 5. 遍历所有面环，离散并计算有符号面积
+        List<BhFace> posFaces = new List<BhFace>();
+        for (int hi = 0; hi < halfs.Count; hi = hi + 1) {
+            if (halfs[hi].Visited || halfs[hi].Next < 0) { continue; }
+            List<int> cycle = new List<int>();
+            int cur = hi;
+            int guard = 0;
+            while (cur >= 0 && !halfs[cur].Visited && guard <= halfs.Count) {
+                halfs[cur].Visited = true;
+                cycle.Add(cur);
+                cur = halfs[cur].Next;
+                guard = guard + 1;
+            }
+            if (cur != hi || cycle.Count < 2) { continue; }
+            List<P2> poly = new List<P2>();
+            for (int ci = 0; ci < cycle.Count; ci = ci + 1) {
+                BhHalf hh = halfs[cycle[ci]];
+                HatchEnt.AppendHalfPoints(hh, poly);
+            }
+            if (poly.Count > 1 && poly[0].DistTo(poly[poly.Count - 1]) < 1e-7) {
+                poly.RemoveAt(poly.Count - 1);
+            }
+            if (poly.Count < 3) { continue; }
+            double sa = HatchEnt.SignedArea(poly);
+            if (sa > 1e-6) {
+                BhFace f = new BhFace();
+                f.Poly = poly;
+                f.SignedArea = sa;
+                posFaces.Add(f);
+            }
+        }
+        if (posFaces.Count == 0) { return result; }
+
+        // 6. 选包含 seed 且面积最小的正向面作为外边界
+        int outerIdx = -1;
+        double bestArea = 1e300;
+        for (int i = 0; i < posFaces.Count; i = i + 1) {
+            if (HatchEnt.LoopContainsPoint(posFaces[i].Poly, seed)) {
+                if (posFaces[i].SignedArea < bestArea) {
+                    bestArea = posFaces[i].SignedArea;
+                    outerIdx = i;
+                }
+            }
+        }
+        if (outerIdx < 0) { return result; }
+        BhFace outer = posFaces[outerIdx];
+        result.Add(outer.Poly);
+
+        // 7. 孤岛（孔）检测：落在 outer 内、但不含 seed 且处于第 1 层嵌套的闭合面
+        List<int> insideCandidates = new List<int>();
+        for (int i = 0; i < posFaces.Count; i = i + 1) {
+            if (i == outerIdx) { continue; }
+            if (posFaces[i].SignedArea >= outer.SignedArea - 1e-6) { continue; }
+            if (HatchEnt.LoopContainsPoint(posFaces[i].Poly, seed)) { continue; }
+            P2 probe = HatchEnt.FaceProbe(posFaces[i].Poly);
+            if (HatchEnt.LoopContainsPoint(outer.Poly, probe)) {
+                insideCandidates.Add(i);
+            }
+        }
+        for (int ci = 0; ci < insideCandidates.Count; ci = ci + 1) {
+            int idx = insideCandidates[ci];
+            P2 probe = HatchEnt.FaceProbe(posFaces[idx].Poly);
+            bool nestedInAnotherHole = false;
+            for (int cj = 0; cj < insideCandidates.Count; cj = cj + 1) {
+                if (ci == cj) { continue; }
+                if (HatchEnt.LoopContainsPoint(posFaces[insideCandidates[cj]].Poly, probe)) {
+                    nestedInAnotherHole = true;
+                    break;
+                }
+            }
+            if (!nestedInAnotherHole) { result.Add(posFaces[idx].Poly); }
+        }
+        return result;
+    }
+
+    static void AddBoundaryPrim(Prim q, List<Prim> prims, List<BBox> boxes) {
+        prims.Add(q);
+        BBox b = new BBox();
+        Kernel.AddBounds(q, b);
+        boxes.Add(b.Inflate(1e-5));
+    }
+
+    static double NormUnitParam(Prim q, P2 x) {
+        double t = q.ParamOf(x);
+        if (!q.IsArc) { return t; }
+        if (q.Rev) {
+            double raw = 1.0 - t;
+            if (raw < 0.0 && raw > -1e-6) { raw = 0.0; }
+            return 1.0 - raw;
+        }
+        return t;
+    }
+
+    static Prim SubPrim(Prim q, double t0, double t1) {
+        if (!q.IsArc) { return Prim.Seg(q.PointAt(t0), q.PointAt(t1)); }
+        double span = q.Sweep * (t1 - t0);
+        if (span <= 1e-6) { return null; }
+        if (q.Rev) {
+            double aStart = q.A0 + q.Sweep * (1.0 - t1);
+            Prim p = Prim.Arc(q.C, q.R, aStart, span);
+            p.Rev = true;
+            return p;
+        }
+        return Prim.Arc(q.C, q.R, q.A0 + q.Sweep * t0, span);
+    }
+
+    static bool HalfAfter(BhHalf a, BhHalf b) {
+        if (Math.Abs(a.DeptAng - b.DeptAng) > 1e-6) { return a.DeptAng > b.DeptAng; }
+        return a.Curvature > b.Curvature;
+    }
+
+    static void AppendHalfPoints(BhHalf hh, List<P2> outp) {
+        Prim q = hh.Q;
+        if (!q.IsArc) {
+            if (outp.Count == 0) { outp.Add(hh.Forward ? q.Start() : q.End()); }
+            outp.Add(hh.Forward ? q.End() : q.Start());
+            return;
+        }
+        double tol = Math.Max(q.R / 500.0, 1e-4);
+        int n = (int)Math.Ceiling(q.Sweep / 4.0);
+        if (q.R > tol) {
+            double step = 2.0 * Math.Acos(1.0 - tol / q.R);
+            int nn = (int)Math.Ceiling(Geo.Rad(q.Sweep) / step);
+            if (nn > n) { n = nn; }
+        }
+        if (n < 2) { n = 2; }
+        if (n > 360) { n = 360; }
+        int startI = outp.Count == 0 ? 0 : 1;
+        for (int i = startI; i <= n; i = i + 1) {
+            double t = (double)i / (double)n;
+            if (!hh.Forward) { t = 1.0 - t; }
+            outp.Add(q.PointAt(t));
+        }
+    }
+
+    static double SignedArea(List<P2> pts) {
+        double s = 0.0;
+        int n = pts.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            P2 p = pts[i];
+            P2 q = pts[(i + 1) % n];
+            s = s + p.X * q.Y - q.X * p.Y;
+        }
+        return s / 2.0;
+    }
+
+    static P2 FaceProbe(List<P2> poly) {
+        P2 a = poly[0];
+        P2 b = poly[1];
+        double mx = (a.X + b.X) / 2.0;
+        double my = (a.Y + b.Y) / 2.0;
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len > 1e-9) {
+            double eps = Math.Min(len * 0.05, 1e-3);
+            P2 left = new P2(mx - dy / len * eps, my + dx / len * eps);
+            if (HatchEnt.LoopContainsPoint(poly, left)) { return left; }
+        }
+        double cx = 0.0; double cy = 0.0;
+        for (int i = 0; i < poly.Count; i = i + 1) { cx = cx + poly[i].X; cy = cy + poly[i].Y; }
+        return new P2(cx / (double)poly.Count, cy / (double)poly.Count);
+    }
+}

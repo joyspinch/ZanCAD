@@ -1,0 +1,10 @@
+using System;
+
+public class BatchCli {
+    static int Main(string[] args) {
+        BatchResult r = BatchRunner.Execute(args);
+        if (r.Output != "") { Console.WriteLine(r.Output); }
+        if (r.Error != "") { Console.ErrorWriteLine(r.Error); }
+        return r.ExitCode;
+    }
+}
