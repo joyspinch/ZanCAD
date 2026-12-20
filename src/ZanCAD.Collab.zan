@@ -1,0 +1,90 @@
+using System;
+using System.Collections.Generic;
+using Zan.Account;
+using Zan.Collab;
+
+// ZanCAD 实时 WebSocket 多人协同绘图接线（基于 Zan.Collab.CollabLiveSession）：
+//   - 命令用法：ACCOUNT collab [roomId] | ACCOUNT collab push | ACCOUNT collab sync | ACCOUNT collab leave；
+//   - 通过 AccountReleaseConfig.Current().ResolveCollabServerUrl(...) 自动连接内置或私有化协同服务；
+//   - 复用 CadCollabBridge 将图纸快照/图层/图元操作经 WebSocket 广播与远端拉取应用到 ed.Doc。
+partial class ZanCAD {
+    CollabLiveSession? liveCollab;
+
+    async void JoinCadLiveCollabAsync(string roomId) {
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string wsUrl = rel.ResolveCollabServerUrl("ws://127.0.0.1:9641/ws");
+        string jwt = CadAccountManager.ResolveCollabJwt(dataDir);
+        string rid = (roomId == null || roomId.Trim() == "") ? "cad-room-1" : roomId.Trim();
+
+        if (this.liveCollab != null) {
+            await this.liveCollab.DisconnectAsync();
+            this.liveCollab = null;
+        }
+        CollabLiveSession sess = new CollabLiveSession(CadCollabBridge.ProductId, rid);
+        bool ok = await sess.ConnectAndJoinAsync(wsUrl, jwt, 0L);
+        this.liveCollab = sess;
+        if (!ok) {
+            ed.Say("ZanCAD 协同连接失败：" + sess.lastError);
+            ed.Touch();
+            return;
+        }
+
+        int applied = 0;
+        if (sess.pendingCatchupOps != null && ed.Doc != null) {
+            for (int i = 0; i < sess.pendingCatchupOps.Count; i = i + 1) {
+                if (CadCollabBridge.ApplyRemoteOpToDocument(ed.Doc, sess.pendingCatchupOps[i])) {
+                    applied = applied + 1;
+                }
+            }
+        }
+        ed.Say("ZanCAD 实时协同已连接：房间 " + sess.roomId + " · 在线 " + Convert.ToString(sess.memberCount)
+            + " 人 · r" + Convert.ToString(sess.revision)
+            + (applied > 0 ? (" · 已追平 " + Convert.ToString(applied) + " 条图元变更") : ""));
+        ed.Touch();
+    }
+
+    async void PushCadLiveCollabSnapshotAsync() {
+        if (this.liveCollab == null || !this.liveCollab.IsLive()) {
+            ed.Say("尚未连接协同房间，请先执行 ACCOUNT collab [房间号]");
+            return;
+        }
+        if (ed.Doc == null) { return; }
+        string payload = CadCollabBridge.EncodeDocumentSnapshot(ed.Doc);
+        long seq = await this.liveCollab.SendOpAsync(CadCollabBridge.OpSnapshot, payload);
+        if (seq > 0L) {
+            ed.Say("已向房间 " + this.liveCollab.roomId + " 广播当前图纸快照（seq=" + Convert.ToString(seq) + "）");
+        }
+        await this.PollCadLiveCollabAsync();
+    }
+
+    async void PollCadLiveCollabAsync() {
+        if (this.liveCollab == null || !this.liveCollab.IsLive()) {
+            ed.Say("尚未连接协同房间");
+            return;
+        }
+        List<CollabEnvelope> frames = await this.liveCollab.PollAsync(25, 16);
+        int applied = 0;
+        for (int i = 0; i < frames.Count; i = i + 1) {
+            CollabEnvelope f = frames[i];
+            if (f != null && f.type == "op" && f.op != null && ed.Doc != null) {
+                if (CadCollabBridge.ApplyRemoteOpToDocument(ed.Doc, f.op)) {
+                    applied = applied + 1;
+                }
+            }
+        }
+        ed.Say("ZanCAD 协同同步完成：房间 " + this.liveCollab.roomId
+            + " · r" + Convert.ToString(this.liveCollab.revision)
+            + " · 应用 " + Convert.ToString(applied) + " 条远端变更");
+        ed.Touch();
+    }
+
+    async void LeaveCadLiveCollabAsync() {
+        if (this.liveCollab != null) {
+            await this.liveCollab.DisconnectAsync();
+            this.liveCollab = null;
+        }
+        ed.Say("已断开 ZanCAD 实时协同（本地图纸继续离线可用）");
+        ed.Touch();
+    }
+}

@@ -1,0 +1,330 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Account;
+using Zan.Collab;
+using Zan.Json;
+
+// ZanCAD 统一账户与实时协同领域桥接器（headless，零 GUI 依赖，原生适配新版 Zan.* 拆分包）：
+//   - CadAccountManager：对接 Zan.Account，评估 zan_cad / zan_suite 权益并获取协同短令牌 JWT；
+//   - CadCollabDocState：与 .zcad 文档 JSON 格式完全兼容的轻量图纸协同状态模型；
+//   - CadCollabBridge：将 CAD 图层/图元/整图快照操作编码为 Zan.Collab 通用协议并应用到图纸状态。
+public static class CadAccountManager {
+    public const string ProductId = "zan_cad";
+
+    public static string DefaultDataDir() {
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home == "") { home = Environment.GetEnvironmentVariable("USERPROFILE"); }
+        if (home == null || home == "") { return ".zancad"; }
+        return Path.Combine(home, ".zancad");
+    }
+
+    public static AccountSession? LoadSession(string dataDir) {
+        string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
+        return AccountSessionStore.Load(dir);
+    }
+
+    public static AccountEntitlement LoadEntitlement(string dataDir, long nowUnix) {
+        AccountSession? sess = CadAccountManager.LoadSession(dataDir);
+        if (sess == null || !sess.IsAuthenticated()) {
+            return AccountEntitlement.CommunityDefault(CadAccountManager.ProductId);
+        }
+        return sess.EffectiveEntitlementVerified(CadAccountManager.ProductId, nowUnix, null, false);
+    }
+
+    // 商业功能服务端强校验入口（基础绘图编辑免登录离线可用；collab/ai/cloud_sync 走服务端实时校验+签名宽限）。
+    public static async AccountEntitlementVerifyResult VerifyCommercialFeatureAsync(
+        string dataDir, string featureKey, bool requireOnline) {
+        string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
+        AccountSession? sess = CadAccountManager.LoadSession(dir);
+        return await AccountEntitlementGuard.CheckCommercialFeatureAsync(
+            sess, CadAccountManager.ProductId, featureKey, dir, null, requireOnline);
+    }
+
+    public static string ResolveCollabJwt(string dataDir) {
+        AccountSession? sess = CadAccountManager.LoadSession(dataDir);
+        if (sess == null || !sess.IsAuthenticated()) { return ""; }
+        return sess.ResolveCollabBearer();
+    }
+}
+
+public class CadCollabLayer {
+    public string name = "0";
+    public int color = 0;
+
+    public CadCollabLayer(string layerName, int layerColor) {
+        this.name = layerName == null || layerName == "" ? "0" : layerName;
+        this.color = layerColor;
+    }
+}
+
+public class CadCollabDocState {
+    public string currentLayer = "0";
+    public int nextId = 1;
+    public List<CadCollabLayer> layers;
+    public List<JsonValue> entities;
+
+    public CadCollabDocState() {
+        this.layers = new List<CadCollabLayer>();
+        this.entities = new List<JsonValue>();
+        this.layers.Add(new CadCollabLayer("0", -1));
+    }
+
+    public CadCollabLayer? FindLayer(string name) {
+        if (name == null || name == "") { return null; }
+        for (int i = 0; i < this.layers.Count; i = i + 1) {
+            if (this.layers[i].name == name) { return this.layers[i]; }
+        }
+        return null;
+    }
+
+    public CadCollabLayer EnsureLayer(string name, int color) {
+        CadCollabLayer? existing = this.FindLayer(name);
+        if (existing != null) { return existing; }
+        CadCollabLayer created = new CadCollabLayer(name, color);
+        this.layers.Add(created);
+        return created;
+    }
+
+    public bool AddEntityJson(string entityJson) {
+        if (entityJson == null || entityJson == "") { return false; }
+        JsonValue? eo = null;
+        try {
+            eo = JsonValue.Parse(entityJson);
+        } catch (Exception) {
+            return false;
+        }
+        if (eo == null || !eo.IsObject()) { return false; }
+        int id = (int)eo.Long("id", 0L);
+        if (id <= 0) {
+            id = this.nextId;
+            eo.PutInt("id", (long)id);
+        }
+        if (id >= this.nextId) { this.nextId = id + 1; }
+        string layer = eo.Str("layer", this.currentLayer);
+        if (layer == "") { layer = this.currentLayer; }
+        if (this.FindLayer(layer) == null) { this.EnsureLayer(layer, -1); }
+        this.entities.Add(eo);
+        return true;
+    }
+
+    public bool DeleteEntity(int entityId) {
+        if (entityId <= 0) { return false; }
+        for (int i = 0; i < this.entities.Count; i = i + 1) {
+            if ((int)this.entities[i].Long("id", 0L) == entityId) {
+                this.entities.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public string ToJson() {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("format", "ZanCAD");
+        root.PutInt("version", 1L);
+        root.PutStr("currentLayer", this.currentLayer);
+        root.PutInt("nextId", (long)this.nextId);
+        JsonValue la = JsonValue.NewArray();
+        for (int i = 0; i < this.layers.Count; i = i + 1) {
+            JsonValue lo = JsonValue.NewObject();
+            lo.PutStr("name", this.layers[i].name);
+            lo.PutInt("color", (long)this.layers[i].color);
+            la.Append(lo);
+        }
+        root.Put("layers", la);
+        JsonValue ea = JsonValue.NewArray();
+        for (int i = 0; i < this.entities.Count; i = i + 1) {
+            ea.Append(this.entities[i].Clone());
+        }
+        root.Put("entities", ea);
+        return root.ToJson();
+    }
+
+    public bool LoadState(string text) {
+        if (text == null || text == "") { return false; }
+        JsonValue? root = null;
+        try {
+            root = JsonValue.Parse(text);
+        } catch (Exception) {
+            return false;
+        }
+        if (root == null || !root.IsObject() || root.Str("format", "") != "ZanCAD") { return false; }
+        List<CadCollabLayer> newLayers = new List<CadCollabLayer>();
+        JsonValue? la = root.Get("layers");
+        if (la != null && la.IsArray()) {
+            for (int i = 0; i < la.Count(); i = i + 1) {
+                JsonValue? lo = la.At(i);
+                if (lo == null || !lo.IsObject()) { continue; }
+                newLayers.Add(new CadCollabLayer(lo.Str("name", "0"), (int)lo.Long("color", -1L)));
+            }
+        }
+        if (newLayers.Count == 0) { newLayers.Add(new CadCollabLayer("0", -1)); }
+        List<JsonValue> newEnts = new List<JsonValue>();
+        JsonValue? ea = root.Get("entities");
+        int maxId = 0;
+        if (ea != null && ea.IsArray()) {
+            for (int i = 0; i < ea.Count(); i = i + 1) {
+                JsonValue? eo = ea.At(i);
+                if (eo == null || !eo.IsObject()) { continue; }
+                int eid = (int)eo.Long("id", 0L);
+                if (eid > maxId) { maxId = eid; }
+                newEnts.Add(eo.Clone());
+            }
+        }
+        this.layers = newLayers;
+        this.entities = newEnts;
+        this.currentLayer = root.Str("currentLayer", "0");
+        this.nextId = (int)root.Long("nextId", (long)(maxId + 1));
+        if (this.nextId <= maxId) { this.nextId = maxId + 1; }
+        return true;
+    }
+}
+
+public static class CadCollabBridge {
+    public const string ProductId = "zan_cad";
+    public const string OpEnsureLayer = "cad.ensure_layer";
+    public const string OpAddEntity = "cad.add_entity";
+    public const string OpDeleteEntity = "cad.delete_entity";
+    public const string OpSnapshot = "cad.snapshot";
+
+    public static string EncodeEnsureLayer(string name, int color) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", name == null ? "" : name.Trim());
+        obj.PutInt("color", (long)color);
+        return obj.ToJson();
+    }
+
+    public static string EncodeAddLineEntity(int id, string layer, double x1, double y1, double x2, double y2) {
+        JsonValue eo = JsonValue.NewObject();
+        eo.PutStr("kind", "line");
+        eo.PutInt("id", (long)id);
+        eo.PutStr("layer", layer == null || layer == "" ? "0" : layer);
+        JsonValue a = JsonValue.NewArray();
+        a.Append(JsonValue.NewDouble(x1));
+        a.Append(JsonValue.NewDouble(y1));
+        JsonValue b = JsonValue.NewArray();
+        b.Append(JsonValue.NewDouble(x2));
+        b.Append(JsonValue.NewDouble(y2));
+        eo.Put("a", a);
+        eo.Put("b", b);
+        return CadCollabBridge.EncodeAddEntityJson(eo.ToJson());
+    }
+
+    public static string EncodeAddEntityJson(string entityJson) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("entityJson", entityJson == null ? "" : entityJson);
+        return obj.ToJson();
+    }
+
+    public static string EncodeDeleteEntity(int entityId) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutInt("id", (long)entityId);
+        return obj.ToJson();
+    }
+
+    public static string EncodeSnapshot(CadCollabDocState doc) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("docJson", doc == null ? "" : doc.ToJson());
+        return obj.ToJson();
+    }
+
+    public static bool ApplyRemoteOp(CadCollabDocState doc, CollabOp op) {
+        if (doc == null || op == null || op.opType == null || op.opType == "") { return false; }
+        JsonValue? p = null;
+        try {
+            p = JsonValue.Parse(op.payloadJson == null ? "{}" : op.payloadJson);
+        } catch (Exception) {
+            return false;
+        }
+        if (p == null || !p.IsObject()) { return false; }
+
+        if (op.opType == CadCollabBridge.OpEnsureLayer) {
+            string name = p.Str("name", "").Trim();
+            if (name == "") { return false; }
+            int color = (int)p.Long("color", -1L);
+            doc.EnsureLayer(name, color);
+            return true;
+        }
+
+        if (op.opType == CadCollabBridge.OpAddEntity) {
+            return doc.AddEntityJson(p.Str("entityJson", ""));
+        }
+
+        if (op.opType == CadCollabBridge.OpDeleteEntity) {
+            int id = (int)p.Long("id", 0L);
+            return doc.DeleteEntity(id);
+        }
+
+        if (op.opType == CadCollabBridge.OpSnapshot) {
+            return doc.LoadState(p.Str("docJson", ""));
+        }
+
+        return false;
+    }
+
+    public static string EncodeAddEntity(Entity entity) {
+        if (entity == null) { return "{}"; }
+        JsonValue eo = JsonValue.NewObject();
+        entity.WriteJson(eo);
+        return CadCollabBridge.EncodeAddEntityJson(eo.ToJson());
+    }
+
+    public static string EncodeDocumentSnapshot(Document doc) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("docJson", doc == null ? "" : doc.ToJson());
+        return obj.ToJson();
+    }
+
+    public static bool ApplyRemoteOpToDocument(Document doc, CollabOp op) {
+        if (doc == null || op == null || op.opType == null || op.opType == "") { return false; }
+        JsonValue? p = null;
+        try {
+            p = JsonValue.Parse(op.payloadJson == null ? "{}" : op.payloadJson);
+        } catch (Exception) {
+            return false;
+        }
+        if (p == null || !p.IsObject()) { return false; }
+
+        if (op.opType == CadCollabBridge.OpEnsureLayer) {
+            string name = p.Str("name", "").Trim();
+            if (name == "") { return false; }
+            int color = (int)p.Long("color", (long)Palette.ColorAt(0));
+            doc.EnsureLayer(name, color);
+            return true;
+        }
+
+        if (op.opType == CadCollabBridge.OpAddEntity) {
+            string ej = p.Str("entityJson", "");
+            if (ej == "") { return false; }
+            JsonValue? eo = null;
+            try {
+                eo = JsonValue.Parse(ej);
+            } catch (Exception) {
+                return false;
+            }
+            if (eo == null || !eo.IsObject()) { return false; }
+            Entity e = EntityIO.FromJson(eo, doc);
+            if (e == null) { return false; }
+            doc.Add(e);
+            return true;
+        }
+
+        if (op.opType == CadCollabBridge.OpDeleteEntity) {
+            int id = (int)p.Long("id", 0L);
+            if (id <= 0) { return false; }
+            Entity target = doc.FindById(id);
+            if (target == null) { return false; }
+            doc.Remove(target);
+            return true;
+        }
+
+        if (op.opType == CadCollabBridge.OpSnapshot) {
+            string dj = p.Str("docJson", "");
+            if (dj == "") { return false; }
+            return doc.LoadState(dj);
+        }
+
+        return false;
+    }
+}

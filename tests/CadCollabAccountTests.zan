@@ -1,0 +1,106 @@
+using System;
+using System.IO;
+using Zan.Account;
+using Zan.Collab;
+
+class CadCollabAccountTests {
+    static int failures = 0;
+
+    static void AssertTrue(bool cond, string label) {
+        if (!cond) {
+            Console.ErrorWriteLine("[FAIL] " + label);
+            CadCollabAccountTests.failures = CadCollabAccountTests.failures + 1;
+        }
+    }
+
+    static int Main() {
+        long now = 1766000000L;
+        string secret = "zan-suite-shared-jwt-secret-key-0123456789";
+        string tmpDir = Path.Combine("/tmp", "zan_cad_collab_test_" + DateTime.GetCurrentUnixMilliseconds().ToString());
+
+        // 1. 套件账户签发 zan_cad 协同短令牌 JWT
+        AccountSession sess = new AccountSession();
+        sess.userId = "u_cad_1";
+        sess.username = "bob";
+        sess.displayName = "Bob";
+        AccountEntitlement suite = new AccountEntitlement();
+        suite.productId = "zan_suite";
+        suite.edition = "pro";
+        suite.expiresUnix = now + 86400L * 30L;
+        sess.PutEntitlement(suite);
+
+        string jwt = AccountJwtBridge.IssueCollabJwtHs256(sess, CadCollabBridge.ProductId, secret, 3600L, now);
+        AssertTrue(jwt != "", "issue zan_cad collab JWT from zan_suite session");
+
+        // 2. 启动内存 CollabRoomHub + WAL 并加入 CAD 图纸房间
+        CollabAuthGate gate = new CollabAuthGate();
+        gate.SetJwtSecret(secret);
+        CollabRoomHub hub = new CollabRoomHub(gate, new CollabWalStore(tmpDir));
+
+        CollabEnvelope join = new CollabEnvelope();
+        join.type = "join";
+        join.productId = CadCollabBridge.ProductId;
+        join.roomId = "dwg_floorplan_a1";
+        join.token = jwt;
+        string reply = "";
+        string bRoom = "";
+        string bJson = "";
+        hub.HandleFrame("c1", join.ToJson(), now, out reply, out bRoom, out bJson);
+        CollabEnvelope sync = CollabEnvelope.FromJson(reply);
+        AssertTrue(sync != null && sync.type == "sync", "join zan_cad collab room");
+
+        // 3. 真实 ZanCAD Document 接收远端图层、图元与整图快照操作
+        Document doc = new Document();
+
+        CollabEnvelope opLayer = new CollabEnvelope();
+        opLayer.type = "op";
+        opLayer.clientSeq = 1L;
+        opLayer.opType = CadCollabBridge.OpEnsureLayer;
+        opLayer.payloadJson = CadCollabBridge.EncodeEnsureLayer("Walls", Palette.ColorAt(1));
+        hub.HandleFrame("c1", opLayer.ToJson(), now + 1L, out reply, out bRoom, out bJson);
+        CollabEnvelope bcLayer = CollabEnvelope.FromJson(bJson);
+        AssertTrue(bcLayer != null && bcLayer.op != null && CadCollabBridge.ApplyRemoteOpToDocument(doc, bcLayer.op), "apply remote cad.ensure_layer on Document");
+        AssertTrue(doc.FindLayer("Walls") != null, "Walls layer created on Document");
+
+        LineEnt wall = new LineEnt(new P2(0.0, 0.0), new P2(120.0, 0.0));
+        wall.Layer = "Walls";
+        CollabEnvelope opLine = new CollabEnvelope();
+        opLine.type = "op";
+        opLine.clientSeq = 2L;
+        opLine.opType = CadCollabBridge.OpAddEntity;
+        opLine.payloadJson = CadCollabBridge.EncodeAddEntity(wall);
+        hub.HandleFrame("c1", opLine.ToJson(), now + 2L, out reply, out bRoom, out bJson);
+        CollabEnvelope bcLine = CollabEnvelope.FromJson(bJson);
+        AssertTrue(bcLine != null && bcLine.op != null && CadCollabBridge.ApplyRemoteOpToDocument(doc, bcLine.op), "apply remote cad.add_entity on Document");
+        AssertTrue(doc.Entities.Count == 1 && doc.Entities[0].Layer == "Walls", "LineEnt present on Document");
+
+        Document peer = new Document();
+        CollabEnvelope opSnap = new CollabEnvelope();
+        opSnap.type = "op";
+        opSnap.clientSeq = 3L;
+        opSnap.opType = CadCollabBridge.OpSnapshot;
+        opSnap.payloadJson = CadCollabBridge.EncodeDocumentSnapshot(doc);
+        hub.HandleFrame("c1", opSnap.ToJson(), now + 3L, out reply, out bRoom, out bJson);
+        CollabEnvelope bcSnap = CollabEnvelope.FromJson(bJson);
+        AssertTrue(bcSnap != null && bcSnap.op != null && CadCollabBridge.ApplyRemoteOpToDocument(peer, bcSnap.op), "apply remote cad.snapshot on peer Document");
+        AssertTrue(peer.Entities.Count == 1 && peer.FindLayer("Walls") != null, "peer Document synced via snapshot");
+
+        int entId = peer.Entities[0].Id;
+        CollabEnvelope opDel = new CollabEnvelope();
+        opDel.type = "op";
+        opDel.clientSeq = 4L;
+        opDel.opType = CadCollabBridge.OpDeleteEntity;
+        opDel.payloadJson = CadCollabBridge.EncodeDeleteEntity(entId);
+        hub.HandleFrame("c1", opDel.ToJson(), now + 4L, out reply, out bRoom, out bJson);
+        CollabEnvelope bcDel = CollabEnvelope.FromJson(bJson);
+        AssertTrue(bcDel != null && bcDel.op != null && CadCollabBridge.ApplyRemoteOpToDocument(peer, bcDel.op), "apply remote cad.delete_entity on peer Document");
+        AssertTrue(peer.Entities.Count == 0, "LineEnt deleted on peer Document");
+
+        if (CadCollabAccountTests.failures > 0) {
+            Console.ErrorWriteLine("[ZanCAD Collab+Account] FAILED: " + CadCollabAccountTests.failures.ToString());
+            return 1;
+        }
+        Console.WriteLine("[ZanCAD Collab+Account] PASS");
+        return 0;
+    }
+}

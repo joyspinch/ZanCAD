@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using Zan.Account;
 using Zan.Json;
 using System.Diagnostics;
 using Zan.Gui;
@@ -127,6 +128,7 @@ partial class ZanCAD : Form {
         binder.Handle("OnRedo", this.OnRedo);
         binder.Handle("OnZoomExtents", this.OnZoomExtents);
         binder.Handle("OnToggleSkin", this.OnToggleSkin);
+        binder.Handle("OnAccount", this.OpenAccountDialog);
         binder.Handle("OnAbout", this.OnAbout);
         binder.Handle("OnBeditSave", this.OnBeditSave);
         binder.Handle("OnBeditClose", this.OnBeditClose);
@@ -2495,6 +2497,8 @@ partial class ZanCAD : Form {
         List<Action> acts = new List<Action>();
         labels.Add(I18n.T("OK"));
         acts.Add(() => { });
+        labels.Add(I18n.T("Account..."));
+        acts.Add(() => { OpenAccountDialog(); });
         labels.Add(I18n.T("Check for updates"));
         acts.Add(() => { UpdateCommand("check"); });
         ShowDialogEx(I18n.T("About ZanCAD"), msg, labels, acts, 0);
@@ -6551,6 +6555,7 @@ partial class ZanCAD : Form {
             else if (a == "help") { ed.Say(I18n.T(textKeys[textIds.IndexOf("HelpText")])); }
             else if (a == "pdf" || a == "pdfall" || a == "print") { RunPlotAction(a, arg); }
             else if (a == "about") { ShowAbout(); }
+            else if (a == "account") { AccountCommand(arg); }
             else if (a == "update") { UpdateCommand(arg); }
             else if (a == "dwg") { DwgCommand(arg); }
             else if (a == "autosave") {
@@ -6800,7 +6805,8 @@ partial class ZanCAD : Form {
     void SyncTitle() {
         string name = doc.FilePath == "" ? I18n.T("Untitled") : ZanCAD.FileName(doc.FilePath);
         string be = ed != null && ed.IsEditingBlock() ? " [BEDIT: " + ed.EditingBlock + "]" : "";
-        string title = "ZanCAD — " + name + be + (doc.Dirty ? " *" : "");
+        string appTitle = AccountReleaseConfig.Current().ResolveAppTitle("ZanCAD");
+        string title = appTitle + " — " + name + be + (doc.Dirty ? " *" : "");
         ui.SetTitle(title);
         App app = ui.GetApp();
         if (app != null) {

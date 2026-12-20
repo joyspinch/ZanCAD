@@ -1,0 +1,21 @@
+using System;
+using Zan.Gui;
+using Zan.Account;
+using Zan.Account.UI;
+
+// ZanCAD 统一账户登录弹窗桥接（面向 Zan.Gui 宿主）：
+// 复用 Zan.Account.UI.AccountLoginDialog，共享套件 ~/.zan/account/session.json 单点登录。
+public static class CadAccountDialogBridge {
+    public static void OpenLoginDialog(App app, string dataDir, string endpoint, AccountSessionCallback? onChanged) {
+        string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
+        AccountSession? cur = AccountSessionStore.Load(dir);
+        AccountLoginDialog.Show(
+            app,
+            "ZanCAD",
+            CadAccountManager.ProductId,
+            endpoint == null ? "" : endpoint,
+            dir,
+            cur,
+            onChanged);
+    }
+}

@@ -1,0 +1,84 @@
+using System;
+using Zan.Account;
+using Zan.Account.UI;
+using Zan.Gui;
+
+// ZanCAD 统一账户主窗体接入（partial class ZanCAD）：
+//   - 通过顶部 Account 按钮、ACCOUNT 命令或“关于”对话框打开统一 Zan.Account.UI 登录弹窗；
+//   - 共享 ~/.zan/account/session.json 加密套件单点登录并同步 zan_cad / zan_suite 权益；
+//   - 提供 RequireCommercialFeature(...) 商业功能门禁（基础 2D/3D 绘图与三视图重建离线免登录可用）。
+partial class ZanCAD {
+    void OpenAccountDialog() {
+        if (ui == null) { return; }
+        App app = ui.GetApp();
+        if (app == null) { return; }
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string endpoint = rel.ResolveAccountServerUrl("");
+        CadAccountDialogBridge.OpenLoginDialog(app, dataDir, endpoint, (AccountSession updated) => {
+            long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            AccountEntitlement ent = CadAccountManager.LoadEntitlement(dataDir, nowUnix);
+            string msg = updated != null
+                ? ("已登录 " + rel.ResolveBrandName("Zan 套件") + " 账户 · " + ent.SummaryLine())
+                : ("已退出 " + rel.ResolveBrandName("Zan 套件") + " 账户");
+            ed.Say(msg);
+            ed.Touch();
+        });
+    }
+
+    void RequireCommercialFeature(string featureKey, string featureLabel, bool requireOnline, AccountFeatureAllowedCallback onAllowed) {
+        if (ui == null) { return; }
+        App app = ui.GetApp();
+        if (app == null) { return; }
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string endpoint = rel.ResolveAccountServerUrl("");
+        AccountFeatureGateDialog.RequireFeature(app, rel.ResolveAppTitle("ZanCAD"), CadAccountManager.ProductId,
+            featureKey, featureLabel, endpoint, dataDir, requireOnline, onAllowed);
+    }
+
+    void AccountCommand(string arg) {
+        string sub = arg == null ? "" : arg.Trim().ToLower();
+        if (sub == "status") {
+            long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            string dataDir = ZanCAD.Home() + "/.zancad";
+            AccountSession? sess = CadAccountManager.LoadSession(dataDir);
+            AccountEntitlement ent = CadAccountManager.LoadEntitlement(dataDir, nowUnix);
+            if (sess == null || !sess.IsAuthenticated()) {
+                ed.Say("Zan 账户：未登录（" + ent.SummaryLine() + "，基础 2D/3D 绘图离线可用）");
+            } else {
+                ed.Say("Zan 账户：" + sess.username + " · " + ent.SummaryLine());
+            }
+            return;
+        }
+        if (sub == "verify" || sub == "collab" || sub.StartsWith("collab ")) {
+            string collabArg = "";
+            if (sub.StartsWith("collab ")) {
+                collabArg = arg.Trim().Substring(6).Trim();
+            }
+            string lowerArg = collabArg.ToLower();
+            if (lowerArg == "leave" || lowerArg == "disconnect") {
+                this.LeaveCadLiveCollabAsync();
+                return;
+            }
+            this.RequireCommercialFeature("collab", "多人协同绘图", sub == "verify", () => {
+                if (sub == "verify") {
+                    ed.Say("ZanCAD 商业功能（多人协同绘图）服务端权益校验通过");
+                    ed.Touch();
+                    return;
+                }
+                if (lowerArg == "push") {
+                    this.PushCadLiveCollabSnapshotAsync();
+                    return;
+                }
+                if (lowerArg == "sync" || lowerArg == "pull") {
+                    this.PollCadLiveCollabAsync();
+                    return;
+                }
+                this.JoinCadLiveCollabAsync(collabArg);
+            });
+            return;
+        }
+        OpenAccountDialog();
+    }
+}
