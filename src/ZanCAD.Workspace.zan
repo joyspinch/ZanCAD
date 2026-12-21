@@ -1,0 +1,2502 @@
+using System;
+using System.IO;
+using Zan.Account;
+using Zan.Json;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Markup;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Testing;
+using Zan.Gui.Widget;
+using Zan.Gui.Workplace;
+using Zan.Gui.Component;
+using Zan.Gui.Theme;
+
+partial class ZanCAD : Form {
+
+    void OnPropertyGridChanged() {
+        if (propGridUpdating || propGrid == null || doc == null || ed == null) { return; }
+        string k = propGrid.ChangedKey();
+        if (k == "") { return; }
+
+        List<Entity> sel = doc.Selection();
+        if (k == "gen_layer") {
+            Binding<string> bv = null;
+            if (!propStrBindings.TryGetValue(k, out bv) || bv == null) { return; }
+            string lname = bv.Get();
+            if (lname == "*VARIES*") { return; }
+            if (doc.FindLayer(lname) == null) { SyncProperties(); return; }
+            if (sel.Count > 0) {
+                doc.Checkpoint();
+                for (int i = 0; i < sel.Count; i = i + 1) {
+                    doc.NoteModify(sel[i]);
+                    sel[i].Layer = lname;
+                }
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            } else if (doc.CurrentLayer != lname) {
+                doc.Checkpoint();
+                doc.CurrentLayer = lname;
+                doc.Commit();
+                ed.Touch();
+            }
+            return;
+        }
+        if (k == "gen_color") {
+            Binding<string> bv = null;
+            if (!propStrBindings.TryGetValue(k, out bv) || bv == null) { return; }
+            string picked = bv.Get();
+            if (picked == "*VARIES*") { return; }
+            if (picked == I18n.T("Custom...")) {
+                SyncProperties();
+                OpenColorModal(false);
+                return;
+            }
+            int curC = sel.Count > 0 ? sel[0].Color : ed.CurrentColor;
+            List<string> cOpts = ColorOptions(curC);
+            int idx = MatchOptionIndex(cOpts, picked);
+            if (idx < 0) { SyncProperties(); return; }
+            int c = 0;
+            if (idx == 0) { c = 0; }
+            else if (idx <= Palette.Count()) { c = Palette.ColorAt(idx - 1); }
+            else { c = curC; }
+            ed.CurrentColor = c;
+            if (sel.Count > 0) {
+                doc.Checkpoint();
+                for (int i = 0; i < sel.Count; i = i + 1) {
+                    doc.NoteModify(sel[i]);
+                    sel[i].Color = c;
+                }
+                doc.Commit();
+            }
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "gen_lt") {
+            Binding<string> bv = null;
+            if (!propStrBindings.TryGetValue(k, out bv) || bv == null) { return; }
+            string ltPicked = bv.Get();
+            if (ltPicked == "*VARIES*") { return; }
+            int idx = MatchOptionIndex(LineTypeOptions(), ltPicked);
+            if (idx < 0) { SyncProperties(); return; }
+            List<string> names = LineTypes.Names();
+            string v = idx == 0 || idx > names.Count ? "" : names[idx - 1];
+            if (v != ed.CurrentLineType || sel.Count > 0) { ed.SetCurrentLineType(v); }
+            view.Invalidate();
+            return;
+        }
+        if (k == "gen_lw") {
+            Binding<string> bv = null;
+            if (!propStrBindings.TryGetValue(k, out bv) || bv == null) { return; }
+            string lwPicked = bv.Get();
+            if (lwPicked == "*VARIES*") { return; }
+            int idx = MatchOptionIndex(LineWeightOptions(), lwPicked);
+            if (idx < 0) { SyncProperties(); return; }
+            List<int> ws = LineTypes.Weights();
+            int v = idx == 0 || idx > ws.Count ? -1 : ws[idx - 1];
+            if (v != ed.CurrentLineWeight || sel.Count > 0) { ed.SetCurrentLineWeight(v); }
+            view.Invalidate();
+            return;
+        }
+
+        if (k == "doc_pdmode" || k == "doc_pdsize") {
+            Binding<string> bv = null;
+            if (!propStrBindings.TryGetValue(k, out bv) || bv == null) { return; }
+            string sraw = bv.Get().Trim();
+            if (k == "doc_pdmode") {
+                int pm = 0;
+                if (int.TryParse(sraw, out pm) && pm >= 0) {
+                    doc.Checkpoint();
+                    doc.PdMode = pm;
+                    doc.Commit();
+                    ed.Touch();
+                    view.Invalidate();
+                } else { SyncProperties(); }
+            } else {
+                double ps = 0.0;
+                if (double.TryParse(sraw, out ps)) {
+                    doc.Checkpoint();
+                    doc.PdSize = ps;
+                    doc.Commit();
+                    ed.Touch();
+                    view.Invalidate();
+                } else { SyncProperties(); }
+            }
+            return;
+        }
+
+        if (sel.Count != 1 || !doc.IsEditable(sel[0])) {
+            SyncProperties();
+            return;
+        }
+        Entity e = sel[0];
+
+        if (k == "poly_closed" && e is PolyEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            PolyEnt pe = (PolyEnt)e;
+            if (pe.Closed != bf.Get()) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                pe.Closed = bf.Get();
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+        if (k == "spl_closed" && e is SplineEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            SplineEnt sp = (SplineEnt)e;
+            if (sp.Closed != bf.Get()) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                sp.Closed = bf.Get();
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+        if (k == "tol_dia" && e is ToleranceEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            ToleranceEnt te = (ToleranceEnt)e;
+            if (te.Rows.Count > 0 && te.Rows[0].Dia1 != bf.Get()) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                te.Rows[0].Dia1 = bf.Get();
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+        if ((k == "ins_clip_on" || k == "ins_clip_inv" || k == "ins_clip_frame") && e is InsertEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            InsertEnt ie = (InsertEnt)e;
+            bool nv = bf.Get();
+            bool changed = (k == "ins_clip_on" && ie.ClipEnabled != nv)
+                || (k == "ins_clip_inv" && ie.ClipInverted != nv)
+                || (k == "ins_clip_frame" && ie.ClipShowFrame != nv);
+            if (changed) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                if (k == "ins_clip_on") { ie.ClipEnabled = nv; }
+                else if (k == "ins_clip_inv") { ie.ClipInverted = nv; }
+                else { ie.ClipShowFrame = nv; }
+                ie.InvalidateCache();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+        if (k == "wo_frame" && e is WipeoutEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            WipeoutEnt wo = (WipeoutEnt)e;
+            if (wo.ShowFrame != bf.Get()) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                wo.ShowFrame = bf.Get();
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+        if (k == "img_frame" && e is ImageEnt) {
+            Binding<bool> bf = null;
+            if (!propBoolBindings.TryGetValue(k, out bf) || bf == null) { return; }
+            ImageEnt im = (ImageEnt)e;
+            if (im.ShowFrame != bf.Get()) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                im.ShowFrame = bf.Get();
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+
+        Binding<string> b = null;
+        if (!propStrBindings.TryGetValue(k, out b) || b == null) { SyncProperties(); return; }
+        string raw = b.Get().Trim();
+        if (k == "s3_label" && e is Solid3DEnt) {
+            Solid3DEnt s3 = (Solid3DEnt)e;
+            if (s3.Label != raw) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                s3.Label = raw;
+                doc.Commit();
+                ed.Touch();
+                SyncProperties();
+            }
+            return;
+        }
+        if (k == "s3_mat" && e is Solid3DEnt) {
+            Solid3DEnt s3 = (Solid3DEnt)e;
+            Material3D mat = Material3D.Resolve(raw);
+            if (s3.MaterialName != mat.Name) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                s3.SetMaterial(mat.Name, true);
+                doc.Commit();
+                ed.View3DRev = ed.View3DRev + 1;
+                ed.Touch();
+                view.Invalidate();
+                SyncProperties();
+            }
+            return;
+        }
+
+        if (k.StartsWith("ins_att_") && e is InsertEnt) {
+            int ai = -1;
+            if (int.TryParse(k.Substring(8), out ai)) {
+                InsertEnt ie = (InsertEnt)e;
+                if (ai >= 0 && ai < ie.Attribs.Count) {
+                    doc.Checkpoint();
+                    doc.NoteModify(e);
+                    ie.SetAttrib(ie.Attribs[ai].Tag, b.Get());
+                    doc.Commit();
+                    ed.Touch();
+                    view.Invalidate();
+                }
+            }
+            return;
+        }
+        if ((k == "att_tag" || k == "att_prompt" || k == "att_def") && e is AttDefEnt) {
+            AttDefEnt ad = (AttDefEnt)e;
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            if (k == "att_tag" && raw != "") { ad.Tag = raw; }
+            else if (k == "att_prompt") { ad.Prompt = b.Get(); }
+            else if (k == "att_def") { ad.DefaultValue = b.Get(); }
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "txt_content" && e is TextEnt) {
+            if (raw == "") { SyncProperties(); return; }
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((TextEnt)e).Text = b.Get();
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "txt_style" && e is TextEnt) {
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((TextEnt)e).StyleName = b.Get();
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "mtxt_content" && e is MTextEnt) {
+            if (raw == "") { SyncProperties(); return; }
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((MTextEnt)e).Text = b.Get();
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "mtxt_style" && e is MTextEnt) {
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((MTextEnt)e).StyleName = b.Get();
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if (k == "mtxt_attach" && e is MTextEnt) {
+            int idx = MatchOptionIndex(AttachOptions(), b.Get());
+            if (idx < 0) { SyncProperties(); return; }
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((MTextEnt)e).Attach = idx + 1;
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+
+        if (k == "hat_pat" && e is HatchEnt) {
+            string pat = HatchEnt.CanonicalPattern(raw);
+            if (pat == "") { SyncProperties(); return; }
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            HatchEnt he = (HatchEnt)e;
+            he.Pattern = pat;
+            HatchPatDef def = HatchEnt.FindCustomPattern(pat);
+            if (def != null) {
+                he.CustomLines = new List<HatchPatLine>();
+                for (int i = 0; i < def.Lines.Count; i = i + 1) { he.CustomLines.Add(def.Lines[i].Copy()); }
+            } else {
+                he.CustomLines = null;
+            }
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+
+        if (k == "odim_axis" && e is OrdinateDim) {
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            ((OrdinateDim)e).IsX = raw == "X";
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if ((k == "dim_style" || k == "dim_arrow" || k == "dim_override" || k == "dim_prefix" || k == "dim_suffix" || k == "dim_tolmode") && e is DimBase) {
+            DimBase db = (DimBase)e;
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            if (k == "dim_style") {
+                DimStyle target = doc.FindDimStyle(b.Get());
+                if (target != null) { db.ApplyStyle(target); }
+            } else if (k == "dim_arrow") {
+                int ast = DimStyle.ParseArrowStyle(b.Get(), -1);
+                if (ast >= 0) { db.ArrowStyle = ast; }
+            } else if (k == "dim_override") { db.TextOverride = raw; }
+            else if (k == "dim_prefix") { db.Prefix = b.Get(); }
+            else if (k == "dim_suffix") { db.Suffix = b.Get(); }
+            else {
+                int tidx = MatchOptionIndex(DimTolModeOptions(), b.Get());
+                if (tidx >= 0 && tidx <= 4) { db.TolMode = tidx; }
+            }
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if ((k == "ld_text" || k == "ld_callout" || k == "ld_arrow") && e is LeaderEnt) {
+            LeaderEnt ld = (LeaderEnt)e;
+            doc.Checkpoint();
+            doc.NoteModify(e);
+            if (k == "ld_text") { ld.Text = b.Get(); }
+            else if (k == "ld_callout") { ld.CalloutType = LeaderEnt.ParseCallout(raw, ld.CalloutType); }
+            else if (k == "ld_arrow") { ld.ArrowStyle = DimStyle.ParseArrowStyle(raw, ld.ArrowStyle); }
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+            return;
+        }
+        if ((k == "tol_sym" || k == "tol_val" || k == "tol_mat" || k == "tol_dat1" || k == "tol_dat2") && e is ToleranceEnt) {
+            ToleranceEnt te = (ToleranceEnt)e;
+            if (te.Rows.Count > 0) {
+                doc.Checkpoint();
+                doc.NoteModify(e);
+                TolRow r0 = te.Rows[0];
+                if (k == "tol_sym") { r0.Sym = ToleranceEnt.CanonicalSym(raw); }
+                else if (k == "tol_val") { r0.Val1 = raw; }
+                else if (k == "tol_mat") { r0.Mat1 = raw == "M" || raw == "L" || raw == "S" ? raw : ""; }
+                else if (k == "tol_dat1") { r0.Dat1 = raw; }
+                else if (k == "tol_dat2") { r0.Dat2 = raw; }
+                e.GeometryChanged();
+                doc.Commit();
+                ed.Touch();
+                view.Invalidate();
+            }
+            return;
+        }
+
+        double val = 0.0;
+        if (!double.TryParse(raw, out val)) {
+            Message.Warning(ui.GetApp(), I18n.T("Invalid input"));
+            SyncProperties();
+            return;
+        }
+
+        bool ok = false;
+        if (e is LineEnt) {
+            LineEnt le = (LineEnt)e;
+            if (k == "line_ax" || k == "line_ay" || k == "line_bx" || k == "line_by") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                if (k == "line_ax") { le.A = new P2(val, le.A.Y); }
+                else if (k == "line_ay") { le.A = new P2(le.A.X, val); }
+                else if (k == "line_bx") { le.B = new P2(val, le.B.Y); }
+                else { le.B = new P2(le.B.X, val); }
+                ok = true;
+            } else if (k == "line_len" && val > 1e-6) {
+                double len = le.Length();
+                double ang = Geo.Rad(le.AngleDeg());
+                double ux = len > 1e-12 ? (le.B.X - le.A.X) / len : Math.Cos(ang);
+                double uy = len > 1e-12 ? (le.B.Y - le.A.Y) / len : Math.Sin(ang);
+                doc.Checkpoint(); doc.NoteModify(e);
+                le.B = new P2(le.A.X + ux * val, le.A.Y + uy * val);
+                ok = true;
+            } else if (k == "line_ang") {
+                double len = le.Length();
+                double r = Geo.Rad(val);
+                doc.Checkpoint(); doc.NoteModify(e);
+                le.B = new P2(le.A.X + Math.Cos(r) * len, le.A.Y + Math.Sin(r) * len);
+                ok = true;
+            }
+        } else if (e is XlineEnt) {
+            XlineEnt xe = (XlineEnt)e;
+            if (k == "xl_px" || k == "xl_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                xe.P = k == "xl_px" ? new P2(val, xe.P.Y) : new P2(xe.P.X, val);
+                ok = true;
+            } else if (k == "xl_dx" || k == "xl_dy") {
+                double nx = k == "xl_dx" ? val : xe.Dir.X;
+                double ny = k == "xl_dy" ? val : xe.Dir.Y;
+                double len = Math.Sqrt(nx * nx + ny * ny);
+                if (len > 1e-12) {
+                    doc.Checkpoint(); doc.NoteModify(e);
+                    xe.Dir = new P2(nx / len, ny / len);
+                    ok = true;
+                }
+            }
+        } else if (e is CircleEnt) {
+            CircleEnt ce = (CircleEnt)e;
+            if (k == "cir_cx" || k == "cir_cy") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ce.C = k == "cir_cx" ? new P2(val, ce.C.Y) : new P2(ce.C.X, val);
+                ok = true;
+            } else if (k == "cir_r" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ce.R = val;
+                ok = true;
+            } else if (k == "cir_d" && val > 2e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ce.R = val * 0.5;
+                ok = true;
+            }
+        } else if (e is ArcEnt) {
+            ArcEnt ae = (ArcEnt)e;
+            if (k == "arc_cx" || k == "arc_cy") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ae.C = k == "arc_cx" ? new P2(val, ae.C.Y) : new P2(ae.C.X, val);
+                ok = true;
+            } else if (k == "arc_r" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ae.R = val;
+                ok = true;
+            } else if (k == "arc_a0") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ae.A0 = Geo.NormDeg(val);
+                ok = true;
+            } else if (k == "arc_a1") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ae.A1 = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is PolyEnt) {
+            PolyEnt pe = (PolyEnt)e;
+            if (k == "poly_width" && val >= 0.0) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                pe.GlobalWidth = val;
+                ok = true;
+            }
+        } else if (e is TextEnt) {
+            TextEnt te = (TextEnt)e;
+            if (k == "txt_px" || k == "txt_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.P = k == "txt_px" ? new P2(val, te.P.Y) : new P2(te.P.X, val);
+                ok = true;
+            } else if (k == "txt_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.H = val;
+                ok = true;
+            } else if (k == "txt_rot") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.Rot = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is MTextEnt) {
+            MTextEnt mt = (MTextEnt)e;
+            if (k == "mtxt_px" || k == "mtxt_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                mt.P = k == "mtxt_px" ? new P2(val, mt.P.Y) : new P2(mt.P.X, val);
+                ok = true;
+            } else if (k == "mtxt_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                mt.H = val;
+                ok = true;
+            } else if (k == "mtxt_w" && val >= 0.0) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                mt.Width = val;
+                ok = true;
+            } else if (k == "mtxt_rot") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                mt.Rot = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is DimBase && (k == "dim_dec" || k == "dim_tolup" || k == "dim_tollo")) {
+            DimBase db = (DimBase)e;
+            if (k == "dim_dec") {
+                int decVal = (int)Math.Round(val);
+                if (decVal >= 0 && decVal <= 8) {
+                    doc.Checkpoint(); doc.NoteModify(e);
+                    db.Dec = decVal;
+                    ok = true;
+                }
+            } else if (k == "dim_tolup") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                db.TolUpper = val;
+                ok = true;
+            } else if (k == "dim_tollo") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                db.TolLower = val;
+                ok = true;
+            }
+        } else if (e is DimEnt) {
+            DimEnt de = (DimEnt)e;
+            if (k == "dim_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                de.H = val; de.Arr = val * 0.8; de.Exo = val * 0.3; de.Exe = val * 0.5;
+                ok = true;
+            } else if (k == "dim_ax" || k == "dim_ay" || k == "dim_bx" || k == "dim_by") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                if (k == "dim_ax") { de.A = new P2(val, de.A.Y); }
+                else if (k == "dim_ay") { de.A = new P2(de.A.X, val); }
+                else if (k == "dim_bx") { de.B = new P2(val, de.B.Y); }
+                else { de.B = new P2(de.B.X, val); }
+                ok = true;
+            }
+        } else if (e is RadialDim) {
+            RadialDim rd = (RadialDim)e;
+            if (k == "rdim_r" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                rd.R = val;
+                ok = true;
+            } else if (k == "rdim_ang") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                rd.Ang = Geo.NormDeg(val);
+                ok = true;
+            } else if (k == "rdim_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                rd.H = val; rd.Arr = val * 0.8; rd.Exo = val * 0.3; rd.Exe = val * 0.5;
+                ok = true;
+            }
+        } else if (e is AngularDim) {
+            AngularDim ad = (AngularDim)e;
+            if (k == "adim_vx" || k == "adim_vy") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ad.V = k == "adim_vx" ? new P2(val, ad.V.Y) : new P2(ad.V.X, val);
+                ok = true;
+            } else if (k == "adim_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ad.H = val; ad.Arr = val * 0.8; ad.Exo = val * 0.3; ad.Exe = val * 0.5;
+                ok = true;
+            }
+        } else if (e is OrdinateDim) {
+            OrdinateDim od = (OrdinateDim)e;
+            if (k == "odim_px" || k == "odim_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                od.P = k == "odim_px" ? new P2(val, od.P.Y) : new P2(od.P.X, val);
+                ok = true;
+            } else if (k == "odim_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                od.H = val; od.Arr = val * 0.8; od.Exo = val * 0.3; od.Exe = val * 0.5;
+                ok = true;
+            }
+        } else if (e is ArcLenDim) {
+            ArcLenDim al = (ArcLenDim)e;
+            if (k == "aldim_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                al.H = val; al.Arr = val * 0.8; al.Exo = val * 0.3; al.Exe = val * 0.5;
+                ok = true;
+            }
+        } else if (e is InsertEnt) {
+            InsertEnt ie = (InsertEnt)e;
+            if (k == "ins_px" || k == "ins_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ie.P = k == "ins_px" ? new P2(val, ie.P.Y) : new P2(ie.P.X, val);
+                ok = true;
+            } else if (k == "ins_scale" && val > 1e-6) {
+                double cur = ie.ScaleFactor();
+                if (cur > 1e-12) {
+                    double f = val / cur;
+                    doc.Checkpoint(); doc.NoteModify(e);
+                    ie.MA = ie.MA * f; ie.MB = ie.MB * f; ie.MC = ie.MC * f; ie.MD = ie.MD * f;
+                    ok = true;
+                }
+            } else if (k == "ins_rot") {
+                double sc = ie.ScaleFactor();
+                bool mir = ie.IsMirrored();
+                double r = Geo.Rad(val);
+                double xs = mir ? -sc : sc;
+                doc.Checkpoint(); doc.NoteModify(e);
+                ie.MA = Math.Cos(r) * xs;
+                ie.MB = -Math.Sin(r) * sc;
+                ie.MC = Math.Sin(r) * xs;
+                ie.MD = Math.Cos(r) * sc;
+                ok = true;
+            }
+        } else if (e is HatchEnt) {
+            HatchEnt he = (HatchEnt)e;
+            if (k == "hat_scale" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                he.Scale = val;
+                ok = true;
+            } else if (k == "hat_ang") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                he.Angle = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is EllipseEnt) {
+            EllipseEnt el = (EllipseEnt)e;
+            if (k == "el_cx" || k == "el_cy") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                el.C = k == "el_cx" ? new P2(val, el.C.Y) : new P2(el.C.X, val);
+                ok = true;
+            } else if (k == "el_maj" && val > 1e-6) {
+                double r = Geo.Rad(el.AngleDeg());
+                double bLen = el.MinorLen();
+                doc.Checkpoint(); doc.NoteModify(e);
+                el.Major = new P2(Math.Cos(r) * val, Math.Sin(r) * val);
+                el.Ratio = Math.Max(1e-4, bLen / val);
+                ok = true;
+            } else if (k == "el_min" && val > 1e-6) {
+                double aLen = el.MajorLen();
+                if (aLen > 1e-6) {
+                    doc.Checkpoint(); doc.NoteModify(e);
+                    el.Ratio = val / aLen;
+                    ok = true;
+                }
+            } else if (k == "el_ang") {
+                double aLen = el.MajorLen();
+                double r = Geo.Rad(val);
+                doc.Checkpoint(); doc.NoteModify(e);
+                el.Major = new P2(Math.Cos(r) * aLen, Math.Sin(r) * aLen);
+                ok = true;
+            }
+        } else if (e is LeaderEnt) {
+            LeaderEnt ld = (LeaderEnt)e;
+            if (k == "ld_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ld.H = val;
+                ok = true;
+            } else if (k == "ld_arr" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ld.ArrowSize = val;
+                ok = true;
+            } else if (k == "ld_landing" && val >= 0.0) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                ld.LandingGap = val;
+                ok = true;
+            }
+        } else if (e is PointEnt) {
+            PointEnt pt = (PointEnt)e;
+            if (k == "pt_x" || k == "pt_y") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                if (k == "pt_x") { pt.P = new P2(val, pt.P.Y); }
+                else { pt.P = new P2(pt.P.X, val); }
+                ok = true;
+            }
+        } else if (e is ToleranceEnt) {
+            ToleranceEnt te = (ToleranceEnt)e;
+            if (k == "tol_px" || k == "tol_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.P = k == "tol_px" ? new P2(val, te.P.Y) : new P2(te.P.X, val);
+                ok = true;
+            } else if (k == "tol_h" && val > 0.1) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.H = val;
+                ok = true;
+            } else if (k == "tol_rot") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                te.Rot = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is TableEnt) {
+            TableEnt tb = (TableEnt)e;
+            if (k == "tbl_px" || k == "tbl_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                tb.P = k == "tbl_px" ? new P2(val, tb.P.Y) : new P2(tb.P.X, val);
+                ok = true;
+            } else if (k == "tbl_h" && val > 0.1) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                tb.TextH = val;
+                for (int ri = 0; ri < tb.Rows; ri = ri + 1) {
+                    if (tb.RowHeights[ri] < val * 2.0) { tb.RowHeights[ri] = val * 2.0; }
+                }
+                tb.AutoFitWidths();
+                ok = true;
+            } else if (k == "tbl_rot") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                tb.Rot = Geo.NormDeg(val);
+                ok = true;
+            }
+        } else if (e is ImageEnt) {
+            ImageEnt im = (ImageEnt)e;
+            if (k == "img_px" || k == "img_py") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                im.P = k == "img_px" ? new P2(val, im.P.Y) : new P2(im.P.X, val);
+                ok = true;
+            } else if (k == "img_w" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                im.W = val;
+                ok = true;
+            } else if (k == "img_h" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                im.H = val;
+                ok = true;
+            } else if (k == "img_rot") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                im.Rot = Geo.NormDeg(val);
+                ok = true;
+            } else if (k == "img_fade") {
+                doc.Checkpoint(); doc.NoteModify(e);
+                im.Fade = Math.Max(0, Math.Min(90, (int)Math.Round(val)));
+                ok = true;
+            }
+        } else if (e is Solid3DEnt) {
+            Solid3DEnt s3 = (Solid3DEnt)e;
+            if (k.StartsWith("s3_fp_") && s3.CanRebuildParametric() && s3.Features.Count > 0) {
+                int fIdx = -1;
+                if (int.TryParse(k.Substring(6), out fIdx) && fIdx >= 0 && fIdx < s3.Features.Count) {
+                    doc.Checkpoint(); doc.NoteModify(e);
+                    if (s3.EditFeatureParam(fIdx, val)) {
+                        ed.LastInterference = null;
+                        ed.View3DRev = ed.View3DRev + 1;
+                        ed.Say("Parametric Rebuild: " + s3.FeatureChainText());
+                        ok = true;
+                    }
+                }
+            } else if (k == "s3_dz" && Math.Abs(val) > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                s3.Transform3D(Mat4D.Translate(0.0, 0.0, val));
+                s3.RecordFeature(FeatureOp3D.MakeMove(0.0, 0.0, val));
+                ok = true;
+            } else if (k == "s3_scale" && val > 1e-4 && Math.Abs(val - 1.0) > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                s3.Transform3D(Mat4D.ScaleAbout(s3.Bounds3().Center(), val, val, val));
+                s3.RecordFeature(FeatureOp3D.MakeScale(val));
+                ok = true;
+            }
+        }
+        if (!ok && e is DimBase) {
+            DimBase db = (DimBase)e;
+            if (k == "dim_lfac" && val > 1e-6) {
+                doc.Checkpoint(); doc.NoteModify(e);
+                db.LinearFactor = val;
+                ok = true;
+            }
+        }
+
+        if (ok) {
+            e.GeometryChanged();
+            doc.Commit();
+            ed.Touch();
+            view.Invalidate();
+        } else {
+            SyncProperties();
+        }
+    }
+
+    // ---- 打印 ----
+
+    static string[] ScaleOptions() {
+        return new string[] { "fit", "1:1", "1:2", "1:5", "1:10", "1:20", "1:25", "1:50", "1:100", "1:200", "1:500", "1:1000", "2:1", "5:1", "10:1" };
+    }
+
+    bool plotUpdating = false;
+    string plotSig = "";
+
+    void SetupPlotSelects() {
+        if (doc == null) { return; }
+        PlotSettings sh = doc.CurrentSheet();
+        SelectBox paper = Get<SelectBox>("PaperSelect");
+        SelectBox orient = Get<SelectBox>("OrientSelect");
+        SelectBox scale = Get<SelectBox>("ScaleSelect");
+        SelectBox style = Get<SelectBox>("StyleSelect");
+        SelectBox sheet = Get<SelectBox>("SheetSelect");
+        SelectBox area = Get<SelectBox>("PlotAreaSelect");
+        plotUpdating = true;
+        if (paper != null) {
+            List<string> ps = PaperSize.Names();
+            string opts = "";
+            int idx = 0;
+            for (int i = 0; i < ps.Count; i = i + 1) {
+                if (i > 0) { opts = opts + "|"; }
+                opts = opts + ps[i];
+                if (ps[i] == sh.Paper) { idx = i; }
+            }
+            bool first = paper.OptionsText() == "";
+            paper.SetOptionsText(opts);
+            paper.SetIndex(idx);
+            if (first) { paper.Change.Add(() => { OnPlotSelect(); }); }
+        }
+        if (orient != null) {
+            bool first2 = orient.OptionsText() == "";
+            orient.SetOptionsText(I18n.T("Landscape") + "|" + I18n.T("Portrait"));
+            orient.SetIndex(sh.Landscape ? 0 : 1);
+            if (first2) { orient.Change.Add(() => { OnPlotSelect(); }); }
+        }
+        if (scale != null) {
+            string[] so = ZanCAD.ScaleOptions();
+            string opts3 = "";
+            int idx3 = 0;
+            for (int i = 0; i < so.Length; i = i + 1) {
+                if (i > 0) { opts3 = opts3 + "|"; }
+                opts3 = opts3 + (so[i] == "fit" ? I18n.T("Fit") : so[i]);
+                if ((so[i] == "fit" && sh.Fit) || (!sh.Fit && so[i] == sh.ScaleText())) { idx3 = i; }
+            }
+            bool first3 = scale.OptionsText() == "";
+            scale.SetOptionsText(opts3);
+            scale.SetIndex(idx3);
+            if (first3) { scale.Change.Add(() => { OnPlotSelect(); }); }
+        }
+        if (style != null) {
+            bool first4 = style.OptionsText() == "";
+            string stOpts = I18n.T("Color") + "|" + I18n.T("Monochrome") + "|" + I18n.T("Grayscale");
+            int stIdx = sh.Style == "mono" ? 1 : (sh.Style == "gray" ? 2 : 0);
+            for (int ci = 0; ci < doc.CtbTables.Count; ci = ci + 1) {
+                stOpts = stOpts + "|" + doc.CtbTables[ci].Name;
+                if (sh.CtbName != "" && sh.CtbName.ToLower() == doc.CtbTables[ci].Name.ToLower()) {
+                    stIdx = 3 + ci;
+                }
+            }
+            style.SetOptionsText(stOpts);
+            style.SetIndex(stIdx);
+            if (first4) { style.Change.Add(() => { OnPlotSelect(); }); }
+        }
+        if (sheet != null) {
+            string opts5 = "";
+            for (int i = 0; i < doc.Sheets.Count; i = i + 1) {
+                if (i > 0) { opts5 = opts5 + "|"; }
+                opts5 = opts5 + doc.Sheets[i].Name;
+            }
+            bool first5 = sheet.OptionsText() == "";
+            sheet.SetOptionsText(opts5);
+            sheet.SetIndex(doc.CurrentSheetIndex);
+            if (first5) { sheet.Change.Add(() => { OnSheetSelect(); }); }
+        }
+        if (area != null) {
+            bool first6 = area.OptionsText() == "";
+            area.SetOptionsText(I18n.T("Extents") + "|" + I18n.T("Window"));
+            area.SetIndex(sh.UseWindow ? 1 : 0);
+            if (first6) { area.Change.Add(() => { OnPlotSelect(); }); }
+        }
+        plotUpdating = false;
+        plotSig = PlotSignature();
+    }
+
+    string PlotSignature() {
+        PlotSettings sh = doc.CurrentSheet();
+        return Convert.ToString(doc.CurrentSheetIndex) + "|" + Convert.ToString(doc.Sheets.Count) + "|" + sh.Name + sh.Paper
+            + Convert.ToString(sh.Landscape) + sh.ScaleText() + sh.Style + "|" + sh.CtbName + "|" + Convert.ToString(sh.UseWindow) + "|" + Convert.ToString(doc.CtbTables.Count) + I18n.Current();
+    }
+
+    void OnPlotSelect() {
+        if (plotUpdating) { return; }
+        PlotSettings sh = doc.CurrentSheet();
+        SelectBox paper = Get<SelectBox>("PaperSelect");
+        SelectBox orient = Get<SelectBox>("OrientSelect");
+        SelectBox scale = Get<SelectBox>("ScaleSelect");
+        SelectBox style = Get<SelectBox>("StyleSelect");
+        SelectBox area = Get<SelectBox>("PlotAreaSelect");
+        if (paper != null && paper.Selected() >= 0) { sh.Paper = PaperSize.Names()[paper.Selected()]; }
+        if (orient != null && orient.Selected() >= 0) { sh.Landscape = orient.Selected() == 0; }
+        if (scale != null && scale.Selected() >= 0) { sh.SetScaleText(ZanCAD.ScaleOptions()[scale.Selected()]); }
+        if (style != null && style.Selected() >= 0) {
+            int si = style.Selected();
+            if (si <= 2) {
+                sh.CtbName = "";
+                sh.Style = si == 1 ? "mono" : (si == 2 ? "gray" : "color");
+            } else if (si - 3 < doc.CtbTables.Count) {
+                sh.CtbName = doc.CtbTables[si - 3].Name;
+            }
+        }
+        if (area != null && area.Selected() >= 0) {
+            bool wantWin = area.Selected() == 1;
+            sh.UseWindow = wantWin;
+            if (wantWin && sh.Window.Empty) {
+                ed.StartTool("plotwin");
+                FocusCanvas();
+            }
+        }
+        doc.Dirty = true;
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void OnPlotWindow() {
+        if (ed == null) { return; }
+        ed.StartTool("plotwin");
+        FocusCanvas();
+    }
+
+    void OnSheetSelect() {
+        if (plotUpdating) { return; }
+        SelectBox sheet = Get<SelectBox>("SheetSelect");
+        if (sheet == null) { return; }
+        int i = sheet.Selected();
+        if (i >= 0 && i < doc.Sheets.Count) { ed.Execute("layout " + doc.Sheets[i].Name); }
+        SetupPlotSelects();
+    }
+
+    void OnPlotPreview() { ed.Execute("preview"); view.Invalidate(); }
+    void OnPdf() { RunPlotAction("pdf", ""); }
+    void OnPdfAll() { RunPlotAction("pdfall", ""); }
+    void OnPrint() { RunPlotAction("print", ""); }
+
+    string CjkForLanguage() {
+        string l = I18n.Current();
+        if (l == "zh-TW") { return "CNS"; }
+        if (l == "ja") { return "JP"; }
+        if (l == "ko") { return "KR"; }
+        return "GB";
+    }
+
+    string DrawingTitle() {
+        if (doc.FilePath == "") { return I18n.T("Untitled"); }
+        string n = ZanCAD.FileName(doc.FilePath);
+        int dot = n.LastIndexOf(".");
+        return dot > 0 ? n.Substring(0, dot) : n;
+    }
+
+    void RunPlotAction(string action, string arg) {
+        List<PlotSettings> sheets = new List<PlotSettings>();
+        if (action == "pdfall") { sheets = doc.Sheets; } else { sheets.Add(doc.CurrentSheet()); }
+        if (action == "print") {
+            ZanCAD.CleanupOldPrintTempPdfs();
+            string tmp = ZanCAD.Home() + "/.zancad/print-" + Convert.ToString(Stopwatch.GetMicroseconds()) + ".pdf";
+            string err0 = Plotter.ExportPdf(doc, sheets, tmp, CjkForLanguage(), DrawingTitle());
+            if (err0 != "") { ed.Say(I18n.T(err0)); Message.Error(ui.GetApp(), I18n.T(err0)); return; }
+            int code = ZanCAD.SendToPrinter(tmp);
+            if (code == 0) {
+                string m = I18n.F("Sent to printer: {0}", doc.CurrentSheet().Name);
+                ed.Say(m); Message.Success(ui.GetApp(), m);
+            } else {
+                string m = I18n.F2("Printing failed (code {0}); the PDF is at {1}", Convert.ToString(code), tmp);
+                ed.Say(m); Message.Error(ui.GetApp(), m);
+            }
+            return;
+        }
+        string p = arg != "" ? ZanCAD.ExpandPath(arg) : ZanCAD.WithExtension(ZanCAD.ExpandPath(CurrentPathText()), ".pdf");
+        string err = Plotter.ExportPdf(doc, sheets, p, CjkForLanguage(), DrawingTitle());
+        if (err == "") {
+            string m = I18n.F("Exported {0}", p);
+            ed.Say(m); Message.Success(ui.GetApp(), m);
+        } else {
+            string m = I18n.T(err) + ": " + p;
+            ed.Say(m); Message.Error(ui.GetApp(), m);
+        }
+    }
+
+    static void CleanupOldPrintTempPdfs() {
+        try {
+            string dir = ZanCAD.Home() + "/.zancad";
+            if (!Directory.Exists(dir)) { return; }
+            List<string> old = Directory.GetFiles(dir, "print-*.pdf");
+            // 保留最近 2 份以便异步系统打印队列完成读取，清理更早的历史临时 PDF
+            if (old.Count <= 2) { return; }
+            old.Sort();
+            for (int i = 0; i < old.Count - 2; i = i + 1) {
+                string fp = old[i];
+                if (!fp.Contains("/") && !fp.Contains("\\")) { fp = dir + "/" + fp; }
+                SafeFile.DeleteQuiet(fp);
+            }
+        } catch (Exception) { }
+    }
+
+    static int SendToPrinter(string pdf) {
+        List<string> args = new List<string>();
+        #if WINDOWS
+        args.Add("-NoProfile");
+        args.Add("-NonInteractive");
+        args.Add("-Command");
+        args.Add("Start-Process -FilePath '" + pdf.Replace("'", "''") + "' -Verb Print");
+        return Process.RunSafe("powershell", args, 60000);
+        #else
+        args.Add(pdf);
+        return Process.RunSafe("lp", args, 60000);
+        #endif
+    }
+
+    // ---- 工具栏 & 状态开关 ----
+
+    void OnTool(string tool) {
+        if (tool == "block") {
+            OpenBlockModal();
+            return;
+        } else if (tool == "insert") {
+            OpenInsertModal();
+            return;
+        } else if (tool == "hatch") {
+            OpenHatchModal();
+            return;
+        } else {
+            ed.StartTool(tool);
+        }
+        FocusCanvas();
+    }
+
+    void OnAbout() { ShowAbout(); }
+    void OnUndo() { if (!view.ClearChainInput()) { ed.DoUndo(); } }
+    void OnRedo() { if (!view.ClearChainInput()) { ed.DoRedo(); } }
+    void OnZoomExtents() { view.FitDrawing(); }
+
+    void OnToggleSkin() {
+        App app = ui != null ? ui.GetApp() : null;
+        if (app == null) { return; }
+        string cur = app.SkinName().ToLower();
+        string next = cur == "porcelain" ? "obsidian" : "porcelain";
+        app.ApplySkinName(next);
+        if (app.SkinName() != "") {
+            syncedSkin = app.SkinName();
+            if (view != null) { view.ApplyTheme(syncedSkin.ToLower() == "porcelain"); }
+            if (settings != null) {
+                settings.Skin = syncedSkin;
+                settings.Save();
+            }
+            syncedLogCount = -1;
+            SyncConsole(app);
+            app.RequestRedraw();
+        }
+    }
+
+    void OnBeditSave() {
+        if (ed == null || !ed.IsEditingBlock()) { return; }
+        ed.Execute("bsave");
+        FocusCanvas();
+    }
+
+    void OnBeditClose() {
+        if (ed == null || !ed.IsEditingBlock()) { return; }
+        ed.Execute("bclose");
+        FocusCanvas();
+    }
+
+    void OnGlobalKeyDown() {
+        App app = ui != null ? ui.GetApp() : null;
+        if (app == null || app.window == null || ed == null || DialogOpen()) { return; }
+        int kc = app.window.EventKeyCode();
+        int mods = app.window.EventMods();
+        bool ctrl = Modifiers.HasCtrl(mods);
+        bool shift = Modifiers.HasShift(mods);
+        Control fc = app.focus != null ? app.focus.ResolveFocusedControl() : null;
+        if (fc == view) { return; }
+        if (ctrl && kc == 48) { OnWorkspace("focus"); return; }
+        if (kc == 27 && assistantOpen && (batch != null || steps != null || pendingPlan != null || assistantBusy || review != null || editSelection != null || unlinkTarget != null)) {
+            AssistantInputKey(); return;
+        }
+        bool inText = fc != null && (fc.InputFocusCapabilities() & 2) != 0;
+
+        if (ctrl && kc == 83) { if (shift) { OnBrowseSave(); } else { OnSave(); } return; }
+        if (ctrl && kc == 79) { OnBrowseOpen(); return; }
+        if (ctrl && kc == 78) { NewTab(true); return; }
+        if (inText) { return; }
+
+        if (ctrl && kc == 90) { if (shift) { OnRedo(); } else { OnUndo(); } view.Invalidate(); return; }
+        if (ctrl && kc == 89) { OnRedo(); view.Invalidate(); return; }
+        if (kc == 27) { ed.Cancel(); FocusCanvas(); return; }
+        if (kc == 114) { OnToggle("osnap"); return; }
+        if (kc == 118) { OnToggle("grid"); return; }
+        if (kc == 119) { OnToggle("ortho"); return; }
+        if (kc == 120) { OnToggle("snap"); return; }
+        if (kc == 121) { OnToggle("polar"); return; }
+        if (kc == 123) { OnToggle("dyn"); return; }
+    }
+
+    void OnUcsButton() {
+        if (doc == null || ed == null) { return; }
+        if (doc.IsWorldUcs()) { ed.Execute("ucs"); }
+        else { ed.Execute("ucs w"); }
+        FocusCanvas();
+    }
+
+    void OnSpaceToggle() {
+        if (ed == null || view == null) { return; }
+        ed.Execute(ed.InPaperSpace ? "mspace" : "pspace");
+        view.ShowToast(ed.InPaperSpace ? "PAPER SPACE" : "MODEL SPACE");
+        FocusCanvas();
+    }
+
+    void OnView3DToggle() {
+        if (ed == null || view == null) { return; }
+        ed.Execute(ed.Mode3D ? "2d" : "3d");
+        view.ShowToast(ed.Mode3D ? "3D VIEWPORT" : "2D VIEWPORT");
+        FocusCanvas();
+    }
+
+    void OnCycleAnnoScale() {
+        if (doc == null || ed == null || view == null) { return; }
+        string[] scales = new string[] { "1:1", "1:10", "1:20", "1:50", "1:100" };
+        double[] vals = new double[] { 1.0, 0.1, 0.05, 0.02, 0.01 };
+        int next = 0;
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            if (Math.Abs(doc.AnnoScale - vals[i]) < 1e-4) { next = (i + 1) % vals.Length; break; }
+        }
+        ed.Execute("cannoscale " + scales[next]);
+        view.ShowToast("Anno Scale " + scales[next]);
+        FocusCanvas();
+    }
+
+    static string FormatAnnoScale(double s) {
+        if (s <= 1e-6 || Math.Abs(s - 1.0) < 1e-4) { return "1:1"; }
+        if (s < 1.0) { return "1:" + Convert.ToString((int)Math.Round(1.0 / s)); }
+        return Convert.ToString((int)Math.Round(s)) + ":1";
+    }
+
+    void OnToggle(string what) {
+        if (what == "grid") { ed.ShowGrid = !ed.ShowGrid; if (view != null) { view.ShowToast("GRID " + (ed.ShowGrid ? "ON" : "OFF")); } }
+        else if (what == "snap") { ed.GridSnap = !ed.GridSnap; if (view != null) { view.ShowToast("SNAP " + (ed.GridSnap ? "ON" : "OFF")); } }
+        else if (what == "ortho") { ed.Ortho = !ed.Ortho; if (ed.Ortho) { ed.Polar = false; } if (view != null) { view.ShowToast("ORTHO " + (ed.Ortho ? "ON" : "OFF")); } }
+        else if (what == "osnap") { ed.ObjSnap = !ed.ObjSnap; if (view != null) { view.ShowToast("OSNAP " + (ed.ObjSnap ? "ON" : "OFF")); } }
+        else if (what == "polar") { ed.Polar = !ed.Polar; if (ed.Polar) { ed.Ortho = false; } if (view != null) { view.ShowToast("POLAR " + (ed.Polar ? "ON" : "OFF")); } }
+        else if (what == "lwt") { ed.ShowLineWeight = !ed.ShowLineWeight; if (view != null) { view.ShowToast("LWT " + (ed.ShowLineWeight ? "ON" : "OFF")); } }
+        else if (what == "dyn" && view != null) { view.DynInput = !view.DynInput; view.ShowToast("DYN " + (view.DynInput ? "ON" : "OFF")); }
+        // LWT changes only display. Keep a current batch so lineweight can be compared in place.
+        bool keepStyles = what == "lwt" && batch != null && planRevision == ed.Revision && batch.Current(doc);
+        ed.Touch();
+        if (keepStyles) { planRevision = ed.Revision; }
+        view.RefreshDrawingModes();
+        view.Invalidate();
+        FocusCanvas();
+    }
+
+    void OnFile(string action) {
+        RunFileAction(action, "");
+    }
+
+    void SaveTo(string path, bool confirmed, Action after) {
+        string p = path;
+        string lower = p.ToLower();
+        if (!lower.EndsWith(".dxf") && !lower.EndsWith(".svg") && !lower.EndsWith(".zcad")) { p = p + ".zcad"; lower = p.ToLower(); }
+        if (!confirmed && p != doc.FilePath && File.Exists(p)) {
+            string target = p;
+            List<string> labels = new List<string>();
+            List<Action> acts = new List<Action>();
+            labels.Add(I18n.T("Replace"));
+            acts.Add(() => { SaveTo(target, true, after); });
+            labels.Add(I18n.T("Cancel"));
+            acts.Add(() => { });
+            ShowDialog(I18n.T("File already exists"), I18n.F("{0} already exists. Replace it?", target), labels, acts);
+            return;
+        }
+        if (lower.EndsWith(".dxf")) { Export("dxf", p); }
+        else if (lower.EndsWith(".svg")) { Export("svg", p); }
+        else {
+            ed.Sync3DToDoc();
+            string err = doc.Save(p);
+            if (err != "") {
+                string msg = I18n.T(err) + ": " + p;
+                ed.Say(msg);
+                Message.Error(ui.GetApp(), msg);
+                ed.Touch();
+                return;
+            }
+            SetPathText(p);
+            RememberFile(p);
+            string okMsg = I18n.F("Saved {0}", ZanCAD.FileName(p));
+            ed.Say(I18n.F("Saved {0}", p));
+            Message.Success(ui.GetApp(), okMsg);
+        }
+        ed.Touch();
+        if (after != null) { after(); }
+    }
+
+    void RunFileAction(string action, string argPath) {
+        string p = argPath == "" ? CurrentPathText() : argPath;
+        p = ZanCAD.ExpandPath(p);
+        if (action == "new") {
+            NewTab(true);
+            ed.Say(I18n.T("New drawing"));
+            Message.Info(ui.GetApp(), I18n.T("New drawing"));
+            return;
+        }
+        if (action == "open") {
+            int existing = FindOpenSlot(p);
+            if (existing >= 0) {
+                SwitchToTab(existing);
+                FocusCanvas();
+                return;
+            }
+            if (doc.Dirty || doc.FilePath != "" || doc.Entities.Count > 0) {
+                NewTab(false);
+            }
+            if (p.ToLower().EndsWith(".dwg")) {
+                OpenDwg(p);
+                ed.Touch();
+                return;
+            }
+            string err = doc.Open(p);
+            if (err != "") {
+                string m = I18n.T(err) + ": " + p;
+                ed.Say(m);
+                Message.Error(ui.GetApp(), m);
+            } else {
+                ed.Cancel();
+                ed.Sync3DFromDoc();
+                OpenMeshView();
+                SetPathText(p);
+                RememberFile(p);
+                ed.Say(I18n.F("Opened {0}", p));
+                Message.Success(ui.GetApp(), I18n.F("Opened {0}", ZanCAD.FileName(p)));
+                if (p.ToLower().EndsWith(".dxf") && DxfIO.LastSkipped > 0) {
+                    ed.Say(I18n.F("Unsupported objects skipped: {0}", DxfIO.LastSkippedKinds));
+                }
+                view.ZoomExtents();
+            }
+            ed.Touch();
+            return;
+        }
+        if (action == "save") {
+            SaveTo(p, false, null);
+        } else if (action == "svg" || action == "dxf" || action == "dxf2010") {
+            string ext = action == "svg" ? ".svg" : ".dxf";
+            Export(action, ZanCAD.WithExtension(p, ext));
+        }
+        ed.Touch();
+    }
+
+    void Export(string kind, string p) {
+        string err = kind == "svg" ? SvgIO.ExportTo(doc, p)
+            : (kind == "dxf2010" ? DxfIO.ExportToR2010(doc, p) : DxfIO.ExportTo(doc, p));
+        if (err == "") {
+            ed.Say(I18n.F("Exported {0}", p));
+            Message.Success(ui.GetApp(), I18n.F("Exported {0}", ZanCAD.FileName(p)));
+        } else {
+            string m = I18n.T(err) + ": " + p;
+            ed.Say(m);
+            Message.Error(ui.GetApp(), m);
+        }
+    }
+
+    // ---- 图层 / 颜色 ----
+
+    void SetupLayerColorSelect() {
+        SelectBox lc = Get<SelectBox>("LayerColorSelect");
+        if (lc == null) { return; }
+        string pal = "";
+        for (int i = 0; i < Palette.Count(); i = i + 1) {
+            if (i > 0) { pal = pal + "|"; }
+            pal = pal + I18n.T(Palette.NameAt(i));
+        }
+        bool first = lc.OptionsText() == "";
+        lc.SetOptionsText(pal);
+        if (first) { lc.Change.Add(() => { OnLayerColorChanged(); }); }
+        SyncLayerColor();
+    }
+
+    void SetupLayerList() {
+        ListView<string> lv = Get<ListView<string>>("LayerList");
+        if (lv == null || layerListHooked) { return; }
+        layerListHooked = true;
+        lv.WithFixedRowHeight(24);
+        lv.Column("Layers", (string row) => row);
+        lv.Bind(layerListRows);
+        lv.OnSelect(() => { OnLayerListPicked(); });
+        Input lf = Get<Input>("LayerFilterInput");
+        if (lf != null) {
+            lf.SetProp("hint", I18n.T("Filter layers..."));
+            lf.Change.Add(() => { lastLayerSig = ""; SyncLayers(); });
+        }
+    }
+
+    void OnLayerListPicked() {
+        ListView<string> lv = Get<ListView<string>>("LayerList");
+        if (lv == null || doc == null) { return; }
+        int idx = lv.SelectedIndex();
+        if (idx < 0 || idx >= layerListIndices.Count) { return; }
+        int realIdx = layerListIndices[idx];
+        if (realIdx < 0 || realIdx >= doc.Layers.Count) { return; }
+        string name = doc.Layers[realIdx].Name;
+        if (doc.CurrentLayer != name) {
+            doc.Checkpoint();
+            doc.CurrentLayer = name;
+            ed.Say(I18n.F("Current layer: {0}", doc.CurrentLayer));
+            ed.Touch();
+        }
+    }
+
+    void OnAddLayer() {
+        doc.Checkpoint();
+        string name = doc.NewLayerName();
+        int color = Palette.ColorAt(doc.Layers.Count % Palette.Count());
+        doc.EnsureLayer(name, color);
+        doc.CurrentLayer = name;
+        ed.Say(I18n.F("Current layer: {0}", name));
+        ed.Touch();
+    }
+
+    void OnRenameLayer() {
+        OpenRenameLayerModal();
+    }
+
+    void OnToggleLayerPlot() {
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (l == null) { return; }
+        doc.Checkpoint();
+        l.Plottable = !l.Plottable;
+        doc.Dirty = true;
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void OnOpenLayerColorModal() {
+        OpenColorModal(true);
+    }
+
+    void OpenColorModal(bool forLayer) {
+        ClearDlgFields();
+        App app = ui.GetApp();
+        CadLayer curLay = doc.FindLayer(doc.CurrentLayer);
+        int curCol = forLayer ? (curLay != null ? curLay.Color : Palette.ColorAt(0)) : ed.CurrentColor;
+        string initHex = curCol == 0 ? "bylayer" : Palette.Hex(curCol);
+
+        Column body = new Column().Gap(app.Scale(6));
+        body.Add(new Label(I18n.T("Color (#RRGGBB, R,G,B, or ACI 1-255)")).Small());
+        dlgInput1 = new Input(initHex);
+        dlgInput1.SetProp("class", "small");
+        body.Add(dlgInput1);
+
+        body.Add(new Label(I18n.T("AutoCAD Color Index (1-255)")).Small());
+        List<string> aciOpts = new List<string>();
+        for (int aci = 1; aci <= 255; aci = aci + 1) {
+            aciOpts.Add("ACI " + Convert.ToString(aci) + "  " + Palette.Hex(Palette.FromAci(aci)));
+        }
+        int initAci = curCol == 0 ? 7 : Palette.ToAci(curCol);
+        dlgSelect1 = SelectBox.FromOptions(aciOpts, "");
+        dlgSelect1.SetProp("class", "small");
+        dlgSelect1.SetIndex(initAci >= 1 && initAci <= 255 ? initAci - 1 : 6);
+        body.Add(dlgSelect1);
+
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("OK"));
+        acts.Add(() => {
+            string txt = dlgInput1 != null ? dlgInput1.GetText().Trim() : "";
+            int chosen = 0;
+            bool ok = false;
+            if (txt != "" && txt != initHex) {
+                ok = Palette.TryParseColor(txt, out chosen);
+            } else if (dlgSelect1 != null && dlgSelect1.Selected() >= 0) {
+                chosen = Palette.FromAci(dlgSelect1.Selected() + 1);
+                ok = true;
+            } else if (txt != "") {
+                ok = Palette.TryParseColor(txt, out chosen);
+            }
+            if (!ok) {
+                Message.Warning(ui.GetApp(), I18n.T("Invalid input"));
+                return;
+            }
+            if (forLayer) {
+                CadLayer lay = doc.FindLayer(doc.CurrentLayer);
+                if (lay != null && chosen != 0) {
+                    doc.Checkpoint();
+                    lay.Color = chosen;
+                    doc.Dirty = true;
+                    ed.Touch();
+                    view.Invalidate();
+                }
+            } else {
+                ed.CurrentColor = chosen;
+                List<Entity> sel = doc.Selection();
+                if (sel.Count > 0) {
+                    doc.Checkpoint();
+                    for (int i = 0; i < sel.Count; i = i + 1) { doc.NoteModify(sel[i]); sel[i].Color = chosen; }
+                    doc.Commit();
+                }
+                ed.Touch();
+                view.Invalidate();
+            }
+            FocusCanvas();
+        });
+        labels.Add(I18n.T("Cancel"));
+        acts.Add(() => { FocusCanvas(); });
+        ShowFormDialog(I18n.T(forLayer ? "Layer color" : "Color"), body, labels, acts, 1, dlgInput1);
+    }
+
+    void OnDeleteLayer() {
+        string cur = doc.CurrentLayer;
+        string err = doc.DeleteLayer(cur);
+        if (err != "") {
+            Message.Warning(ui.GetApp(), I18n.T(err));
+            ed.Say(I18n.T(err));
+            return;
+        }
+        ed.Say(I18n.F("Current layer: {0}", doc.CurrentLayer));
+        Message.Success(ui.GetApp(), I18n.T("Delete") + ": " + cur);
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void OnPurge() {
+        int rem = doc.Purge();
+        string msg = I18n.F("{0} unused item(s) purged", Convert.ToString(rem));
+        ed.Say(msg);
+        Message.Info(ui.GetApp(), msg);
+        ed.Touch();
+    }
+
+    void OnToggleLayerVisible() {
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (l == null) { return; }
+        doc.Checkpoint();
+        l.Visible = !l.Visible;
+        if (!l.Visible) {
+            List<Entity> sel = doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i].Layer == l.Name) { sel[i].Selected = false; }
+            }
+        }
+        doc.Dirty = true;
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void OnToggleLayerFreeze() {
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (l == null) { return; }
+        doc.Checkpoint();
+        l.Frozen = !l.Frozen;
+        if (l.Frozen) {
+            List<Entity> sel = doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i].Layer == l.Name) { sel[i].Selected = false; }
+            }
+        }
+        doc.Dirty = true;
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void OnToggleLayerLock() {
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (l == null) { return; }
+        doc.Checkpoint();
+        l.Locked = !l.Locked;
+        if (l.Locked) {
+            List<Entity> sel = doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i].Layer == l.Name) { sel[i].Selected = false; }
+            }
+        }
+        doc.Dirty = true;
+        ed.Touch();
+    }
+
+    void OnMoveToLayer() {
+        List<Entity> sel = doc.Selection();
+        if (sel.Count == 0) {
+            ed.Say(I18n.T("Select objects first"));
+            Message.Warning(ui.GetApp(), I18n.T("Select objects first"));
+            return;
+        }
+        doc.Checkpoint();
+        for (int i = 0; i < sel.Count; i = i + 1) { doc.NoteModify(sel[i]); sel[i].Layer = doc.CurrentLayer; }
+        doc.Commit();
+        ed.Say(I18n.F2("{0} object(s) moved to layer {1}", Convert.ToString(sel.Count), doc.CurrentLayer));
+        ed.Touch();
+    }
+
+    void OnLayerSelected() {
+        if (layerUpdating) { return; }
+        SelectBox sel = Get<SelectBox>("LayerSelect");
+        if (sel == null) { return; }
+        int idx = sel.Selected();
+        if (idx < 0 || idx >= doc.Layers.Count) { return; }
+        if (doc.CurrentLayer != doc.Layers[idx].Name) {
+            doc.Checkpoint();
+            doc.CurrentLayer = doc.Layers[idx].Name;
+            ed.Say(I18n.F("Current layer: {0}", doc.CurrentLayer));
+            ed.Touch();
+        }
+    }
+
+    void OnQuickLayerSelected() {
+        if (layerUpdating) { return; }
+        SelectBox qsel = Get<SelectBox>("QuickLayerSelect");
+        if (qsel == null || doc == null) { return; }
+        int idx = qsel.Selected();
+        if (idx < 0 || idx >= doc.Layers.Count) { return; }
+        if (doc.CurrentLayer != doc.Layers[idx].Name) {
+            doc.Checkpoint();
+            doc.CurrentLayer = doc.Layers[idx].Name;
+            ed.Say(I18n.F("Current layer: {0}", doc.CurrentLayer));
+            ed.Touch();
+            FocusCanvas();
+        }
+    }
+
+    void OnLayerColorChanged() {
+        SelectBox sel = Get<SelectBox>("LayerColorSelect");
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (sel == null || l == null) { return; }
+        int idx = sel.Selected();
+        if (idx < 0 || idx >= Palette.Count()) { return; }
+        int c = Palette.ColorAt(idx);
+        if (l.Color == c) { return; }
+        doc.Checkpoint();
+        l.Color = c;
+        ed.Touch();
+        view.Invalidate();
+    }
+
+    void SyncLayerColor() {
+        if (doc == null) { return; }
+        SelectBox lc = Get<SelectBox>("LayerColorSelect");
+        CadLayer l = doc.FindLayer(doc.CurrentLayer);
+        if (lc == null || l == null) { return; }
+        int idx = Palette.IndexOf(l.Color);
+        if (idx >= 0 && lc.Selected() != idx) { lc.SetIndex(idx); }
+    }
+
+    void SyncLayers() {
+        SelectBox sel = Get<SelectBox>("LayerSelect");
+        if (sel == null) { return; }
+        Input lf = Get<Input>("LayerFilterInput");
+        string fq = lf != null ? lf.GetText().Trim().ToLower() : "";
+        string sig = doc.CurrentLayer + "#" + fq + "#";
+        string opts = "";
+        int current = 0;
+        for (int i = 0; i < doc.Layers.Count; i = i + 1) {
+            CadLayer l = doc.Layers[i];
+            string label = l.Name;
+            if (!l.Visible) { label = label + " (" + I18n.T("hidden") + ")"; }
+            if (l.Frozen) { label = label + " (" + I18n.T("frozen") + ")"; }
+            if (l.Locked) { label = label + " (" + I18n.T("locked") + ")"; }
+            if (!l.Plottable) { label = label + " (" + I18n.T("no plot") + ")"; }
+            if (i > 0) { opts = opts + "|"; }
+            opts = opts + label;
+            if (l.Name == doc.CurrentLayer) { current = i; }
+            sig = sig + "|" + label + "#" + Convert.ToString(l.Color) + "#" + (l.Plottable ? "P" : "N") + (l.Frozen ? "F" : "T");
+        }
+        if (sig == lastLayerSig) { return; }
+        bool first = lastLayerCount < 0;
+        lastLayerSig = sig;
+        lastLayerCount = doc.Layers.Count;
+        layerUpdating = true;
+        sel.SetOptionsText(opts);
+        sel.SetIndex(current);
+        if (first) { sel.Change.Add(() => { OnLayerSelected(); }); }
+        SelectBox qsel = Get<SelectBox>("QuickLayerSelect");
+        if (qsel != null) {
+            qsel.SetOptionsText(opts);
+            qsel.SetIndex(current);
+            if (!quickLayerHooked) {
+                quickLayerHooked = true;
+                qsel.Change.Add(() => { OnQuickLayerSelected(); });
+            }
+        }
+        layerUpdating = false;
+
+        ListView<string> lv = Get<ListView<string>>("LayerList");
+        if (lv != null) {
+            layerListRows.Clear();
+            layerListIndices.Clear();
+            int listCur = -1;
+            for (int i = 0; i < doc.Layers.Count; i = i + 1) {
+                CadLayer l = doc.Layers[i];
+                if (fq != "" && !l.Name.ToLower().Contains(fq)) { continue; }
+                string row = (l.Name == doc.CurrentLayer ? "● " : "   ") + l.Name + "  ·  " + ZanCAD.ColorName(l.Color);
+                if (!l.Visible) { row = row + "  ·  " + I18n.T("hidden"); }
+                if (l.Frozen) { row = row + "  ·  " + I18n.T("frozen"); }
+                if (l.Locked) { row = row + "  ·  " + I18n.T("locked"); }
+                if (!l.Plottable) { row = row + "  ·  " + I18n.T("no plot"); }
+                if (l.Name == doc.CurrentLayer) { listCur = layerListRows.Count; }
+                layerListRows.Add(row);
+                layerListIndices.Add(i);
+            }
+            lv.SetSelectedProp(listCur);
+            lv.Refresh();
+        }
+
+        CadLayer cur = doc.FindLayer(doc.CurrentLayer);
+        if (cur != null) {
+            SetText("LayerVisButton", I18n.T(cur.Visible ? "Hide" : "Show"));
+            SetText("LayerFreezeButton", I18n.T(cur.Frozen ? "Thaw" : "Freeze"));
+            SetText("LayerLockButton", I18n.T(cur.Locked ? "Unlock" : "Lock"));
+            SetText("LayerPlotButton", I18n.T(cur.Plottable ? "Plot" : "No plot"));
+        }
+        SyncLayerColor();
+    }
+
+    // ---- 交互式命令面板（CmdList）----
+
+    void SetupCommandPalette() {
+        ListView<string> lv = Get<ListView<string>>("CmdList");
+        if (lv != null && !cmdPaletteHooked) {
+            cmdPaletteHooked = true;
+            lv.WithFixedRowHeight(24);
+            lv.Column("Command", (string row) => row);
+            lv.Bind(cmdPaletteRows);
+            lv.OnSelect(() => { OnCmdPalettePicked(); });
+        }
+        Input search = Get<Input>("CmdSearchInput");
+        if (search != null) {
+            search.Change.Add(() => { cmdPaletteSig = ""; SyncCommandPalette(); });
+        }
+        SyncCommandPalette();
+    }
+
+    void SyncCommandPalette() {
+        ListView<string> lv = Get<ListView<string>>("CmdList");
+        if (lv == null) { return; }
+        Input search = Get<Input>("CmdSearchInput");
+        string q = search != null ? search.GetText().Trim().ToLower() : "";
+        string sig = q + "|" + I18n.Current();
+        if (sig == cmdPaletteSig) { return; }
+        cmdPaletteSig = sig;
+
+        string[] cmds = new string[] {
+            "l", "pl", "rec", "pol", "xl", "ray", "po", "rc", "c", "do", "a", "el", "spl", "le", "mld", "mldadd", "t", "mt", "t2m", "tcount", "tcase", "ed", "st", "find", "h", "bh", "he", "hatchb", "bo", "wo", "im", "tb", "te", "tm", "tol",
+            "m", "co", "s", "ro", "sc", "mi", "al", "mocoro", "tr", "ex", "o", "f", "cha", "br", "brp", "j", "len", "pe", "reverse", "x", "ar", "arraypolar", "dr", "ma", "chprop", "div", "me", "overkill", "heal", "union", "subtract", "intersect", "fab", "e", "oops", "qs", "ss", "selprev", "sellast",
+            "dli", "dal", "dra", "ddi", "dan", "dar", "dco", "dba", "dor", "dimspace", "cm", "cl", "ds", "gc", "dc", "compare",
+            "di", "aa", "id", "li", "zw", "z", "zs", "zp", "se", "polar",
+            "b", "i", "wblock", "xclip", "bcount", "bom", "scr", "ncopy", "attdef", "attedit", "bedit", "bsave", "bclose", "xattach", "xref", "dxf2010",
+            "cb", "pasteorig", "pasteblock", "ucs", "ucsw", "plan", "newtab", "closetab", "nexttab", "prevtab",
+            "pu", "audit", "recover", "chkstd", "field", "updatefield", "las", "ren", "col", "layiso", "layuniso", "layon", "layoff", "laylck", "layulk", "laymcur", "laycur", "laymrg", "laydel", "mview", "ctb", "tbgen", "publish", "pdmode", "pdsize"
+        };
+        string[] names = new string[] {
+            "Line", "Polyline", "Rectangle", "Polygon", "Construction line", "Ray", "Point", "Revision cloud", "Circle", "Donut", "Arc", "Ellipse", "Spline", "Leader", "Multileader", "Add leader branch", "Text", "Multiline text", "Text to MText", "Sequential numbering", "Change text case", "Edit", "Text style", "Find and replace", "Hatch", "Boundary hatch", "Edit hatch", "Hatch boundary", "Boundary", "Wipeout", "Image", "Table", "Edit table cell", "Merge table cells", "Tolerance",
+            "Move", "Copy", "Stretch", "Rotate", "Scale", "Mirror", "Align", "Move/Copy/Rotate/Scale", "Trim", "Extend", "Offset", "Fillet", "Chamfer", "Break", "Break at point", "Join", "Lengthen", "Edit polyline", "Reverse", "Explode", "Array", "Polar array", "Draw order", "Match properties", "Change properties", "Divide", "Measure points", "Overkill", "Gap heal", "Boolean union", "Boolean subtract", "Boolean intersect", "Fabrication stats", "Erase", "Restore erased (OOPS)", "Quick select", "Select similar", "Select previous", "Select last",
+            "Linear dimension", "Aligned dimension", "Radius dimension", "Diameter dimension", "Angular dimension", "Arc length dimension", "Continue dimension", "Baseline dimension", "Ordinate dimension", "Dimension space", "Center mark", "Centerline", "Dim style", "Geometric constraint", "Dimensional constraint", "Compare drawings",
+            "Distance", "Area", "ID point", "List", "Zoom window", "Zoom extents", "Zoom selection", "Previous view", "Drafting settings", "Polar tracking",
+            "Block", "Insert", "Write block", "XClip", "Block count", "BOM table", "Run script", "Copy nested", "Attribute definition", "Edit attributes", "Edit block", "Save block", "Close block editor", "Attach xref", "External references", "Export DXF R2010",
+            "Copy with base point", "Paste to original coordinates", "Paste as block", "UCS", "World UCS", "Plan view", "New tab", "Close tab", "Next tab", "Previous tab",
+            "Purge", "Audit", "Recover", "Check standards", "Field", "Update fields", "Layer states", "Rename", "Color", "Layer isolate", "Layer unisolate", "Layer on", "Layer off", "Layer lock", "Layer unlock", "Make layer current", "Match current layer", "Layer merge", "Layer delete", "Viewport", "Plot style table", "Title block", "Publish", "Point style", "Point size"
+        };
+        cmdPaletteRows.Clear();
+        cmdPaletteExec.Clear();
+        for (int i = 0; i < cmds.Length; i = i + 1) {
+            string tr = I18n.T(names[i]);
+            string row = cmds[i].ToUpper() + "  ·  " + tr;
+            if (q != "" && !row.ToLower().Contains(q) && !names[i].ToLower().Contains(q)) { continue; }
+            cmdPaletteRows.Add(row);
+            cmdPaletteExec.Add(cmds[i]);
+        }
+        lv.Refresh();
+    }
+
+    void OnCmdPalettePicked() {
+        ListView<string> lv = Get<ListView<string>>("CmdList");
+        if (lv == null || ed == null) { return; }
+        int idx = lv.SelectedIndex();
+        if (idx < 0 || idx >= cmdPaletteExec.Count) { return; }
+        string c = cmdPaletteExec[idx];
+        if (c == "b") { OpenBlockModal(); return; }
+        if (c == "i") { OpenInsertModal(); return; }
+        if (c == "h") { OpenHatchModal(); return; }
+        if (c == "st") { OpenTextStyleModal(); return; }
+        if (c == "ds") { OpenDimStyleModal(); return; }
+        if (c == "las") { OpenLayerStateModal(); return; }
+        if (c == "se") { OpenDraftSettingsModal(); return; }
+        if (c == "find") { OpenFindModal(); return; }
+        if (c == "qs") { OpenQSelectModal(); return; }
+        if (c == "bedit") { OpenBeditModal(); return; }
+        if (c == "attdef") { OpenAttDefModal(); return; }
+        if (c == "attedit") { OpenAttEditModal(); return; }
+        if (c == "xref") { OpenXrefModal(); return; }
+        if (c == "xattach") { OnBrowseXref(); return; }
+        if (c == "ctb") { OpenCtbModal(); return; }
+        if (c == "mview") { OpenMviewModal(); return; }
+        if (c == "tb") { OpenTableModal(); return; }
+        if (c == "te") {
+            List<Entity> sel = doc.Selection();
+            for (int si = 0; si < sel.Count; si = si + 1) {
+                if (sel[si] is TableEnt) { OpenEditTableModal(sel[si].Id); return; }
+            }
+            ed.Execute("te"); FocusCanvas(); return;
+        }
+        if (c == "tol") {
+            List<Entity> sel = doc.Selection();
+            for (int si = 0; si < sel.Count; si = si + 1) {
+                if (sel[si] is ToleranceEnt) { OpenEditToleranceModal(sel[si].Id); return; }
+            }
+            OpenToleranceModal(); return;
+        }
+        if (c == "arraypolar") {
+            ed.Execute("ar");
+            ed.Execute("p");
+            FocusCanvas();
+            return;
+        }
+        if (c == "im") { OnBrowseImage(); return; }
+        if (c == "compare") { OpenCompareAction(); return; }
+        if (c == "tbgen") { OpenTitleBlockModal(); return; }
+        if (c == "publish") { OpenPublishModal(); return; }
+        if (c == "chkstd") { OpenStandardsModal(); return; }
+        if (c == "recover") { OnBrowseRecover(); return; }
+        if (c == "field") { OpenFieldModal(); return; }
+        if (c == "fab") { ed.Execute("fab"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); return; }
+        if (c == "bcount") { ed.Execute("bcount"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); return; }
+        if (c == "pu") { OnPurge(); return; }
+        if (c == "li") { ed.ListSelection(); if (dock != null) { dock.Focus("console"); } FocusCanvas(); return; }
+        ed.Execute(c);
+        FocusCanvas();
+    }
+
+    // ---- 命令行（ConsoleView + 历史上下键回溯）----
+
+    void SyncConsole(App app) {
+        if (consoleView == null || ed == null) { return; }
+        int n = ed.Log.Count;
+        string feedback = n > 0 ? ed.Log[n - 1] : "";
+        if (feedback.Length > 28) {
+            List<string> pieces = ZanCAD.WrapText(feedback, 28);
+            if (pieces.Count > 1) { feedback = pieces[0] + "…"; }
+        }
+        SetText("CmdFeedback", feedback);
+        if (dock != null && dock.IsHidden("console")) { syncedLogCount = -1; return; }
+        if (n < 200 && n == syncedLogCount && syncedLang == I18n.Current()) { return; }
+        syncedLogCount = n;
+        int cmdColor = app != null && app.theme != null ? app.theme.primary : 0;
+        consoleLines.Clear();
+        for (int i = 0; i < n; i = i + 1) {
+            string line = ed.Log[i];
+            int col = line.StartsWith("> ") ? cmdColor : 0;
+            consoleLines.Add(LogLine.Of(line, col));
+        }
+        consoleView.Reset();
+    }
+
+    void RefreshCmdChipBar() {
+        Control bar = Ctl("CmdChipBar");
+        if (bar == null || ed == null || doc == null) { return; }
+        Input cmd = Get<Input>("CmdInput");
+        string typed = cmd != null ? cmd.GetText().Trim() : "";
+        int mode = 0;
+        string title = "";
+        List<string> labels = new List<string>();
+        List<string> vals = new List<string>();
+
+        if (typed != "" && !typed.Contains(" ")) {
+            List<string> cands = Editor.CompleteCommand(typed, 7);
+            if (cands.Count > 0) {
+                mode = 1;
+                title = "Tab:";
+                for (int i = 0; i < cands.Count; i = i + 1) { labels.Add(cands[i]); vals.Add(cands[i]); }
+            }
+        }
+        if (mode == 0 && ed.Tool != "select") {
+            List<string> opts = ed.CurrentPromptOptions();
+            if (opts.Count > 0) {
+                mode = 2;
+                title = I18n.T("Options") + ":";
+                for (int i = 0; i < opts.Count && i < 7; i = i + 1) {
+                    labels.Add(opts[i]);
+                    vals.Add(opts[i]);
+                }
+            }
+        }
+        if (mode == 0 && ed.Tool == "select" && doc.SelectionCount() > 0) {
+            mode = 3;
+            title = I18n.F("Selected {0}", Convert.ToString(doc.SelectionCount())) + ":";
+            if (!assistantOpen && AssistantReady() && RoundWeb.CanSuggest(doc)) {
+                labels.Add(I18n.T("Hole spacing")); vals.Add("roundcheck");
+            }
+            if (!assistantOpen && AssistantReady() && doc.SelectionCount() == 1 && doc.Selection()[0] is DimBase) {
+                labels.Add(I18n.T("Edit dimension")); vals.Add("measurement");
+            }
+            if (AssistantReady() && !ed.PlotPreview && !view.TemporaryCamera) {
+                labels.Add(I18n.T("Zoom selection")); vals.Add("zs");
+            }
+            string[] ql = new string[] { I18n.T("Move"), I18n.T("Copy"), I18n.T("Rotate"), I18n.T("Scale"), I18n.T("Mirror"), I18n.T("Match"), I18n.T("Erase") };
+            string[] qc = new string[] { "move", "copy", "rotate", "scale", "mirror", "matchprop", "erase" };
+            for (int i = 0; i < ql.Length; i = i + 1) { labels.Add(ql[i]); vals.Add(qc[i]); }
+        }
+
+        // Keep a single row and leave room for command entry on narrow windows.
+        // All completions remain available from the keyboard.
+        int capacity = (cmdStripWidth - 740) / 95;
+        if (cmdStripWidth >= 760 && capacity < 1) { capacity = 1; }
+        if (capacity <= 0) { mode = 0; }
+        string sig = Convert.ToString(capacity) + "|" + Convert.ToString(mode) + "|" + title;
+        for (int i = 0; i < labels.Count; i = i + 1) { sig = sig + "|" + labels[i]; }
+        if (sig == cmdChipSig) { return; }
+        cmdChipSig = sig;
+        cmdChipMode = mode;
+        cmdChipValues = vals;
+
+        if (mode == 0) {
+            bar.SetProp("style", "display:none;");
+            return;
+        }
+        bar.SetProp("style", "display:flex;");
+        SetText("CmdChipTitle", title);
+        for (int i = 0; i < 7; i = i + 1) {
+            Control btn = Ctl("CmdChip" + Convert.ToString(i));
+            if (btn == null) { continue; }
+            if (i < labels.Count && i < capacity) {
+                btn.SetProp("style", "display:flex;max-width:90px;overflow:hidden;");
+                btn.SetProp("tip", mode == 3 && vals[i] == "roundcheck" ? I18n.T("Check selected circles locally. No geometry changes.") : labels[i]);
+                SetText("CmdChip" + Convert.ToString(i), labels[i]);
+                SetToggleClass("CmdChip" + Convert.ToString(i), mode == 1 && i == 0, "tiny");
+            } else {
+                btn.SetProp("style", "display:none;");
+            }
+        }
+    }
+
+    void OnCmdChip(string arg) {
+        int idx = 0;
+        if (!int.TryParse(arg, out idx) || idx < 0 || idx >= cmdChipValues.Count) { return; }
+        string val = cmdChipValues[idx];
+        Input cmd = Get<Input>("CmdInput");
+        if (cmdChipMode == 1) {
+            if (cmd != null) { cmd.SetText(""); }
+            ed.Say("> " + val);
+            ed.Execute(val);
+            RefreshCmdChipBar();
+            FocusCanvas();
+            view.Invalidate();
+            return;
+        }
+        if (cmdChipMode == 2) {
+            // 提交命令选项（例如 "Close" / "Arc" / "Undo"）
+            int lp = val.IndexOf("(");
+            int rp = lp >= 0 ? val.IndexOf(")", lp + 1) : -1;
+            string tok = (lp >= 0 && rp > lp + 1) ? val.Substring(lp + 1, rp - lp - 1) : val;
+            ed.Execute(tok);
+            RefreshCmdChipBar();
+            FocusCanvas();
+            view.Invalidate();
+            return;
+        }
+        if (cmdChipMode == 3) {
+            if (val == "zs") { view.NavigateSelection(false); FocusCanvas(); return; }
+            if (val == "measurement") {
+                if (!assistantOpen && doc.SelectionCount() == 1) { OpenMeasurement(doc.Selection()[0].Id); }
+                RefreshCmdChipBar(); return;
+            }
+            if (val == "roundcheck") {
+                if (!assistantOpen && AssistantReady() && RoundWeb.CanSuggest(doc)) {
+                    OnAssist("toggle"); OnAssist("roundcheck");
+                }
+                RefreshCmdChipBar(); return;
+            }
+            if (val == "erase") { ed.EraseSelection(); }
+            else { ed.StartTool(val); }
+            RefreshCmdChipBar();
+            FocusCanvas();
+            view.Invalidate();
+        }
+    }
+
+    void OnCommandSubmit() {
+        Input cmd = Get<Input>("CmdInput");
+        if (cmd == null) { return; }
+        string text = cmd.GetText();
+        cmd.SetText("");
+        cmdTabIdx = -1;
+        cmdTabPrefix = "";
+        string trimmed = text.Trim();
+        if (trimmed != "") {
+            ed.Say("> " + trimmed);
+            cmdHistory.Add(trimmed);
+            if (cmdHistory.Count > 100) { cmdHistory.RemoveAt(0); }
+        }
+        cmdHistIdx = -1;
+        string low = trimmed.ToLower();
+        if (low == "threeview") { OpenThreeView(); return; }
+        if (low == "objin") { BrowseImageMesh(34); return; }
+        if (low == "autosavenow") { QueueRecovery(); FocusCanvas(); return; }
+        if (view != null && (low.StartsWith("paste") || low == "vc")) {
+            view.SyncOsClipboardIn();
+        }
+        ed.Execute(text);
+        if (view != null && ed.ClipboardRev != syncedClipRev) {
+            syncedClipRev = ed.ClipboardRev;
+            view.SyncOsClipboardOut();
+        }
+        RefreshCmdChipBar();
+        FocusCanvas();
+        view.Invalidate();
+    }
+
+    void OnCmdKeyDown() {
+        App app = ui.GetApp();
+        if (app == null || app.window == null) { return; }
+        int kc = app.window.EventKeyCode();
+        Input cmd = Get<Input>("CmdInput");
+        if (cmd == null) { return; }
+        if (kc == 27) {
+            if (cmd.GetText() != "") {
+                cmd.SetText("");
+                cmdTabIdx = -1;
+                cmdTabPrefix = "";
+                RefreshCmdChipBar();
+            } else {
+                ed.Cancel();
+            }
+            FocusCanvas();
+            view.Invalidate();
+            return;
+        }
+        if (kc == 9) {
+            string cur = cmd.GetText().Trim();
+            if (cmdTabPrefix == "") { cmdTabPrefix = cur; }
+            List<string> cands = Editor.CompleteCommand(cmdTabPrefix, 12);
+            if (cands.Count > 0) {
+                cmdTabIdx = (cmdTabIdx + 1) % cands.Count;
+                cmd.SetText(cands[cmdTabIdx]);
+                RefreshCmdChipBar();
+            }
+            return;
+        }
+        if (kc != 38 && kc != 40) { return; }
+        if (cmdHistory.Count == 0) { return; }
+        if (kc == 38) {
+            if (cmdHistIdx < 0) { cmdHistIdx = cmdHistory.Count - 1; }
+            else if (cmdHistIdx > 0) { cmdHistIdx = cmdHistIdx - 1; }
+            cmd.SetText(cmdHistory[cmdHistIdx]);
+        } else {
+            if (cmdHistIdx < 0) { return; }
+            cmdHistIdx = cmdHistIdx + 1;
+            if (cmdHistIdx >= cmdHistory.Count) {
+                cmdHistIdx = -1;
+                cmd.SetText("");
+            } else {
+                cmd.SetText(cmdHistory[cmdHistIdx]);
+            }
+        }
+        RefreshCmdChipBar();
+    }
+
+    void FocusCanvas() {
+        App app = ui.GetApp();
+        view.Focus(app);
+    }
+
+    // ---- 每帧同步 ----
+
+    void Sync() {
+        if (ed == null || view == null) { return; }
+        view.TickLayout();
+        PumpRecovery();
+        CheckAssistant();
+
+        App app = ui.GetApp();
+        string curSkin = app != null ? app.SkinName() : "";
+        if (curSkin != "" && curSkin != syncedSkin) {
+            syncedSkin = curSkin;
+            settings.Skin = curSkin;
+            settings.Save();
+            syncedLogCount = -1;
+            SyncConsole(app);
+        }
+
+        if (view.FocusRequested) { view.FocusRequested = false; OnWorkspace("focus"); }
+        if (dock != null && dock.TakeChanged()) {
+            if (normalLayout == "") {
+                settings.DockLayout = dock.SaveLayout();
+                settings.Save();
+            }
+            syncedRevision = -1;
+            SyncRibbonState();
+        }
+
+        if (view.Typed != "") {
+            Input cmd = Get<Input>("CmdInput");
+            if (cmd != null) {
+                cmd.SetText(cmd.GetText() + view.Typed);
+                cmd.Focus(app);
+            }
+            view.Typed = "";
+        }
+
+        if (ed.ClipboardRev != syncedClipRev) {
+            syncedClipRev = ed.ClipboardRev;
+            if (ed.LastClipboardJson != "") { Clipboard.SetText(ed.LastClipboardJson); }
+        }
+
+        if (ed.Action != "") {
+            string a = ed.Action;
+            string arg = ed.ActionArg;
+            ed.Action = "";
+            ed.ActionArg = "";
+            if (a == "zoom") { view.FitDrawing(); }
+            else if (a == "zoomselection" || a == "zoomprevious") { view.NavigateSelection(a == "zoomprevious"); }
+            else if (a == "plan") {
+                if (!doc.IsWorldUcs() && doc.Entities.Count == 0) {
+                    view.ViewScale = 4.0;
+                    view.CenterX = doc.UcsOrigin.X + (double)view.bw / 2.0 / view.ViewScale - 20.0;
+                    view.CenterY = doc.UcsOrigin.Y + (double)view.bh / 2.0 / view.ViewScale - 20.0;
+                    view.Invalidate();
+                } else {
+                    view.ZoomExtents();
+                }
+            }
+            else if (a == "newtab") { NewTab(true); }
+            else if (a == "closetab") { CloseTabAt(activeDocIdx); }
+            else if (a == "nexttab") {
+                if (docSlots.Count > 1) { SwitchToTab((activeDocIdx + 1) % docSlots.Count); }
+            }
+            else if (a == "prevtab") {
+                if (docSlots.Count > 1) { SwitchToTab((activeDocIdx + docSlots.Count - 1) % docSlots.Count); }
+            }
+            else if (a == "lang") {
+                if (arg == "") { ed.Say(I18n.F("Language: {0}", I18n.NativeName(I18n.Current()))); }
+                else { SwitchLanguage(arg); }
+            }
+            else if (a == "help") { ed.Say(I18n.T(textKeys[textIds.IndexOf("HelpText")])); }
+            else if (a == "pdf" || a == "pdfall" || a == "print") { RunPlotAction(a, arg); }
+            else if (a == "about") { ShowAbout(); }
+            else if (a == "account") { AccountCommand(arg); }
+            else if (a == "update") { UpdateCommand(arg); }
+            else if (a == "dwg") { DwgCommand(arg); }
+            else if (a == "autosave") {
+                int mins = 0;
+                if (arg != "" && int.TryParse(arg, out mins) && mins >= 0 && mins <= 120) { AutosaveMinutes = mins; }
+                ed.Say(I18n.F("Autosave interval: {0} min", Convert.ToString(AutosaveMinutes)));
+            }
+            else if (a == "recent") {
+                int ri = 0;
+                if (arg != "" && int.TryParse(arg, out ri) && ri >= 1 && ri <= settings.Recent.Count) { RunFileAction("open", settings.Recent[ri - 1]); }
+                else {
+                    string list = "";
+                    for (int i = 0; i < settings.Recent.Count; i = i + 1) { list = list + Convert.ToString(i + 1) + ". " + settings.Recent[i] + "  "; }
+                    ed.Say(I18n.F("Recent files: {0}", list == "" ? "-" : list));
+                }
+            }
+            else if (a == "zoompaper") {
+                ZoomToPaper();
+            }
+            else if (a == "zoombox") {
+                List<string> parts = arg.Split(",");
+                double x0 = 0.0; double y0 = 0.0; double x1 = 0.0; double y1 = 0.0;
+                if (parts.Count == 4 && double.TryParse(parts[0], out x0) && double.TryParse(parts[1], out y0)
+                    && double.TryParse(parts[2], out x1) && double.TryParse(parts[3], out y1)) {
+                    view.FitWindow(BBox.FromCorners(x0, y0, x1, y1));
+                }
+            }
+            else if (a == "edittext") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenEditTextModal(eid); }
+            }
+            else if (a == "edittable") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenEditTableModal(eid); }
+            }
+            else if (a == "edittol") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenEditToleranceModal(eid); }
+            }
+            else if (a == "editmeasure") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenMeasurement(eid); }
+            }
+            else if (a == "editdim") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenEditDimModal(eid); }
+            }
+            else if (a == "edithatch") {
+                int eid = -1;
+                if (int.TryParse(arg, out eid)) { OpenEditHatchModal(eid); }
+            }
+            else if (a == "dsettings") {
+                OpenDraftSettingsModal();
+            }
+            else if (a == "attedit") {
+                OpenAttEditModal();
+            }
+            else if (a == "focusprops") {
+                if (dock != null) { dock.Focus("properties"); }
+            }
+            else if (a == "browseopen") {
+                OnBrowseOpen();
+            }
+            else if (a == "saveas") {
+                OnBrowseSave();
+            }
+            else if (a == "qselect") {
+                OpenQSelectModal();
+            }
+            else if (a == "find") {
+                OpenFindModal();
+            }
+            else if (a == "dimstyle") {
+                OpenDimStyleModal();
+            }
+            else if (a == "layerstate") {
+                OpenLayerStateModal();
+            }
+            else { RunFileAction(a, arg); }
+        }
+
+        string coords = view.CursorCoordinates();
+        if (coords != coordText) {
+            coordText = coords;
+            SetText("CoordLabel", coords);
+        }
+        SyncDocTabs();
+        this.OnCadFrameSyncCollab();
+        if (app != null && cmdStripWidth != app.CssViewportWidth()) {
+            cmdStripWidth = app.CssViewportWidth();
+            bool compact = cmdStripWidth < 1080;
+            // Keep drawing switches readable. The full sheet/file status remains in the tip.
+            int statusWidth = cmdStripWidth-845;
+            if (statusWidth < 0) { statusWidth = 0; }
+            Ctl("StatusLabel").SetProp("style","max-width:"+Convert.ToString(statusWidth)+"px;min-width:0;overflow:hidden;");
+            Ctl("CoordLabel").SetProp("style",compact ? "width:130px;" : "width:168px;");
+            Ctl("RecentSelect").SetProp("style",compact ? "width:86px;" : "width:148px;");
+            Ctl("QuickLayerSelect").SetProp("style",compact ? "width:92px;" : "width:132px;");
+            Ctl("PromptLabel").SetProp("style",compact ? "max-width:148px;overflow:hidden;" : "max-width:300px;overflow:hidden;");
+            Ctl("CmdFeedback").SetProp("style",compact ? "max-width:90px;overflow:hidden;" : "max-width:220px;overflow:hidden;");
+            RefreshCmdChipBar();
+        }
+
+        if (ed.Revision == syncedRevision && syncedLang == I18n.Current()) { return; }
+        syncedRevision = ed.Revision;
+
+        SyncConsole(app);
+        SetText("PromptLabel", I18n.T(ed.Prompt) + ":");
+        Ctl("PromptLabel").SetProp("tip",I18n.T(ed.Prompt));
+        SetText("ToolLabel", I18n.T(Editor.ToolName(ed.Tool)));
+
+        SetText("SpaceToggle", ed.InPaperSpace ? "PAPER" : "MODEL");
+        SetToggle("SpaceToggle", ed.InPaperSpace);
+        SetText("View3DToggle", ed.Mode3D ? "3D" : "2D");
+        SetToggle("View3DToggle", ed.Mode3D);
+        SetText("AnnoScaleBtn", ZanCAD.FormatAnnoScale(doc.AnnoScale));
+        SetText("UcsToggle", doc.IsWorldUcs() ? "WCS" : "UCS " + Geo.FmtPrec(doc.UcsAngle, 0) + "°");
+        SetToggle("UcsToggle", !doc.IsWorldUcs());
+        SetToggle("GridToggle", ed.ShowGrid);
+        SetToggle("SnapToggle", ed.GridSnap);
+        SetToggle("OrthoToggle", ed.Ortho);
+        SetToggle("OsnapToggle", ed.ObjSnap);
+        SetToggle("PolarToggle", ed.Polar);
+        SetToggle("LwtToggle", ed.ShowLineWeight);
+        SetToggle("DynToggle", view.DynInput);
+        RefreshCmdChipBar();
+        SyncRibbonState();
+
+        bool inBedit = ed.IsEditingBlock();
+        Control beditBar = Ctl("BeditBanner");
+        if (beditBar != null) {
+            if (inBedit != beditBannerVisible) {
+                beditBannerVisible = inBedit;
+                beditBar.SetProp("style", inBedit ? "display:flex;" : "display:none;");
+            }
+            if (inBedit) { SetText("BeditLabel", I18n.F("Editing block: {0}", ed.EditingBlock)); }
+        }
+
+        SyncLayers();
+        SyncSheetTabs();
+        if (!dock.IsHidden("outline")) { SyncOutline(); }
+        SetText("FocusButton", I18n.T(normalLayout == "" ? "Focus" : "Exit focus"));
+        SetToggleClass("HistoryButton", !dock.IsHidden("console"), "small ghost");
+        SetToggleClass("PropsButton", !dock.IsHidden("properties"), "small ghost");
+        if (PlotSignature() != plotSig) { SetupPlotSelects(); }
+        SetToggleClass("PreviewButton", ed.PlotPreview, "small");
+        if (!dock.IsHidden("properties")) { SyncProperties(); }
+        SyncTitle();
+        view.Invalidate();
+    }
+
+    void SyncRibbonState() {
+        Ribbon rib = Get<Ribbon>("MainRibbon");
+        if (rib == null || ed == null) { return; }
+        string t = ed.Tool;
+        rib.SetItemOn(1, t == "select");
+        rib.SetItemOn(2, t == "pan");
+        rib.SetItemOn(5, t == "zoomwin");
+        rib.SetItemOn(6, t == "mtext");
+        rib.SetItemOn(10, t == "line");
+        rib.SetItemOn(11, t == "pline");
+        rib.SetItemOn(12, t == "rect");
+        rib.SetItemOn(13, t == "circle");
+        rib.SetItemOn(14, t == "arc");
+        rib.SetItemOn(15, t == "text");
+        rib.SetItemOn(16, t == "hatch");
+        rib.SetItemOn(17, t == "polygon");
+        rib.SetItemOn(18, t == "xline");
+        rib.SetItemOn(19, t == "ray");
+        rib.SetItemOn(20, t == "move");
+        rib.SetItemOn(21, t == "copy");
+        rib.SetItemOn(22, t == "rotate");
+        rib.SetItemOn(23, t == "scale");
+        rib.SetItemOn(24, t == "mirror");
+        rib.SetItemOn(25, t == "trim");
+        rib.SetItemOn(26, t == "extend");
+        rib.SetItemOn(27, t == "offset");
+        rib.SetItemOn(28, t == "fillet");
+        rib.SetItemOn(29, t == "chamfer");
+        rib.SetItemOn(30, t == "break");
+        rib.SetItemOn(31, t == "array");
+        rib.SetItemOn(34, t == "matchprop");
+        rib.SetItemOn(35, t == "stretch");
+        rib.SetItemOn(36, t == "join");
+        rib.SetItemOn(37, t == "lengthen");
+        rib.SetItemOn(38, t == "pedit");
+        rib.SetItemOn(39, t == "draworder");
+        rib.SetItemOn(40, t == "dim");
+        rib.SetItemOn(41, t == "dimlin");
+        rib.SetItemOn(42, t == "dimrad");
+        rib.SetItemOn(43, t == "dimdia");
+        rib.SetItemOn(44, t == "dimang");
+        rib.SetItemOn(137, t == "dimarc");
+        rib.SetItemOn(66, t == "dimcontinue");
+        rib.SetItemOn(67, t == "dimbaseline");
+        rib.SetItemOn(68, t == "dimordinate");
+        rib.SetItemOn(45, t == "dist");
+        rib.SetItemOn(46, t == "area");
+        rib.SetItemOn(48, t == "id");
+        rib.SetItemOn(51, t == "insert");
+        rib.SetItemOn(200, ed.Mode3D);
+        rib.SetItemOn(201, ed.OrbitMode3D);
+        rib.SetItemOn(206, ed.Perspective3D);
+        rib.SetItemOn(207, ed.Mode3D && ed.VisualStyle3D == 0);
+        rib.SetItemOn(208, ed.Mode3D && ed.VisualStyle3D == 2);
+        rib.SetItemOn(209, ed.Mode3D && ed.VisualStyle3D == 3);
+        rib.SetItemOn(210, ed.SectionPlanes != null && ed.SectionPlanes.Count > 0);
+        rib.SetItemOn(60, ed.PlotPreview);
+        CadLayer cur = doc != null ? doc.FindLayer(doc.CurrentLayer) : null;
+        if (cur != null) {
+            rib.SetItemOn(54, !cur.Visible);
+            rib.SetItemOn(55, cur.Locked);
+            rib.SetItemOn(57, !cur.Plottable);
+        }
+        rib.SetItemOn(58, t == "layiso");
+        rib.SetItemOn(71, doc != null && doc.IsWorldUcs());
+        rib.SetItemOn(72, t == "ucs");
+        rib.SetItemOn(81, t == "ellipse");
+        rib.SetItemOn(82, t == "spline");
+        rib.SetItemOn(83, t == "leader");
+        rib.SetItemOn(141, t == "mleader");
+        rib.SetItemOn(142, t == "xclip");
+        rib.SetItemOn(84, ed.IsEditingBlock());
+        rib.SetItemOn(92, t == "point");
+        rib.SetItemOn(93, t == "revcloud");
+        rib.SetItemOn(94, t == "divide");
+        rib.SetItemOn(95, t == "measure");
+        rib.SetItemOn(96, t == "wipeout");
+        rib.SetItemOn(98, t == "centermark");
+        rib.SetItemOn(99, t == "centerline");
+        if (dock != null) {
+            for (int i = 0; i < dockSwitchIds.Count; i = i + 1) {
+                rib.SetItemOn(100 + i, !dock.IsHidden(dockSwitchIds[i]));
+            }
+        }
+    }
+
+    void SetToggleClass(string id, bool on, string baseClass) {
+        Control c = Ctl(id);
+        if (c != null) { c.SetProp("class", on ? baseClass + " primary" : baseClass); }
+    }
+
+    void SetToggle(string id, bool on) {
+        Control c = Ctl(id);
+        if (c != null) { c.SetProp("class", on ? "tiny primary" : "tiny"); }
+    }
+
+    void SyncTitle() {
+        string name = doc.FilePath == "" ? I18n.T("Untitled") : ZanCAD.FileName(doc.FilePath);
+        string be = ed != null && ed.IsEditingBlock() ? " [BEDIT: " + ed.EditingBlock + "]" : "";
+        string appTitle = AccountReleaseConfig.Current().ResolveAppTitle("ZanCAD");
+        string title = appTitle + " — " + name + be + (doc.Dirty ? " *" : "");
+        ui.SetTitle(title);
+        App app = ui.GetApp();
+        if (app != null) {
+            app.SetChromeStatus(I18n.F("Layer: {0}", doc.CurrentLayer), doc.Dirty ? I18n.T("modified") : "");
+        }
+        int selCnt = doc.SelectionCount();
+        string selBadge = selCnt > 0 ? (I18n.F("Selected {0}", Convert.ToString(selCnt)) + " · ") : "";
+        string status = selBadge + doc.CurrentSheet().Name + be + " · "
+            + I18n.F("{0} object(s)", Convert.ToString(doc.Entities.Count))
+            + " · " + name + (doc.Dirty ? " *" : "");
+        SetText("StatusLabel",status); Ctl("StatusLabel").SetProp("tip",status);
+    }
+
+    // ---- 小工具 ----
+
+    void SetText(string id, string text) {
+        Control c = Ctl(id);
+        if (c != null) { c.SetProp("text", text); }
+    }
+
+    string CurrentPathText() {
+        if (doc != null && doc.FilePath != "") { return doc.FilePath; }
+        if (currentWorkingPath != "") { return currentWorkingPath; }
+        return ZanCAD.DefaultPath();
+    }
+
+    void SetPathText(string p) {
+        currentWorkingPath = p;
+    }
+
+    static string InitialDialogDir(string path) {
+        string p = ZanCAD.ExpandPath(path);
+        int slash = ZanCAD.LastSlash(p);
+        string dir = slash > 0 ? p.Substring(0, slash) : p;
+        if (dir != "" && Directory.Exists(dir)) { return dir; }
+        string docs = ZanCAD.Home() + "/Documents";
+        if (Directory.Exists(docs)) { return docs; }
+        return ZanCAD.Home();
+    }
+
+    static string KindName(string kind) {
+        if (kind == "line") { return "Line"; }
+        if (kind == "xline") { return "Construction line"; }
+        if (kind == "ray") { return "Ray"; }
+        if (kind == "circle") { return "Circle"; }
+        if (kind == "arc") { return "Arc"; }
+        if (kind == "polyline") { return "Polyline"; }
+        if (kind == "text") { return "Text"; }
+        if (kind == "mtext") { return "Multiline text"; }
+        if (kind == "dimension") { return "Dimension"; }
+        if (kind == "radialdim") { return "Radius dimension"; }
+        if (kind == "angulardim") { return "Angular dimension"; }
+        if (kind == "ordinatedim") { return "Ordinate dimension"; }
+        if (kind == "arclendim") { return "Arc length dimension"; }
+        if (kind == "insert") { return "Block reference"; }
+        if (kind == "hatch") { return "Hatch"; }
+        if (kind == "ellipse") { return "Ellipse"; }
+        if (kind == "spline") { return "Spline"; }
+        if (kind == "leader") { return "Leader"; }
+        if (kind == "point") { return "Point"; }
+        if (kind == "tolerance") { return "Tolerance"; }
+        if (kind == "table") { return "Table"; }
+        if (kind == "wipeout") { return "Wipeout"; }
+        if (kind == "image") { return "Image"; }
+        if (kind == "solid3d") { return "3D Solid"; }
+        return kind;
+    }
+
+    static string ColorName(int c) {
+        if (c == Entity.ColorByBlock) { return I18n.T("ByBlock"); }
+        int idx = Palette.IndexOf(c);
+        if (idx >= 0) { return I18n.T(Palette.NameAt(idx)); }
+        return Palette.Hex(c);
+    }
+
+    static string Home() {
+        string h = Environment.GetEnvironmentVariable("HOME");
+        if (h == null || h == "") { h = Environment.GetEnvironmentVariable("USERPROFILE"); }
+        if (h == null) { h = ""; }
+        return h;
+    }
+
+    static string DefaultPath() {
+        string dir = ZanCAD.Home() + "/Documents/ZanCAD/";
+        string p = dir + "drawing.zcad";
+        int n = 2;
+        while (File.Exists(p) && n < 10000) {
+            p = dir + "drawing-" + Convert.ToString(n) + ".zcad";
+            n = n + 1;
+        }
+        return p;
+    }
+
+    static string ExpandPath(string p) {
+        if (p.StartsWith("~/") || p.StartsWith("~\\")) { return ZanCAD.Home() + p.Substring(1); }
+        return p;
+    }
+
+    static int LastSlash(string p) {
+        int a = p.LastIndexOf("/");
+        int b = p.LastIndexOf("\\");
+        return a > b ? a : b;
+    }
+
+    static string WithExtension(string p, string ext) {
+        int slash = ZanCAD.LastSlash(p);
+        int dot = p.LastIndexOf(".");
+        if (dot > slash) { return p.Substring(0, dot) + ext; }
+        return p + ext;
+    }
+
+    static string FileName(string p) {
+        int slash = ZanCAD.LastSlash(p);
+        if (slash >= 0) { return p.Substring(slash + 1); }
+        return p;
+    }
+
+    static string SettingsPath() {
+        return ZanCAD.Home() + "/.zancad/settings.json";
+    }
+
+    static string ChooseLanguage(string saved) {
+        string env = Environment.GetEnvironmentVariable("ZANCAD_LANG");
+        if (env != null && env != "" && I18n.IsSupported(env)) { return env; }
+        if (I18n.IsSupported(saved)) { return saved; }
+        string lang = Environment.GetEnvironmentVariable("LANG");
+        if (lang != null && lang != "") { return I18n.FromLocale(lang); }
+        return "en";
+    }
+}
+
+public class CadDocSlot {
+    public int RecoveryId;
+    public int SavedRevision = -1;
+    public int SavedScene = -1;
+    public Document Doc;
+    public Editor Ed;
+    public string WorkingPath = "";
+    public double ViewScale = 4.0;
+    public double CenterX = 100.0;
+    public double CenterY = 60.0;
+    public bool FitPending = false;
+    public bool HasCam3D = false;
+    public double Cam3DTargetX = 0.0;
+    public double Cam3DTargetY = 0.0;
+    public double Cam3DTargetZ = 15.0;
+    public double Cam3DDistance = 260.0;
+    public double Cam3DOrthoHeight = 160.0;
+    public double Cam3DOriginX = 0.0;
+    public double Cam3DOriginY = 0.0;
+    public double Cam3DOriginZ = 0.0;
+}
+
+public class DialogChoice {
+    public weak ZanCAD Owner;
+    public Action Run;
+
+    public void Pick() {
+        ZanCAD o = Owner;
+        if (o != null) { o.CloseDialog(); }
+        Action r = Run;
+        if (r != null) { r(); }
+    }
+}
+
+public class CadDialog : Modal {
+    public weak ZanCAD Owner;
+
+    public CadDialog(string title) : base(title) { }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        ZanCAD o = Owner;
+        if (o == null) { return; }
+        if (e.keyCode == 27) { e.handled = true; o.DialogKey(false); }
+        else if (e.keyCode == 13) { e.handled = true; o.DialogKey(true); }
+    }
+}
+
+public class CadPickerRelay {
+    public weak ZanCAD Owner;
+    public int Mode;
+
+    public void Accept() {
+        ZanCAD o = Owner;
+        if (o != null) { o.OnPickerAccepted(Mode); }
+    }
+}

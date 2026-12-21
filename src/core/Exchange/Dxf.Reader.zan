@@ -1,0 +1,2610 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Text.CodePage;
+
+// DXF 读写。
+// 导出：支持 R12 ASCII（AC1009）与 R2010+ ASCII（AC1024，支持 LWPOLYLINE、原生 HATCH、ATTDEF/ATTRIB、
+// 线宽 370、24 位真彩色 420、句柄、PaperSpace VIEWPORT 及未知节/实体的无损回写）。
+// 导入：R12～R2018 ASCII 的常用实体；不支持的实体计数后跳过（LastSkipped）并保留原始组码用于无损往返。
+public class DxfReader {
+    public List<int> Codes;
+    public List<string> Vals;
+    public bool Ok;
+    int skipped;
+    Dictionary<string, int> skippedKinds;
+    Dictionary<string, string> imgDefPaths;
+    Dictionary<string, int> imgDefPw;
+    Dictionary<string, int> imgDefPh;
+    Dictionary<string, string> layerHandleToName;
+    List<ImageEnt> pendingImgs;
+    List<string> pendingImgRefHandles;
+    Dictionary<string, string> dictLookup;
+    Dictionary<string, int> spatialFilterStart;
+    Dictionary<string, int> spatialFilterEnd;
+    Dictionary<string, int> xrecordStart;
+    Dictionary<string, int> xrecordEnd;
+    Dictionary<string, Dictionary<string, long>> sortTables;
+    List<InsertEnt> pendingXclipInserts;
+    List<string> pendingXclipDictHandles;
+    Dictionary<int, long> modelEntHandles;
+    string modelSpaceOwner;
+    Dictionary<string, List<long>> blockEntHandles;
+    Dictionary<string, string> blockOwnerHandles;
+    int hdrXclipFrame;
+    bool hasWipeoutVars;
+    int wipeoutFrameMode;
+
+    public DxfReader(string text) {
+        Codes = new List<int>();
+        Vals = new List<string>();
+        skippedKinds = new Dictionary<string, int>();
+        imgDefPaths = new Dictionary<string, string>();
+        imgDefPw = new Dictionary<string, int>();
+        imgDefPh = new Dictionary<string, int>();
+        layerHandleToName = new Dictionary<string, string>();
+        pendingImgs = new List<ImageEnt>();
+        pendingImgRefHandles = new List<string>();
+        dictLookup = new Dictionary<string, string>();
+        spatialFilterStart = new Dictionary<string, int>();
+        spatialFilterEnd = new Dictionary<string, int>();
+        xrecordStart = new Dictionary<string, int>();
+        xrecordEnd = new Dictionary<string, int>();
+        sortTables = new Dictionary<string, Dictionary<string, long>>();
+        pendingXclipInserts = new List<InsertEnt>();
+        pendingXclipDictHandles = new List<string>();
+        modelEntHandles = new Dictionary<int, long>();
+        modelSpaceOwner = "";
+        blockEntHandles = new Dictionary<string, List<long>>();
+        blockOwnerHandles = new Dictionary<string, string>();
+        hdrXclipFrame = 2;
+        hasWipeoutVars = false;
+        wipeoutFrameMode = 1;
+        // 按字节单遍读取组码/值，不对整份 DXF 反复查找分隔符或保留所有行。
+        // 组码行必须跟随值行，值可以为空或没有末尾换行。保留文本组的前后空格。
+        byte[] bytes = Encoding.GetBytes(text);
+        int pos = 0;
+        Ok = true;
+        while (pos < bytes.Length) {
+            int start = pos;
+            while (pos < bytes.Length && bytes[pos] != 10) { pos = pos + 1; }
+            if (pos == bytes.Length) { break; }
+            string key = Encoding.GetString(bytes, start, pos - start).Trim();
+            int code = 0;
+            if (!int.TryParse(key, out code)) { Ok = false; return; }
+            pos = pos + 1;
+            start = pos;
+            while (pos < bytes.Length && bytes[pos] != 10) { pos = pos + 1; }
+            int end = pos;
+            if (end > start && bytes[end - 1] == 13) { end = end - 1; }
+            string v = Encoding.GetString(bytes, start, end - start);
+            bool keepSpaces = code == 1 || code == 3 || code == 1000 || (code >= 300 && code <= 309);
+            Codes.Add(code);
+            Vals.Add(keepSpaces ? v : v.Trim());
+            if (pos < bytes.Length) { pos = pos + 1; }
+        }
+        if (Codes.Count == 0) { Ok = false; }
+    }
+
+    int NextZero(int from) {
+        int j = from + 1;
+        while (j < Codes.Count && Codes[j] != 0) { j = j + 1; }
+        return j;
+    }
+
+    string Val(int from, int to, int code, string dflt) {
+        for (int j = from + 1; j < to; j = j + 1) {
+            if (Codes[j] == code) { return Vals[j]; }
+        }
+        return dflt;
+    }
+
+    double Dbl(int from, int to, int code, double dflt) {
+        string s = Val(from, to, code, "");
+        if (s == "") { return dflt; }
+        return DxfReader.ParseD(s);
+    }
+
+    int IntVal(int from, int to, int code, int dflt) {
+        string s = Val(from, to, code, "");
+        int v = 0;
+        if (s != "" && int.TryParse(s, out v)) { return v; }
+        return dflt;
+    }
+
+    P2 Pt(int from, int to, int code) { return new P2(Dbl(from, to, code, 0.0), Dbl(from, to, code + 10, 0.0)); }
+
+    public static double ParseD(string s) {
+        double v = 0.0;
+        if (double.TryParse(s, out v)) { return v; }
+        return 0.0;
+    }
+
+    void Skip(string kind) {
+        skipped = skipped + 1;
+        if (skippedKinds.ContainsKey(kind)) { skippedKinds[kind] = skippedKinds[kind] + 1; } else { skippedKinds.Add(kind, 1); }
+    }
+
+    DxfExtraItem CaptureExtra(string section, string type, int from, int to) {
+        DxfExtraItem ex = new DxfExtraItem(section, type);
+        for (int j = from; j < to && j < Codes.Count; j = j + 1) {
+            ex.Add(Codes[j], Vals[j]);
+        }
+        return ex;
+    }
+
+    public bool Load(Document doc) {
+        doc.Reset();
+        int n = Codes.Count;
+        bool sawEntities = false;
+        // 第一遍：建好全部块定义（空），保证块之间的前向引用能解析
+        List<int> blockStarts = new List<int>();
+        List<BlockDef> blockDefs = new List<BlockDef>();
+        string section = "";
+        for (int k = 0; k < n; k = k + 1) {
+            if (Codes[k] == 0 && Vals[k] == "SECTION" && k + 1 < n && Codes[k + 1] == 2) { section = Vals[k + 1]; continue; }
+            if (section == "BLOCKS" && Codes[k] == 0 && Vals[k] == "BLOCK") {
+                int end = NextZero(k);
+                string name = Val(k, end, 2, "");
+                if (name == "") { continue; }
+                int bFlags = IntVal(k, end, 70, 0);
+                BlockDef def = new BlockDef(name, Pt(k, end, 10));
+                def.Anonymous = (bFlags & 1) != 0 || name.StartsWith("*");
+                if ((bFlags & 4) != 0) {
+                    def.IsXref = true;
+                    def.XrefName = name;
+                    string xpath = Val(k, end, 1, "");
+                    if (xpath != "" && doc.FindXref(name) == null) {
+                        XrefDef xr = new XrefDef(name, xpath, (bFlags & 8) != 0);
+                        xr.Loaded = true;
+                        doc.Xrefs.Add(xr);
+                    }
+                }
+                if (doc.FindBlock(name) == null) { doc.Blocks.Add(def); blockStarts.Add(end); blockDefs.Add(def); }
+            }
+        }
+        // 第二遍：头、图层、块内容、实体、CLASSES/OBJECTS 无损保留
+        section = "";
+        bool hdrDimTol = false;
+        bool hdrDimLim = false;
+        int k2 = 0;
+        while (k2 < n) {
+            if (Codes[k2] == 0 && Vals[k2] == "SECTION" && k2 + 1 < n && Codes[k2 + 1] == 2) {
+                section = Vals[k2 + 1];
+                if (section == "ENTITIES") { sawEntities = true; }
+                k2 = k2 + 2;
+                continue;
+            }
+            if (Codes[k2] == 0 && Vals[k2] == "ENDSEC") {
+                if (section == "HEADER") {
+                    if (hdrDimLim) { doc.Dim.TolMode = DimBase.TolLimits; }
+                    else if (hdrDimTol) {
+                        doc.Dim.TolMode = Math.Abs(Math.Abs(doc.Dim.TolUpper) - Math.Abs(doc.Dim.TolLower)) < 1e-9
+                            ? DimBase.TolSym : DimBase.TolDev;
+                    }
+                }
+                section = ""; k2 = k2 + 1; continue;
+            }
+            if (section == "HEADER") {
+                if (Codes[k2] == 9 && Vals[k2] == "$LTSCALE" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    double lts = DxfReader.ParseD(Vals[k2 + 1]);
+                    if (lts > 0.0) { doc.LtScale = lts; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$PDMODE" && k2 + 1 < n && Codes[k2 + 1] == 70) {
+                    int pm = 0;
+                    if (int.TryParse(Vals[k2 + 1], out pm)) { doc.PdMode = pm; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$PDSIZE" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    doc.PdSize = DxfReader.ParseD(Vals[k2 + 1]);
+                } else if (Codes[k2] == 9 && Vals[k2] == "$UCSORG") {
+                    int hEnd = k2 + 1;
+                    while (hEnd < n && Codes[hEnd] != 9 && Codes[hEnd] != 0) { hEnd = hEnd + 1; }
+                    doc.UcsOrigin = Pt(k2, hEnd, 10);
+                } else if (Codes[k2] == 9 && Vals[k2] == "$UCSXDIR") {
+                    int hEnd = k2 + 1;
+                    while (hEnd < n && Codes[hEnd] != 9 && Codes[hEnd] != 0) { hEnd = hEnd + 1; }
+                    P2 xd = Pt(k2, hEnd, 10);
+                    if (xd.X * xd.X + xd.Y * xd.Y > 1e-12) {
+                        doc.UcsAngle = Geo.NormDeg(Geo.Deg(Math.Atan2(xd.Y, xd.X)));
+                    }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMSTYLE" && k2 + 1 < n && Codes[k2 + 1] == 2) {
+                    string dsn = Vals[k2 + 1].Trim();
+                    if (dsn != "") {
+                        doc.EnsureDimStyle(dsn);
+                        doc.SetCurrentDimStyle(dsn);
+                    }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMSCALE" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    double ds = DxfReader.ParseD(Vals[k2 + 1]);
+                    if (ds > 0.0) { doc.Dim.Scale = ds; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMLFAC" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    double lf = DxfReader.ParseD(Vals[k2 + 1]);
+                    if (lf > 0.0) { doc.Dim.LinearFactor = lf; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMTXT" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    double dt = DxfReader.ParseD(Vals[k2 + 1]);
+                    if (dt > 0.0) { doc.Dim.TextH = dt; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMASZ" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    double da = DxfReader.ParseD(Vals[k2 + 1]);
+                    if (da > 0.0) { doc.Dim.Arrow = da; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMDEC" && k2 + 1 < n && Codes[k2 + 1] == 70) {
+                    int dd = 2;
+                    if (int.TryParse(Vals[k2 + 1], out dd) && dd >= 0 && dd <= 8) { doc.Dim.Dec = dd; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMTDEC" && k2 + 1 < n && Codes[k2 + 1] == 70) {
+                    int td = 2;
+                    if (int.TryParse(Vals[k2 + 1], out td) && td >= 0 && td <= 8) { doc.Dim.TolDec = td; }
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMTP" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    doc.Dim.TolUpper = DxfReader.ParseD(Vals[k2 + 1]);
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMTM" && k2 + 1 < n && Codes[k2 + 1] == 40) {
+                    doc.Dim.TolLower = DxfReader.ParseD(Vals[k2 + 1]);
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMTOL" && k2 + 1 < n && Codes[k2 + 1] == 70) {
+                    hdrDimTol = Vals[k2 + 1] == "1";
+                } else if (Codes[k2] == 9 && Vals[k2] == "$DIMLIM" && k2 + 1 < n && Codes[k2 + 1] == 70) {
+                    hdrDimLim = Vals[k2 + 1] == "1";
+                } else if (Codes[k2] == 9 && Vals[k2] == "$XCLIPFRAME" && k2 + 1 < n && (Codes[k2 + 1] == 280 || Codes[k2 + 1] == 70)) {
+                    int xcf = 2;
+                    if (int.TryParse(Vals[k2 + 1], out xcf)) { hdrXclipFrame = xcf; }
+                }
+                k2 = k2 + 1;
+                continue;
+            }
+            if ((section == "CLASSES" || section == "OBJECTS") && Codes[k2] == 0) {
+                int end = NextZero(k2);
+                if (section == "OBJECTS") {
+                    string ot = Vals[k2];
+                    if (ot == "IMAGEDEF") {
+                        string h5 = Val(k2, end, 5, "").Trim().ToUpper();
+                        string fp = Val(k2, end, 1, "");
+                        int pw = (int)Math.Round(Dbl(k2, end, 10, 0.0));
+                        int ph = (int)Math.Round(Dbl(k2, end, 20, 0.0));
+                        if (h5 != "") {
+                            imgDefPaths[h5] = fp;
+                            imgDefPw[h5] = pw;
+                            imgDefPh[h5] = ph;
+                        }
+                        k2 = end;
+                        continue;
+                    }
+                    if (ot == "DICTIONARY") {
+                        ReadDictionaryForFilters(k2, end);
+                    } else if (ot == "SPATIAL_FILTER") {
+                        string h5 = Val(k2, end, 5, "").Trim().ToUpper();
+                        if (h5 != "") {
+                            if (spatialFilterStart.ContainsKey(h5)) {
+                                spatialFilterStart[h5] = k2;
+                                spatialFilterEnd[h5] = end;
+                            } else {
+                                spatialFilterStart.Add(h5, k2);
+                                spatialFilterEnd.Add(h5, end);
+                            }
+                        }
+                    } else if (ot == "XRECORD") {
+                        string h5 = Val(k2, end, 5, "").Trim().ToUpper();
+                        if (h5 != "") {
+                            if (xrecordStart.ContainsKey(h5)) {
+                                xrecordStart[h5] = k2;
+                                xrecordEnd[h5] = end;
+                            } else {
+                                xrecordStart.Add(h5, k2);
+                                xrecordEnd.Add(h5, end);
+                            }
+                        }
+                    } else if (ot == "WIPEOUTVARIABLES") {
+                        hasWipeoutVars = true;
+                        wipeoutFrameMode = IntVal(k2, end, 70, 1);
+                    } else if (ot == "SORTENTSTABLE") {
+                        ReadSortEntsTable(k2, end);
+                    }
+                }
+                doc.DxfExtras.Add(CaptureExtra(section, Vals[k2], k2, end));
+                k2 = end;
+                continue;
+            }
+            if (section == "TABLES" && Codes[k2] == 0 && Vals[k2] == "LTYPE") {
+                int end = NextZero(k2);
+                ReadLType(doc, k2, end);
+                k2 = end;
+                continue;
+            }
+            if (section == "TABLES" && Codes[k2] == 0 && Vals[k2] == "LAYER") {
+                int end = NextZero(k2);
+                ReadLayer(doc, k2, end);
+                k2 = end;
+                continue;
+            }
+            if (section == "TABLES" && Codes[k2] == 0 && Vals[k2] == "STYLE") {
+                int end = NextZero(k2);
+                ReadTextStyle(doc, k2, end);
+                k2 = end;
+                continue;
+            }
+            if (section == "TABLES" && Codes[k2] == 0 && Vals[k2] == "DIMSTYLE") {
+                int end = NextZero(k2);
+                ReadDimStyle(doc, k2, end);
+                k2 = end;
+                continue;
+            }
+            if (section == "BLOCKS" && Codes[k2] == 0 && Vals[k2] == "BLOCK") {
+                int end = NextZero(k2);
+                string name = Val(k2, end, 2, "");
+                BlockDef def = doc.FindBlock(name);
+                int j = end;
+                bool paper = name.ToLower().StartsWith("*paper_space");
+                if (paper) {
+                    while (j < n && !(Codes[j] == 0 && Vals[j] == "ENDBLK")) { j = NextZero(j); }
+                    k2 = j + 1;
+                    continue;
+                }
+                string blkOwner = Val(k2, end, 330, "").Trim().ToUpper();
+                List<long> bHandles = null;
+                if (def != null && !def.IsXref && blkOwner != "") {
+                    bHandles = new List<long>();
+                    if (!blockOwnerHandles.ContainsKey(def.Name)) { blockOwnerHandles.Add(def.Name, blkOwner); }
+                    if (!blockEntHandles.ContainsKey(def.Name)) { blockEntHandles.Add(def.Name, bHandles); }
+                }
+                while (j < n && !(Codes[j] == 0 && Vals[j] == "ENDBLK")) {
+                    int je = NextZero(j);
+                    long hVal = DxfReader.ParseHexHandle(Val(j, je, 5, ""));
+                    List<Entity> got = new List<Entity>();
+                    int next = ReadEntity(doc, j, got, true);
+                    if (def != null && !def.IsXref) {
+                        for (int q = 0; q < got.Count; q = q + 1) {
+                            def.Ents.Add(got[q]);
+                            if (bHandles != null) { bHandles.Add(hVal); }
+                        }
+                    }
+                    j = next > j ? next : j + 1;
+                }
+                k2 = j + 1;
+                continue;
+            }
+            if (section == "ENTITIES" && Codes[k2] == 0) {
+                int eEnd = NextZero(k2);
+                long hVal = DxfReader.ParseHexHandle(Val(k2, eEnd, 5, ""));
+                if (modelSpaceOwner == "" && IntVal(k2, eEnd, 67, 0) == 0) {
+                    string own = Val(k2, eEnd, 330, "").Trim().ToUpper();
+                    if (own != "") { modelSpaceOwner = own; }
+                }
+                List<Entity> got = new List<Entity>();
+                int next = ReadEntity(doc, k2, got, false);
+                for (int q = 0; q < got.Count; q = q + 1) {
+                    doc.Add(got[q]);
+                    if (hVal >= 0) { modelEntHandles[got[q].Id] = hVal; }
+                }
+                k2 = next > k2 ? next : k2 + 1;
+                continue;
+            }
+            k2 = k2 + 1;
+        }
+        // 解析 IMAGE 对 OBJECTS/IMAGEDEF 的 340 句柄引用
+        for (int i = 0; i < pendingImgs.Count; i = i + 1) {
+            ImageEnt im = pendingImgs[i];
+            string hRef = pendingImgRefHandles[i];
+            if (hRef != "" && imgDefPaths.ContainsKey(hRef)) {
+                im.FilePath = imgDefPaths[hRef];
+                if (im.PixelW <= 0 && imgDefPw.ContainsKey(hRef)) { im.PixelW = imgDefPw[hRef]; }
+                if (im.PixelH <= 0 && imgDefPh.ContainsKey(hRef)) { im.PixelH = imgDefPh[hRef]; }
+                im.EnsureMetrics();
+            }
+        }
+        // 解析标准 DXF XCLIP (INSERT 360 -> DICTIONARY ACAD_FILTER -> DICTIONARY SPATIAL -> SPATIAL_FILTER)
+        ResolveSpatialFilters();
+        // 按 OBJECTS/SORTENTSTABLE (DRAWORDER) 还原模型空间与块内图元的真实绘制顺序
+        ApplySortEntsTables(doc);
+        // 按 OBJECTS/WIPEOUTVARIABLES (70) 同步所有 WIPEOUT 边框可见性（0=隐藏, 1/2=显示）
+        ApplyWipeoutVariables(doc);
+        DxfIO.LastSkipped = skipped;
+        string kinds = "";
+        foreach (string key in skippedKinds) {
+            if (kinds != "") { kinds = kinds + ", "; }
+            kinds = kinds + key + "×" + Convert.ToString(skippedKinds[key]);
+        }
+        DxfIO.LastSkippedKinds = kinds;
+        return sawEntities;
+    }
+
+    static long ParseHexHandle(string s) {
+        if (s == null) { return -1; }
+        string h = s.Trim().ToUpper();
+        if (h == "") { return -1; }
+        long v = 0;
+        for (int i = 0; i < h.Length; i = i + 1) {
+            int ch = (int)h[i];
+            int d = -1;
+            if (ch >= 48 && ch <= 57) { d = ch - 48; }
+            else if (ch >= 65 && ch <= 70) { d = ch - 55; }
+            else { return -1; }
+            v = v * 16 + (long)d;
+        }
+        return v;
+    }
+
+    // 2D 挤出法向量 (210/220/230) -> AutoCAD 任意轴算法 (Arbitrary Axis Algorithm) OCS 转 WCS 平面投影。
+    bool HasExtrusion(int from, int to) {
+        for (int j = from + 1; j < to; j = j + 1) {
+            int c = Codes[j];
+            if (c == 210 || c == 220 || c == 230) { return true; }
+        }
+        return false;
+    }
+
+    bool IsFlippedZ(int from, int to) {
+        if (!HasExtrusion(from, to)) { return false; }
+        return Dbl(from, to, 230, 1.0) < 0.0;
+    }
+
+    P2 OcsToWcsPt(double x, double y, double elev, double nx, double ny, double nz) {
+        if (Math.Abs(nx) < 1e-9 && Math.Abs(ny) < 1e-9 && nz > 0.999999) {
+            return new P2(x, y);
+        }
+        double nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl < 1e-12) { return new P2(x, y); }
+        nx = nx / nl; ny = ny / nl; nz = nz / nl;
+        double axx = 0.0; double axy = 0.0; double axz = 0.0;
+        if (Math.Abs(nx) < 0.015625 && Math.Abs(ny) < 0.015625) {
+            // Cross((0,1,0), N) = (nz, 0, -nx)
+            axx = nz; axy = 0.0; axz = -nx;
+        } else {
+            // Cross((0,0,1), N) = (-ny, nx, 0)
+            axx = -ny; axy = nx; axz = 0.0;
+        }
+        double al = Math.Sqrt(axx * axx + axy * axy + axz * axz);
+        if (al < 1e-12) { return new P2(x, y); }
+        axx = axx / al; axy = axy / al; axz = axz / al;
+        // Ay = Cross(N, Ax)
+        double ayx = ny * axz - nz * axy;
+        double ayy = nz * axx - nx * axz;
+        return new P2(x * axx + y * ayx + elev * nx, x * axy + y * ayy + elev * ny);
+    }
+
+    P2 OcsPt(int from, int to, int code) {
+        P2 p = Pt(from, to, code);
+        if (!HasExtrusion(from, to)) { return p; }
+        double nx = Dbl(from, to, 210, 0.0);
+        double ny = Dbl(from, to, 220, 0.0);
+        double nz = Dbl(from, to, 230, 1.0);
+        double elev = Dbl(from, to, code + 20, Dbl(from, to, 38, 0.0));
+        return OcsToWcsPt(p.X, p.Y, elev, nx, ny, nz);
+    }
+
+    void ReadLType(Document doc, int k, int end) {
+        string name = Val(k, end, 2, "").Trim();
+        if (name == "") { return; }
+        string desc = Val(k, end, 3, "");
+        List<double> pat = new List<double>();
+        for (int j = k + 1; j < end; j = j + 1) {
+            if (Codes[j] == 49) { pat.Add(DxfReader.ParseD(Vals[j])); }
+        }
+        if (pat.Count > 0) {
+            doc.SetLineTypePattern(name, pat, desc);
+            LineTypes.RegisterCustom(name, pat, desc);
+        }
+    }
+
+    void ReadDictionaryForFilters(int k, int end) {
+        string h5 = Val(k, end, 5, "").Trim().ToUpper();
+        if (h5 == "") { return; }
+        string lastKey = "";
+        for (int j = k + 1; j < end; j = j + 1) {
+            int c = Codes[j];
+            if (c == 3) {
+                lastKey = Vals[j].Trim().ToUpper();
+            } else if ((c == 360 || c == 350) && lastKey != "") {
+                if (lastKey == "ACAD_FILTER" || lastKey == "SPATIAL" || lastKey == "ACAD_XREC_ROUNDTRIP") {
+                    string ck = h5 + "|" + lastKey;
+                    string ch = Vals[j].Trim().ToUpper();
+                    if (dictLookup.ContainsKey(ck)) { dictLookup[ck] = ch; }
+                    else { dictLookup.Add(ck, ch); }
+                }
+                lastKey = "";
+            }
+        }
+    }
+
+    void ReadSortEntsTable(int k, int end) {
+        bool afterSub = false;
+        string owner = "";
+        string curEntH = "";
+        Dictionary<string, long> map = null;
+        for (int j = k + 1; j < end; j = j + 1) {
+            int c = Codes[j];
+            if (c == 100 && Vals[j] == "AcDbSortentsTable") { afterSub = true; continue; }
+            if (!afterSub) { continue; }
+            if (c == 330 && owner == "") {
+                owner = Vals[j].Trim().ToUpper();
+                if (owner != "") {
+                    if (sortTables.ContainsKey(owner)) { map = sortTables[owner]; }
+                    else { map = new Dictionary<string, long>(); sortTables.Add(owner, map); }
+                }
+            } else if (c == 331) {
+                curEntH = Vals[j].Trim().ToUpper();
+            } else if (c == 5 && curEntH != "" && map != null) {
+                long sk = DxfReader.ParseHexHandle(Vals[j]);
+                if (sk >= 0) {
+                    if (map.ContainsKey(curEntH)) { map[curEntH] = sk; }
+                    else { map.Add(curEntH, sk); }
+                }
+                curEntH = "";
+            }
+        }
+    }
+
+    string ReadXdictHandle(int k, int e1) {
+        bool inXd = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 102) {
+                string v = Vals[j].Trim();
+                if (v == "{ACAD_XDICTIONARY") { inXd = true; }
+                else if (v == "}") { inXd = false; }
+            } else if (inXd && c == 360) {
+                return Vals[j].Trim().ToUpper();
+            }
+        }
+        return "";
+    }
+
+    void ResolveSpatialFilters() {
+        for (int i = 0; i < pendingXclipInserts.Count; i = i + 1) {
+            InsertEnt ins = pendingXclipInserts[i];
+            if (ins == null || ins.ClipPoly.Count >= 3) { continue; }
+            string xdH = pendingXclipDictHandles[i];
+            string fk = xdH + "|ACAD_FILTER";
+            if (!dictLookup.ContainsKey(fk)) { continue; }
+            string filterDictH = dictLookup[fk];
+            string sk = filterDictH + "|SPATIAL";
+            if (!dictLookup.ContainsKey(sk)) { continue; }
+            string sfH = dictLookup[sk];
+            if (!spatialFilterStart.ContainsKey(sfH)) { continue; }
+            int sfK = spatialFilterStart[sfH];
+            int sfEnd = spatialFilterEnd[sfH];
+            bool enabled = IntVal(sfK, sfEnd, 71, 0) != 0;
+            bool inverted = false;
+            List<P2> rawPts = new List<P2>();
+            List<double> mats = new List<double>();
+            double bx = 0.0; bool haveBx = false;
+            for (int j = sfK + 1; j < sfEnd; j = j + 1) {
+                int c = Codes[j];
+                if (c == 10) { bx = DxfReader.ParseD(Vals[j]); haveBx = true; }
+                else if (c == 20 && haveBx) { rawPts.Add(new P2(bx, DxfReader.ParseD(Vals[j]))); haveBx = false; }
+                else if (c == 40) { mats.Add(DxfReader.ParseD(Vals[j])); }
+            }
+            // AutoCAD 反选 XCLIP（含反选凹多边形）在 SPATIAL_FILTER 的扩展字典 ACAD_XREC_ROUNDTRIP -> XRECORD
+            // 中以 102:ACAD_INVERTEDCLIP_ROUNDTRIP 存储真实反选边界，避免主体 SPATIAL_FILTER 仅存外包矩形或桥接缝。
+            string sfXdH = ReadXdictHandle(sfK, sfEnd);
+            if (sfXdH != "") {
+                string rk = sfXdH + "|ACAD_XREC_ROUNDTRIP";
+                if (dictLookup.ContainsKey(rk)) {
+                    string xrH = dictLookup[rk];
+                    if (xrecordStart.ContainsKey(xrH)) {
+                        int xrK = xrecordStart[xrH];
+                        int xrEnd = xrecordEnd[xrH];
+                        List<P2> invPts = new List<P2>();
+                        bool inInv = false;
+                        double ix = 0.0; bool haveIx = false;
+                        for (int j = xrK + 1; j < xrEnd; j = j + 1) {
+                            int c = Codes[j];
+                            if (c == 102) {
+                                string tag = Vals[j].Trim().ToUpper();
+                                inInv = tag == "ACAD_INVERTEDCLIP_ROUNDTRIP";
+                                haveIx = false;
+                            } else if (inInv && c == 10) {
+                                ix = DxfReader.ParseD(Vals[j]); haveIx = true;
+                            } else if (inInv && c == 20 && haveIx) {
+                                invPts.Add(new P2(ix, DxfReader.ParseD(Vals[j]))); haveIx = false;
+                            }
+                        }
+                        if (invPts.Count >= 2) {
+                            rawPts = invPts;
+                            inverted = true;
+                        }
+                    }
+                }
+            }
+            if (rawPts.Count < 2) { continue; }
+            List<P2> clipPts = new List<P2>();
+            if (rawPts.Count == 2) {
+                P2 a = rawPts[0]; P2 b = rawPts[1];
+                clipPts.Add(new P2(a.X, a.Y));
+                clipPts.Add(new P2(b.X, a.Y));
+                clipPts.Add(new P2(b.X, b.Y));
+                clipPts.Add(new P2(a.X, b.Y));
+            } else {
+                for (int pi = 0; pi < rawPts.Count; pi = pi + 1) { clipPts.Add(rawPts[pi]); }
+            }
+            int matBase = (IntVal(sfK, sfEnd, 72, 0) != 0 && mats.Count >= 13) ? 1 : 0;
+            bool hasInv = mats.Count >= matBase + 12;
+            bool hasClipMat = mats.Count >= matBase + 24;
+            Xform xf = ins.WorldXform();
+            List<P2> worldPts = new List<P2>();
+            for (int pi = 0; pi < clipPts.Count; pi = pi + 1) {
+                double px = clipPts[pi].X;
+                double py = clipPts[pi].Y;
+                if (hasClipMat) {
+                    int cm = matBase + 12;
+                    double cx = mats[cm] * px + mats[cm + 1] * py + mats[cm + 3];
+                    double cy = mats[cm + 4] * px + mats[cm + 5] * py + mats[cm + 7];
+                    px = cx; py = cy;
+                }
+                if (hasInv) {
+                    int im = matBase;
+                    double lx = mats[im] * px + mats[im + 1] * py + mats[im + 3];
+                    double ly = mats[im + 4] * px + mats[im + 5] * py + mats[im + 7];
+                    px = lx; py = ly;
+                }
+                worldPts.Add(xf.Apply(new P2(px, py)));
+            }
+            if (worldPts.Count >= 3) {
+                ins.ClipPoly = worldPts;
+                ins.ClipEnabled = enabled;
+                ins.ClipInverted = inverted;
+                ins.ClipShowFrame = hdrXclipFrame != 0;
+                ins.InvalidateCache();
+            }
+        }
+    }
+
+    void ApplyWipeoutVariables(Document doc) {
+        if (!hasWipeoutVars) { return; }
+        bool show = wipeoutFrameMode != 0;
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.Entities[i] is WipeoutEnt) {
+                ((WipeoutEnt)doc.Entities[i]).ShowFrame = show;
+            }
+        }
+        for (int bi = 0; bi < doc.Blocks.Count; bi = bi + 1) {
+            BlockDef def = doc.Blocks[bi];
+            for (int i = 0; i < def.Ents.Count; i = i + 1) {
+                if (def.Ents[i] is WipeoutEnt) {
+                    ((WipeoutEnt)def.Ents[i]).ShowFrame = show;
+                }
+            }
+        }
+    }
+
+    static string HexUpper(long v) {
+        if (v < 0) { return ""; }
+        if (v == 0) { return "0"; }
+        string digits = "0123456789ABCDEF";
+        string s = "";
+        long t = v;
+        while (t > 0) {
+            int rem = (int)(t % 16);
+            s = digits.Substring(rem, 1) + s;
+            t = t / 16;
+        }
+        return s;
+    }
+
+    static void StableSortByKeys(List<Entity> list, List<long> keys) {
+        int n = list.Count;
+        if (n < 2 || keys.Count != n) { return; }
+        // 归并排序（稳定、O(N log N)）
+        List<Entity> tmpE = new List<Entity>();
+        List<long> tmpK = new List<long>();
+        for (int i = 0; i < n; i = i + 1) { tmpE.Add(list[i]); tmpK.Add(keys[i]); }
+        int width = 1;
+        while (width < n) {
+            int left = 0;
+            while (left < n) {
+                int mid = Math.Min(left + width, n);
+                int right = Math.Min(left + width * 2, n);
+                int i = left; int j = mid; int k = left;
+                while (i < mid && j < right) {
+                    if (keys[i] <= keys[j]) {
+                        tmpE[k] = list[i]; tmpK[k] = keys[i]; i = i + 1;
+                    } else {
+                        tmpE[k] = list[j]; tmpK[k] = keys[j]; j = j + 1;
+                    }
+                    k = k + 1;
+                }
+                while (i < mid) { tmpE[k] = list[i]; tmpK[k] = keys[i]; i = i + 1; k = k + 1; }
+                while (j < right) { tmpE[k] = list[j]; tmpK[k] = keys[j]; j = j + 1; k = k + 1; }
+                for (int t = left; t < right; t = t + 1) { list[t] = tmpE[t]; keys[t] = tmpK[t]; }
+                left = left + width * 2;
+            }
+            width = width * 2;
+        }
+    }
+
+    void ApplySortEntsTables(Document doc) {
+        if (sortTables.Count == 0) { return; }
+        if (modelSpaceOwner != "" && sortTables.ContainsKey(modelSpaceOwner) && doc.Entities.Count > 1) {
+            Dictionary<string, long> map = sortTables[modelSpaceOwner];
+            List<long> keys = new List<long>();
+            bool anyChange = false;
+            long prev = -1;
+            for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+                Entity e = doc.Entities[i];
+                long ownH = modelEntHandles.ContainsKey(e.Id) ? modelEntHandles[e.Id] : (long)i;
+                string hs = DxfReader.HexUpper(ownH);
+                long sk = hs != "" && map.ContainsKey(hs) ? map[hs] : ownH;
+                if (i > 0 && sk < prev) { anyChange = true; }
+                prev = sk;
+                keys.Add(sk);
+            }
+            if (anyChange) {
+                DxfReader.StableSortByKeys(doc.Entities, keys);
+            }
+        }
+        for (int bi = 0; bi < doc.Blocks.Count; bi = bi + 1) {
+            BlockDef def = doc.Blocks[bi];
+            if (!blockOwnerHandles.ContainsKey(def.Name)) { continue; }
+            string own = blockOwnerHandles[def.Name];
+            if (!sortTables.ContainsKey(own) || !blockEntHandles.ContainsKey(def.Name)) { continue; }
+            List<long> hs = blockEntHandles[def.Name];
+            if (hs.Count != def.Ents.Count || def.Ents.Count < 2) { continue; }
+            Dictionary<string, long> map = sortTables[own];
+            List<long> keys = new List<long>();
+            bool anyChange = false;
+            long prev = -1;
+            for (int i = 0; i < def.Ents.Count; i = i + 1) {
+                long ownH = hs[i] >= 0 ? hs[i] : (long)i;
+                string hstr = DxfReader.HexUpper(ownH);
+                long sk = hstr != "" && map.ContainsKey(hstr) ? map[hstr] : ownH;
+                if (i > 0 && sk < prev) { anyChange = true; }
+                prev = sk;
+                keys.Add(sk);
+            }
+            if (anyChange) {
+                DxfReader.StableSortByKeys(def.Ents, keys);
+                def.Version = def.Version + 1;
+            }
+        }
+    }
+
+    void ReadLayer(Document doc, int k, int end) {
+        string name = Val(k, end, 2, "");
+        if (name == "") { return; }
+        int aci = IntVal(k, end, 62, 7);
+        int flags = IntVal(k, end, 70, 0);
+        int tc = IntVal(k, end, 420, -1);
+        int c = tc >= 0
+            ? Palette.Argb((tc / 65536) % 256, (tc / 256) % 256, tc % 256)
+            : Palette.FromAci(aci < 0 ? -aci : aci);
+        CadLayer l = doc.EnsureLayer(name, c);
+        l.Color = c;
+        // 负颜色号 = 关闭（Off）；70 位 1 = 冻结（Frozen）；70 位 4 = 锁定（Locked）
+        l.Visible = aci >= 0;
+        l.Frozen = (flags & 1) != 0;
+        l.Locked = (flags & 4) != 0;
+        l.Plottable = IntVal(k, end, 290, name.ToLower() == "defpoints" ? 0 : 1) != 0;
+        string lt = LineTypes.Canonical(Val(k, end, 6, "Continuous"));
+        l.LineType = lt == "" ? "Continuous" : lt;
+        int lw = IntVal(k, end, 370, -3);
+        if (lw >= 0) { l.LineWeight = LineTypes.NearestWeight(lw); }
+        string lh = Val(k, end, 5, "").Trim().ToUpper();
+        if (lh != "") {
+            if (layerHandleToName.ContainsKey(lh)) { layerHandleToName[lh] = l.Name; }
+            else { layerHandleToName.Add(lh, l.Name); }
+        }
+    }
+
+    // 读一个实体（从 k 开始），结果追加到 outp；返回下一个实体的位置。
+    int ReadEntity(Document doc, int k, List<Entity> outp, bool inBlock) {
+        string type = Vals[k];
+        int e1 = NextZero(k);
+        if (IntVal(k, e1, 67, 0) == 1) {
+            if (!inBlock && type == "VIEWPORT") {
+                int vpId = IntVal(k, e1, 69, 0);
+                double w = Dbl(k, e1, 40, 0.0);
+                double h = Dbl(k, e1, 41, 0.0);
+                if (vpId != 1 && w > 0.0 && h > 0.0) {
+                    P2 cp = Pt(k, e1, 10);
+                    double vcx = Dbl(k, e1, 12, 0.0);
+                    double vcy = Dbl(k, e1, 22, 0.0);
+                    double modelH = Dbl(k, e1, 45, 0.0);
+                    double sc = modelH > 1e-12 ? h / modelH : 0.0;
+                    int vpFlags = IntVal(k, e1, 90, 0);
+                    PlotViewport vp = new PlotViewport(cp.X - w / 2.0, cp.Y - h / 2.0, w, h, new P2(vcx, vcy), sc);
+                    vp.TwistDeg = Dbl(k, e1, 51, 0.0);
+                    vp.Locked = (vpFlags & 16384) != 0;
+                    vp.Label = "VP" + Convert.ToString(doc.CurrentSheet().Viewports.Count + 1);
+                    for (int fj = k + 1; fj < e1; fj = fj + 1) {
+                        if (Codes[fj] == 341 || Codes[fj] == 331) {
+                            string hRef = Vals[fj].Trim().ToUpper();
+                            if (hRef != "" && layerHandleToName.ContainsKey(hRef)) {
+                                vp.FreezeLayer(layerHandleToName[hRef]);
+                            }
+                        }
+                    }
+                    doc.CurrentSheet().Viewports.Add(vp);
+                }
+                return e1;
+            }
+            if (inBlock) {
+                if (type == "POLYLINE" || (type == "INSERT" && IntVal(k, e1, 66, 0) == 1)) { return SkipSequence(e1); }
+                return e1;
+            }
+            // 图纸空间非视口图元保留到 CurrentSheet().PaperEntities（不污染模型空间 doc.Entities）
+            outp = doc.CurrentSheet().PaperEntities;
+        }
+        Entity ent = null;
+        if (type == "LINE") {
+            ent = new LineEnt(Pt(k, e1, 10), Pt(k, e1, 11));
+        } else if (type == "POINT") {
+            ent = new PointEnt(Pt(k, e1, 10));
+        } else if (type == "CIRCLE") {
+            ent = new CircleEnt(OcsPt(k, e1, 10), Dbl(k, e1, 40, 1.0));
+        } else if (type == "ARC") {
+            P2 ac = OcsPt(k, e1, 10);
+            double a0 = Dbl(k, e1, 50, 0.0);
+            double a1 = Dbl(k, e1, 51, 90.0);
+            if (IsFlippedZ(k, e1)) {
+                double na0 = Geo.NormDeg(180.0 - a1);
+                double na1 = Geo.NormDeg(180.0 - a0);
+                a0 = na0; a1 = na1;
+            }
+            ent = new ArcEnt(ac, Dbl(k, e1, 40, 1.0), a0, a1);
+        } else if (type == "TEXT" || type == "ATTRIB") {
+            ent = ReadText(doc, k, e1);
+        } else if (type == "ATTDEF") {
+            ent = ReadAttDef(doc, k, e1);
+        } else if (type == "MTEXT") {
+            ent = ReadMText(k, e1);
+        } else if (type == "LWPOLYLINE") {
+            ent = ReadLwPolyline(k, e1);
+        } else if (type == "POLYLINE") {
+            List<P2> pts = new List<P2>();
+            List<double> bulges = new List<double>();
+            List<double> sws = new List<double>();
+            List<double> ews = new List<double>();
+            bool anySegW = false;
+            int flags = IntVal(k, e1, 70, 0);
+            bool isPolyface = (flags & 64) != 0;
+            bool isPolyMesh = !isPolyface && (flags & 16) != 0;
+            List<List<int>> pfFaces = isPolyface ? new List<List<int>>() : null;
+            List<P2> meshSmoothPts = isPolyMesh ? new List<P2>() : null;
+            bool hasExtP = HasExtrusion(k, e1);
+            bool flipZP = IsFlippedZ(k, e1);
+            double nxP = hasExtP ? Dbl(k, e1, 210, 0.0) : 0.0;
+            double nyP = hasExtP ? Dbl(k, e1, 220, 0.0) : 0.0;
+            double nzP = hasExtP ? Dbl(k, e1, 230, 1.0) : 1.0;
+            double elevP = hasExtP ? Dbl(k, e1, 30, 0.0) : 0.0;
+            int j = e1;
+            while (j < Codes.Count && !(Codes[j] == 0 && Vals[j] == "SEQEND")) {
+                int je = NextZero(j);
+                if (Codes[j] == 0 && Vals[j] == "VERTEX") {
+                    int vflags = IntVal(j, je, 70, 0);
+                    if (isPolyface && (vflags & 128) != 0 && (vflags & 64) == 0) {
+                        // Polyface 面记录顶点：10/20 为占位 (0,0)，真实拓扑在 71/72/73/74（负值表示隐藏边）
+                        List<int> fc = new List<int>();
+                        int f1 = IntVal(j, je, 71, 0); if (f1 != 0) { fc.Add(f1); }
+                        int f2 = IntVal(j, je, 72, 0); if (f2 != 0) { fc.Add(f2); }
+                        int f3 = IntVal(j, je, 73, 0); if (f3 != 0) { fc.Add(f3); }
+                        int f4 = IntVal(j, je, 74, 0); if (f4 != 0) { fc.Add(f4); }
+                        if (fc.Count >= 2) { pfFaces.Add(fc); }
+                    } else if (isPolyMesh && (vflags & 8) != 0) {
+                        P2 vp = Pt(j, je, 10);
+                        if (hasExtP) { vp = OcsToWcsPt(vp.X, vp.Y, elevP, nxP, nyP, nzP); }
+                        meshSmoothPts.Add(vp);
+                    } else {
+                        P2 vp = Pt(j, je, 10);
+                        if (hasExtP) { vp = OcsToWcsPt(vp.X, vp.Y, elevP, nxP, nyP, nzP); }
+                        pts.Add(vp);
+                        double vb = Dbl(j, je, 42, 0.0);
+                        bulges.Add(flipZP ? -vb : vb);
+                        double vsw = Dbl(j, je, 40, -1.0);
+                        double vew = Dbl(j, je, 41, -1.0);
+                        if (vsw > 0.0 || vew > 0.0) { anySegW = true; }
+                        sws.Add(vsw);
+                        ews.Add(vew);
+                    }
+                }
+                j = je;
+            }
+            int after = j < Codes.Count ? NextZero(j) : Codes.Count;
+            if (isPolyface) {
+                if (pfFaces != null && pfFaces.Count > 0 && pts.Count >= 2) {
+                    Dictionary<string, bool> seen = new Dictionary<string, bool>();
+                    for (int fi = 0; fi < pfFaces.Count; fi = fi + 1) {
+                        List<int> fc = pfFaces[fi];
+                        int fn = fc.Count;
+                        for (int ci = 0; ci < fn; ci = ci + 1) {
+                            int rawA = fc[ci];
+                            if (rawA < 0) { continue; }
+                            int ia = rawA - 1;
+                            int ib = Math.Abs(fc[(ci + 1) % fn]) - 1;
+                            if (ia < 0 || ia >= pts.Count || ib < 0 || ib >= pts.Count || ia == ib) { continue; }
+                            int lo = ia < ib ? ia : ib;
+                            int hi = ia < ib ? ib : ia;
+                            string key = Convert.ToString(lo) + ":" + Convert.ToString(hi);
+                            if (seen.ContainsKey(key)) { continue; }
+                            seen.Add(key, true);
+                            LineEnt ln = new LineEnt(pts[ia], pts[ib]);
+                            ReadStyle(ln, k, e1);
+                            outp.Add(ln);
+                        }
+                    }
+                }
+                return after;
+            }
+            if (isPolyMesh) {
+                int mCnt = IntVal(k, e1, 71, 0);
+                int nCnt = IntVal(k, e1, 72, 0);
+                int sM = IntVal(k, e1, 73, 0);
+                int sN = IntVal(k, e1, 74, 0);
+                List<P2> grid = pts;
+                if ((flags & 4) != 0 && sM >= 2 && sN >= 2 && meshSmoothPts != null && meshSmoothPts.Count >= sM * sN) {
+                    grid = meshSmoothPts;
+                    mCnt = sM;
+                    nCnt = sN;
+                }
+                if (mCnt >= 2 && nCnt >= 2 && grid.Count >= mCnt * nCnt) {
+                    bool closeM = (flags & 1) != 0;
+                    bool closeN = (flags & 32) != 0;
+                    Dictionary<string, bool> seen = new Dictionary<string, bool>();
+                    for (int r = 0; r < mCnt; r = r + 1) {
+                        for (int c = 0; c < nCnt; c = c + 1) {
+                            int ia = r * nCnt + c;
+                            if (c + 1 < nCnt || closeN) {
+                                int ib = r * nCnt + ((c + 1) % nCnt);
+                                if (ia != ib) {
+                                    int lo = ia < ib ? ia : ib;
+                                    int hi = ia < ib ? ib : ia;
+                                    string key = Convert.ToString(lo) + ":" + Convert.ToString(hi);
+                                    if (!seen.ContainsKey(key)) {
+                                        seen.Add(key, true);
+                                        LineEnt ln = new LineEnt(grid[ia], grid[ib]);
+                                        ReadStyle(ln, k, e1);
+                                        outp.Add(ln);
+                                    }
+                                }
+                            }
+                            if (r + 1 < mCnt || closeM) {
+                                int ib = ((r + 1) % mCnt) * nCnt + c;
+                                if (ia != ib) {
+                                    int lo = ia < ib ? ia : ib;
+                                    int hi = ia < ib ? ib : ia;
+                                    string key = Convert.ToString(lo) + ":" + Convert.ToString(hi);
+                                    if (!seen.ContainsKey(key)) {
+                                        seen.Add(key, true);
+                                        LineEnt ln = new LineEnt(grid[ia], grid[ib]);
+                                        ReadStyle(ln, k, e1);
+                                        outp.Add(ln);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return after;
+            }
+            if (pts.Count >= 2) {
+                PolyEnt pe = PolyEnt.WithBulges(pts, bulges, (flags & 1) == 1);
+                double gw = Dbl(k, e1, 43, 0.0);
+                if (gw <= 0.0) {
+                    double sw = Dbl(k, e1, 40, 0.0);
+                    double ew = Dbl(k, e1, 41, sw);
+                    if (sw > 0.0 && Math.Abs(sw - ew) < 1e-6) { gw = sw; }
+                }
+                pe.GlobalWidth = gw;
+                if (anySegW) {
+                    pe.StartWidths = new List<double>();
+                    pe.EndWidths = new List<double>();
+                    for (int qi = 0; qi < pts.Count; qi = qi + 1) {
+                        double vs = sws[qi] >= 0.0 ? sws[qi] : gw;
+                        double ve = ews[qi] >= 0.0 ? ews[qi] : vs;
+                        pe.StartWidths.Add(vs);
+                        pe.EndWidths.Add(ve);
+                    }
+                }
+                ReadStyle(pe, k, e1);
+                outp.Add(pe);
+            }
+            return after;
+        } else if (type == "INSERT") {
+            InsertEnt ins = ReadInsert(doc, k, e1);
+            ent = ins;
+            int mCols = Math.Max(1, IntVal(k, e1, 70, 1));
+            int mRows = Math.Max(1, IntVal(k, e1, 71, 1));
+            double mColSp = Dbl(k, e1, 44, 0.0);
+            double mRowSp = Dbl(k, e1, 45, 0.0);
+            double mRotRad = Geo.Rad(Dbl(k, e1, 50, 0.0));
+            bool mFlipZ = IsFlippedZ(k, e1);
+            int nextAfter = e1;
+            if (IntVal(k, e1, 66, 0) == 1) {
+                int j = e1;
+                while (j < Codes.Count && !(Codes[j] == 0 && Vals[j] == "SEQEND")) {
+                    int je = NextZero(j);
+                    if (Codes[j] == 0 && Vals[j] == "ATTRIB") {
+                        string tag = Val(j, je, 2, "");
+                        string val = DxfText.DecodeMText(Val(j, je, 1, ""));
+                        bool hidden = (IntVal(j, je, 70, 0) & 1) != 0;
+                        TextEnt at = ReadText(doc, j, je);
+                        if (at != null) { ReadStyle(at, j, je); }
+                        if (ins != null && tag != "") {
+                            ins.SetAttribFull(tag, val, hidden, at);
+                        } else if (ins == null && !hidden && at != null) {
+                            outp.Add(at);
+                        }
+                    }
+                    j = je;
+                }
+                nextAfter = j < Codes.Count ? NextZero(j) : Codes.Count;
+            }
+            if (ins != null) {
+                ReadStyle(ins, k, e1);
+                outp.Insert(0, ins);
+                // MINSERT (AcDbMInsertBlock): 按 70(列) × 71(行) 与 44/45 间距沿块旋角展开阵列块
+                if (mCols > 1 || mRows > 1) {
+                    int emitted = 1;
+                    double cr = Math.Cos(mRotRad);
+                    double sr = Math.Sin(mRotRad);
+                    for (int ri = 0; ri < mRows && emitted < 4096; ri = ri + 1) {
+                        for (int ci = 0; ci < mCols && emitted < 4096; ci = ci + 1) {
+                            if (ri == 0 && ci == 0) { continue; }
+                            double lx = (double)ci * mColSp;
+                            double ly = (double)ri * mRowSp;
+                            double dx = lx * cr - ly * sr;
+                            double dy = lx * sr + ly * cr;
+                            if (mFlipZ) { dx = -dx; }
+                            InsertEnt copy = (InsertEnt)ins.Clone();
+                            copy.Transform(Xform.Translate(dx, dy));
+                            outp.Add(copy);
+                            emitted = emitted + 1;
+                        }
+                    }
+                }
+            }
+            return nextAfter;
+        } else if (type == "DIMENSION" || type == "ARC_DIMENSION" || type == "LARGE_RADIAL_DIMENSION") {
+            // ZanCAD 导出的原生标注带 ZANCAD_DIM 标记，优先还原为可编辑原生标注；
+            // 外部 CAD 带 *D 匿名块时仍优先保留视觉保真，无块时退回解析原生 DIMENSION。
+            bool isZanDim = HasXDataApp(k, e1, "ZANCAD_DIM");
+            BlockDef def = isZanDim ? null : doc.FindBlock(Val(k, e1, 2, ""));
+            if (def != null) { ent = new InsertEnt(def, def.Base, 1.0, 0.0, false); }
+            else {
+                ent = type == "ARC_DIMENSION" ? ReadArcDimension(doc, k, e1) : ReadDimension(doc, k, e1);
+                if (ent == null && isZanDim) {
+                    BlockDef fb = doc.FindBlock(Val(k, e1, 2, ""));
+                    if (fb != null) { ent = new InsertEnt(fb, fb.Base, 1.0, 0.0, false); }
+                }
+                if (ent == null) {
+                    Skip(type);
+                    if (!inBlock) { doc.DxfExtras.Add(CaptureExtra("ENTITIES", type, k, e1)); }
+                }
+            }
+        } else if (type == "ELLIPSE") {
+            ent = ReadEllipse(k, e1);
+        } else if (type == "SPLINE") {
+            ent = ReadSpline(k, e1);
+        } else if (type == "LEADER") {
+            ent = ReadLeader(doc, k, e1);
+        } else if (type == "MLEADER" || type == "MULTILEADER") {
+            ent = ReadMLeader(doc, k, e1);
+        } else if (type == "TOLERANCE") {
+            ent = ReadTolerance(doc, k, e1);
+        } else if (type == "ACAD_TABLE" || type == "TABLE") {
+            ent = ReadTable(k, e1);
+        } else if (type == "WIPEOUT") {
+            ent = ReadWipeout(k, e1);
+        } else if (type == "IMAGE") {
+            ent = ReadImage(k, e1);
+        } else if (type == "SOLID" || type == "TRACE") {
+            // DXF SOLID/TRACE 顶点采用领结序 (p0, p1, p3, p2)，并且是实心填充面（常用于标注箭头与电气符号）
+            List<P2> pts = new List<P2>();
+            P2 p0 = OcsPt(k, e1, 10); P2 p1 = OcsPt(k, e1, 11); P2 p2 = OcsPt(k, e1, 12); P2 p3 = OcsPt(k, e1, 13);
+            pts.Add(p0); pts.Add(p1); pts.Add(p3); pts.Add(p2);
+            for (int q = pts.Count - 1; q > 0; q = q - 1) {
+                if (pts[q].Same(pts[q - 1])) { pts.RemoveAt(q); }
+            }
+            if (pts.Count > 1 && pts[pts.Count - 1].Same(pts[0])) { pts.RemoveAt(pts.Count - 1); }
+            if (pts.Count >= 3) {
+                List<List<P2>> sloops = new List<List<P2>>();
+                sloops.Add(pts);
+                ent = new HatchEnt(sloops, "SOLID", 1.0, 0.0);
+            } else if (pts.Count == 2) {
+                ent = new LineEnt(pts[0], pts[1]);
+            }
+        } else if (type == "3DFACE") {
+            P2 p0 = Pt(k, e1, 10); P2 p1 = Pt(k, e1, 11); P2 p2 = Pt(k, e1, 12); P2 p3 = Pt(k, e1, 13);
+            int edgeFlags = IntVal(k, e1, 70, 0);
+            bool hasInvisible = (edgeFlags & 15) != 0;
+            if (!hasInvisible) {
+                List<P2> pts = new List<P2>();
+                pts.Add(p0); pts.Add(p1); pts.Add(p2); pts.Add(p3);
+                for (int q = pts.Count - 1; q > 0; q = q - 1) {
+                    if (pts[q].Same(pts[q - 1])) { pts.RemoveAt(q); }
+                }
+                if (pts.Count > 1 && pts[pts.Count - 1].Same(pts[0])) { pts.RemoveAt(pts.Count - 1); }
+                if (pts.Count >= 3) { ent = new PolyEnt(pts, true); }
+                else if (pts.Count == 2) { ent = new LineEnt(pts[0], pts[1]); }
+            } else {
+                // 组码 70 位 1/2/4/8 隐藏对应边：仅输出可见边线
+                P2[] fp = new P2[4];
+                fp[0] = p0; fp[1] = p1; fp[2] = p2; fp[3] = p3;
+                for (int ei = 0; ei < 4; ei = ei + 1) {
+                    if ((edgeFlags & (1 << ei)) != 0) { continue; }
+                    P2 ea = fp[ei];
+                    P2 eb = fp[(ei + 1) % 4];
+                    if (ea.Same(eb)) { continue; }
+                    LineEnt le = new LineEnt(ea, eb);
+                    ReadStyle(le, k, e1);
+                    outp.Add(le);
+                }
+            }
+        } else if (type == "MLINE") {
+            ReadMLine(k, e1, outp);
+        } else if (type == "MESH") {
+            ReadMesh(k, e1, outp);
+        } else if (type == "HATCH") {
+            ent = ReadHatch(k, e1);
+        } else if (type == "XLINE" || type == "RAY") {
+            ent = new XlineEnt(Pt(k, e1, 10), Pt(k, e1, 11), type == "RAY");
+        } else if (type == "SEQEND" || type == "VERTEX" || type == "ENDBLK") {
+            // 序列控制字
+        } else {
+            Skip(type);
+            if (!inBlock) { doc.DxfExtras.Add(CaptureExtra("ENTITIES", type, k, e1)); }
+        }
+        if (ent != null) {
+            ReadStyle(ent, k, e1);
+            outp.Add(ent);
+        }
+        return e1;
+    }
+
+    bool HasXDataApp(int k, int e1, string app) {
+        for (int j = k + 1; j < e1; j = j + 1) {
+            if (Codes[j] == 1001 && Vals[j].Trim() == app) { return true; }
+        }
+        return false;
+    }
+
+    DimStyle ApplyDStyleXData(DimStyle baseSt, int k, int e1) {
+        DimStyle eff = (baseSt != null ? baseSt : new DimStyle()).Copy();
+        bool inAcad = false;
+        bool inDstyle = false;
+        bool inBrace = false;
+        bool hasTolFlag = false;
+        bool hasLimFlag = false;
+        bool hasTolVal = false;
+        int tolFlag = 0;
+        int limFlag = 0;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            string s = Vals[j].Trim();
+            if (c == 1001) {
+                inAcad = s.ToUpper() == "ACAD";
+                inDstyle = false;
+                inBrace = false;
+                continue;
+            }
+            if (inAcad && c == 1000 && s.ToUpper() == "DSTYLE") {
+                inDstyle = true;
+                continue;
+            }
+            if (inDstyle && c == 1002) {
+                if (s == "{") { inBrace = true; }
+                else if (s == "}") { inBrace = false; inDstyle = false; }
+                continue;
+            }
+            if (inBrace && c == 1070 && j + 1 < e1) {
+                int dxfCode = -1;
+                if (!int.TryParse(s, out dxfCode)) { continue; }
+                string vv = Vals[j + 1].Trim();
+                j = j + 1;
+                double dv = 0.0;
+                int iv = 0;
+                if (dxfCode == 40) {
+                    if (double.TryParse(vv, out dv) && dv > 0.0) { eff.Scale = dv; }
+                } else if (dxfCode == 41) {
+                    if (double.TryParse(vv, out dv) && dv > 0.0) { eff.Arrow = dv; }
+                } else if (dxfCode == 42) {
+                    if (double.TryParse(vv, out dv) && dv >= 0.0) { eff.Exo = dv; }
+                } else if (dxfCode == 44) {
+                    if (double.TryParse(vv, out dv) && dv >= 0.0) { eff.Exe = dv; }
+                } else if (dxfCode == 46) {
+                    if (double.TryParse(vv, out dv) && dv > 0.0) { eff.ArrowStyle = DimStyle.ArrowTick; }
+                } else if (dxfCode == 47) {
+                    if (double.TryParse(vv, out dv)) { eff.TolUpper = dv; hasTolVal = true; }
+                } else if (dxfCode == 48) {
+                    if (double.TryParse(vv, out dv)) { eff.TolLower = dv; hasTolVal = true; }
+                } else if (dxfCode == 71) {
+                    if (int.TryParse(vv, out iv)) { tolFlag = iv; hasTolFlag = true; }
+                } else if (dxfCode == 72) {
+                    if (int.TryParse(vv, out iv)) { limFlag = iv; hasLimFlag = true; }
+                } else if (dxfCode == 140) {
+                    if (double.TryParse(vv, out dv) && dv > 0.0) { eff.TextH = dv; }
+                } else if (dxfCode == 144) {
+                    if (double.TryParse(vv, out dv) && dv > 0.0) { eff.LinearFactor = dv; }
+                } else if (dxfCode == 271) {
+                    if (int.TryParse(vv, out iv) && iv >= 0 && iv <= 8) { eff.Dec = iv; }
+                } else if (dxfCode == 272) {
+                    if (int.TryParse(vv, out iv) && iv >= 0 && iv <= 8) { eff.TolDec = iv; }
+                } else if (dxfCode == 5) {
+                    string blk = vv.ToUpper();
+                    if (blk == "_ARCHTICK" || blk == "_OBLIQUE") { eff.ArrowStyle = DimStyle.ArrowTick; }
+                    else if (blk == "_DOT" || blk == "_DOTSMALL" || blk == "_DOTBLANK") { eff.ArrowStyle = DimStyle.ArrowDot; }
+                    else if (blk == "_OPEN" || blk == "_OPEN30" || blk == "_OPEN90") { eff.ArrowStyle = DimStyle.ArrowOpen; }
+                    else if (blk == "_CLOSED" || blk == "_CLOSEDBLANK") { eff.ArrowStyle = DimStyle.ArrowClosed; }
+                }
+            }
+        }
+        if (hasTolFlag || hasLimFlag || hasTolVal) {
+            bool effLim = hasLimFlag ? (limFlag != 0) : (eff.TolMode == DimBase.TolLimits);
+            bool effTol = hasTolFlag ? (tolFlag != 0) : (eff.TolMode == DimBase.TolSym || eff.TolMode == DimBase.TolDev);
+            if (effLim) {
+                eff.TolMode = DimBase.TolLimits;
+            } else if (effTol) {
+                eff.TolMode = Math.Abs(eff.TolUpper - eff.TolLower) < 1e-9 ? DimBase.TolSym : DimBase.TolDev;
+            } else {
+                eff.TolMode = DimBase.TolNone;
+            }
+        }
+        return eff;
+    }
+
+    DimBase ReadDimension(Document doc, int k, int e1) {
+        int rawType = IntVal(k, e1, 70, 0);
+        int kind = rawType & 31;
+        P2 p10 = Pt(k, e1, 10);
+        P2 p11 = Pt(k, e1, 11);
+        P2 p13 = Pt(k, e1, 13);
+        P2 p14 = Pt(k, e1, 14);
+        P2 p15 = Pt(k, e1, 15);
+        P2 p16 = Pt(k, e1, 16);
+        string ov = DxfText.DecodeMText(Val(k, e1, 1, ""));
+        DimBase res = null;
+        if (kind == 0 || kind == 1) {
+            P2 loc = p10.Same(new P2(0.0, 0.0)) ? p11 : p10;
+            DimEnt de = new DimEnt(p13, p14, loc, doc.Dim.TextH * doc.Dim.Scale);
+            de.Aligned = kind == 1;
+            de.Angle = Dbl(k, e1, 50, 0.0);
+            res = de;
+        } else if (kind == 3 || kind == 4) {
+            bool dia = kind == 3;
+            P2 ctr = dia ? new P2((p10.X + p15.X) * 0.5, (p10.Y + p15.Y) * 0.5) : p10;
+            double r = ctr.DistTo(p15);
+            if (r < 1e-9) { return null; }
+            double ang = Geo.Deg(Math.Atan2(p15.Y - ctr.Y, p15.X - ctr.X));
+            res = new RadialDim(ctr, r, ang, dia);
+        } else if (kind == 2) {
+            List<P2> xs = new List<P2>();
+            Kernel.Intersect(Prim.Seg(p13, p14), Prim.Seg(p15, p10), true, true, xs);
+            P2 v = xs.Count > 0 ? xs[0] : p13;
+            P2 leg1 = p14.DistTo(v) > p13.DistTo(v) ? p14 : p13;
+            P2 leg2 = p10.DistTo(v) > p15.DistTo(v) ? p10 : p15;
+            P2 loc = p16.Same(new P2(0.0, 0.0)) ? p11 : p16;
+            res = new AngularDim(v, leg1, leg2, loc);
+        } else if (kind == 5) {
+            // AcDb3PointAngularDimension: 15=顶点, 13/14=两条引线端点, 10=标注弧定位点
+            P2 v = p15;
+            P2 loc = (!HasCode(k, e1, 10) || p10.Same(v)) ? p11 : p10;
+            res = new AngularDim(v, p13, p14, loc);
+        } else if (kind == 6) {
+            bool isX = (rawType & 64) != 0;
+            res = new OrdinateDim(p13, p14, isX);
+        }
+        if (res != null) {
+            string stName = Val(k, e1, 3, "").Trim();
+            DimStyle useSt = stName != "" ? doc.FindDimStyle(stName) : null;
+            DimStyle effSt = ApplyDStyleXData(useSt != null ? useSt : doc.Dim, k, e1);
+            res.ApplyStyle(effSt);
+            if (ov != "") { res.TextOverride = ov; }
+            bool isZanDim = HasXDataApp(k, e1, "ZANCAD_DIM");
+            if ((rawType & 128) != 0 || (!isZanDim && Val(k, e1, 11, "") != "" && (kind == 0 || kind == 1 || kind == 3 || kind == 4))) {
+                res.HasTextPos = true;
+                res.TextPos = p11.Copy();
+            }
+        }
+        return res;
+    }
+
+    DimBase ReadArcDimension(Document doc, int k, int e1) {
+        int rawType = IntVal(k, e1, 70, 0);
+        P2 p10 = Pt(k, e1, 10);
+        P2 p11 = Pt(k, e1, 11);
+        P2 p13 = Pt(k, e1, 13);
+        P2 p14 = Pt(k, e1, 14);
+        P2 p15 = Pt(k, e1, 15);
+        double r = p15.DistTo(p13);
+        if (r < 1e-9) { r = p15.DistTo(p14); }
+        if (r < 1e-9) { return null; }
+        double a0 = Geo.NormDeg(Geo.Deg(Math.Atan2(p13.Y - p15.Y, p13.X - p15.X)));
+        double a1 = Geo.NormDeg(Geo.Deg(Math.Atan2(p14.Y - p15.Y, p14.X - p15.X)));
+        P2 loc = p10.Same(new P2(0.0, 0.0)) ? p11 : p10;
+        ArcLenDim al = new ArcLenDim(p15, r, a0, a1, loc);
+        string stName = Val(k, e1, 3, "").Trim();
+        DimStyle useSt = stName != "" ? doc.FindDimStyle(stName) : null;
+        DimStyle effSt = ApplyDStyleXData(useSt != null ? useSt : doc.Dim, k, e1);
+        al.ApplyStyle(effSt);
+        string ov = DxfText.DecodeMText(Val(k, e1, 1, ""));
+        if (ov != "") { al.TextOverride = ov; }
+        if ((rawType & 128) != 0) {
+            al.HasTextPos = true;
+            al.TextPos = p11.Copy();
+        }
+        return al;
+    }
+
+    void ReadDimStyle(Document doc, int k, int end) {
+        string name = Val(k, end, 2, "").Trim();
+        if (name == "") { return; }
+        DimStyle st = doc.EnsureDimStyle(name);
+        double sc = Dbl(k, end, 40, -1.0);
+        if (sc > 0.0) { st.Scale = sc; }
+        double asz = Dbl(k, end, 41, -1.0);
+        if (asz > 0.0) { st.Arrow = asz; }
+        double exo = Dbl(k, end, 42, -1.0);
+        if (exo >= 0.0) { st.Exo = exo; }
+        double exe = Dbl(k, end, 44, -1.0);
+        if (exe >= 0.0) { st.Exe = exe; }
+        double txt = Dbl(k, end, 140, -1.0);
+        if (txt > 0.0) { st.TextH = txt; }
+        double lfac = Dbl(k, end, 144, -1.0);
+        if (lfac > 0.0) { st.LinearFactor = lfac; }
+        int dec = IntVal(k, end, 271, -1);
+        if (dec >= 0 && dec <= 8) { st.Dec = dec; }
+        int tdec = IntVal(k, end, 272, -1);
+        if (tdec >= 0 && tdec <= 8) { st.TolDec = tdec; }
+        double tp = Dbl(k, end, 47, 0.0);
+        double tm = Dbl(k, end, 48, 0.0);
+        int tolFlag = IntVal(k, end, 71, 0);
+        int limFlag = IntVal(k, end, 72, 0);
+        if (limFlag != 0) {
+            st.TolMode = DimBase.TolLimits;
+            st.TolUpper = tp; st.TolLower = tm;
+        } else if (tolFlag != 0) {
+            st.TolMode = Math.Abs(tp - tm) < 1e-9 ? DimBase.TolSym : DimBase.TolDev;
+            st.TolUpper = tp; st.TolLower = tm;
+        }
+        double tsz = Dbl(k, end, 46, 0.0);
+        string blk = Val(k, end, 5, "").Trim().ToUpper();
+        if (tsz > 0.0 || blk == "_ARCHTICK" || blk == "_OBLIQUE") {
+            st.ArrowStyle = DimStyle.ArrowTick;
+        } else if (blk == "_DOT" || blk == "_DOTSMALL" || blk == "_DOTBLANK") {
+            st.ArrowStyle = DimStyle.ArrowDot;
+        } else if (blk == "_OPEN" || blk == "_OPEN30" || blk == "_OPEN90") {
+            st.ArrowStyle = DimStyle.ArrowOpen;
+        } else if (blk == "_CLOSED" || blk == "_CLOSEDBLANK") {
+            st.ArrowStyle = DimStyle.ArrowClosed;
+        } else if (HasCode(k, end, 105) && blk == "") {
+            st.ArrowStyle = DimStyle.ArrowClosed;
+        }
+    }
+
+    bool HasCode(int from, int to, int code) {
+        for (int i = from + 1; i < to; i = i + 1) {
+            if (Codes[i] == code) { return true; }
+        }
+        return false;
+    }
+
+    AttDefEnt ReadAttDef(Document doc, int k, int e1) {
+        string tag = Val(k, e1, 2, "");
+        if (tag == "") { return null; }
+        string prompt = Val(k, e1, 3, tag);
+        string defVal = DxfText.DecodeMText(Val(k, e1, 1, ""));
+        double h = Dbl(k, e1, 40, 2.5);
+        double rot = Dbl(k, e1, 50, 0.0);
+        double wf = Dbl(k, e1, 41, 1.0);
+        if (wf <= 1e-4 || wf > 100.0) { wf = 1.0; }
+        double obq = Dbl(k, e1, 51, 0.0);
+        int genFlags = IntVal(k, e1, 71, 0) & 6;
+        if (IsFlippedZ(k, e1)) { rot = Geo.NormDeg(180.0 - rot); }
+        P2 p = OcsPt(k, e1, 10);
+        int flags = IntVal(k, e1, 70, 0);
+        int hj = IntVal(k, e1, 72, 0);
+        int vj = IntVal(k, e1, 74, IntVal(k, e1, 73, 0));
+        AttDefEnt ad = new AttDefEnt(tag, prompt, defVal, p, h);
+        ad.Rot = rot;
+        ad.WidthFactor = wf;
+        ad.Oblique = obq;
+        ad.GenFlags = genFlags;
+        ad.Flags = flags;
+        string st = Val(k, e1, 7, "");
+        if (st != "") { ad.StyleName = st; }
+        TextStyle styleObj = doc != null ? doc.FindTextStyle(ad.StyleName) : null;
+        string sample = defVal != "" ? defVal : tag;
+        if ((hj == 3 || hj == 5) && HasCode(k, e1, 11)) {
+            P2 a = OcsPt(k, e1, 11);
+            double ddx = a.X - p.X;
+            double ddy = a.Y - p.Y;
+            double span = Math.Sqrt(ddx * ddx + ddy * ddy);
+            if (span > 1e-6) {
+                ad.Rot = Geo.NormDeg(Geo.Deg(Math.Atan2(ddy, ddx)));
+                ShxFont sf = styleObj != null && styleObj.IsShx() ? styleObj.ResolveShx() : null;
+                if (sf == null) { sf = ShxFont.BuiltInSimplex(); }
+                double styleWf = (styleObj != null && styleObj.WidthFactor > 1e-4) ? styleObj.WidthFactor : 1.0;
+                double baseW = (sf != null && sf.CanStroke(sample)) ? sf.MeasureWidth(sample, h, styleWf) : TextEnt.MeasureApprox(sample, h) * styleWf;
+                if (baseW > 1e-6) {
+                    if (hj == 3) {
+                        double sc = span / (baseW * wf);
+                        if (sc > 1e-4 && sc < 1e4) { ad.H = h * sc; }
+                    } else {
+                        double fitWf = span / baseW;
+                        if (fitWf > 0.02 && fitWf < 50.0) { ad.WidthFactor = fitWf; }
+                    }
+                }
+            }
+        } else if ((hj != 0 || vj != 0) && HasCode(k, e1, 11)) {
+            P2 a = OcsPt(k, e1, 11);
+            double w = ad.AsTextEnt(sample).ApproxWidth();
+            double dx = hj == 1 || hj == 4 ? -w / 2.0 : (hj == 2 ? -w : 0.0);
+            double dy = vj == 1 ? 0.0 : (vj == 2 ? -h / 2.0 : (vj == 3 ? -h : 0.0));
+            if (hj == 4) { dy = -h / 2.0; }
+            double r = Geo.Rad(ad.Rot);
+            ad.P = new P2(a.X + dx * Math.Cos(r) - dy * Math.Sin(r), a.Y + dx * Math.Sin(r) + dy * Math.Cos(r));
+        }
+        return ad;
+    }
+
+    int SkipSequence(int from) {
+        int j = from;
+        while (j < Codes.Count && !(Codes[j] == 0 && Vals[j] == "SEQEND")) { j = NextZero(j); }
+        return j < Codes.Count ? NextZero(j) : Codes.Count;
+    }
+
+    // 线型（6）、线宽（370）、图层（8）、颜色（62 / 420）。
+    void ReadStyle(Entity e, int from, int to) {
+        e.Layer = Val(from, to, 8, "0");
+        int tc = IntVal(from, to, 420, -1);
+        if (tc >= 0) {
+            e.Color = Palette.Argb((tc / 65536) % 256, (tc / 256) % 256, tc % 256);
+        } else {
+            int c = IntVal(from, to, 62, 256);
+            if (c == 0) { e.Color = Entity.ColorByBlock; }
+            else { e.Color = c > 0 && c < 256 ? Palette.FromAci(c) : 0; }
+        }
+        string lt = Val(from, to, 6, "");
+        string ltu = lt.ToUpper();
+        if (lt == "" || ltu == "BYLAYER") { e.LineType = ""; }
+        else if (ltu == "BYBLOCK") { e.LineType = "ByBlock"; }
+        else { e.LineType = LineTypes.Canonical(lt); }
+        int lw = IntVal(from, to, 370, -1);
+        e.LineWeight = lw >= 0 ? LineTypes.NearestWeight(lw) : (lw == -3 || lw == -2 ? lw : -1);
+    }
+
+    void ReadTextStyle(Document doc, int k, int end) {
+        string name = Val(k, end, 2, "");
+        if (name == "") { return; }
+        string font = Val(k, end, 3, "txt");
+        string bigFont = Val(k, end, 4, "").Trim();
+        double h = Dbl(k, end, 40, 0.0);
+        double wf = Dbl(k, end, 41, 1.0);
+        double ob = Dbl(k, end, 50, 0.0);
+        int flags = IntVal(k, end, 70, 0);
+        TextStyle ts = doc.EnsureTextStyle(name, font, h, wf, ob);
+        if (bigFont != "") { ts.BigFont = bigFont; }
+        ts.Vertical = (flags & 4) != 0;
+    }
+
+    TextEnt ReadText(Document doc, int k, int e1) {
+        string s = DxfText.DecodeMText(Val(k, e1, 1, ""));
+        if (s == "") { return null; }
+        double h = Dbl(k, e1, 40, 2.5);
+        double rot = Dbl(k, e1, 50, 0.0);
+        double wf = Dbl(k, e1, 41, 1.0);
+        if (wf <= 1e-4 || wf > 100.0) { wf = 1.0; }
+        double obq = Dbl(k, e1, 51, 0.0);
+        int genFlags = IntVal(k, e1, 71, 0) & 6;
+        bool flipZ = IsFlippedZ(k, e1);
+        if (flipZ) { rot = Geo.NormDeg(180.0 - rot); }
+        P2 p = OcsPt(k, e1, 10);
+        int hj = IntVal(k, e1, 72, 0);
+        int vj = IntVal(k, e1, 73, IntVal(k, e1, 74, 0));
+        TextEnt t = new TextEnt(p, h, s);
+        t.Rot = rot;
+        t.WidthFactor = wf;
+        t.Oblique = obq;
+        t.GenFlags = genFlags;
+        string st = Val(k, e1, 7, "");
+        if (st != "") { t.StyleName = st; }
+        TextStyle styleObj = doc != null ? doc.FindTextStyle(t.StyleName) : null;
+        bool isVert = styleObj != null && styleObj.Vertical;
+        if (isVert) {
+            if (hj == 3 || hj == 5) {
+                P2 a = OcsPt(k, e1, 11);
+                double ddx = a.X - p.X;
+                double ddy = a.Y - p.Y;
+                double span = Math.Sqrt(ddx * ddx + ddy * ddy);
+                if (span > 1e-6) {
+                    t.Rot = Geo.NormDeg(Geo.Deg(Math.Atan2(ddy, ddx)) + 90.0);
+                }
+            } else if ((hj != 0 || vj != 0) && p.Same(new P2(0.0, 0.0)) && Val(k, e1, 11, "") != "") {
+                // 竖排文字 10/20 通常已含 AutoCAD 预计算的纵向首字起点；仅在 10/20 缺省时由 11/21 反推
+                P2 a = OcsPt(k, e1, 11);
+                ShxFont sf = ShxFont.BuiltInSimplex();
+                double vh = sf.MeasureVerticalHeight(s, h);
+                double sign = (genFlags & 4) != 0 ? -1.0 : 1.0;
+                double dy = (hj == 1 || hj == 4 ? 0.5 * vh : (hj == 2 ? vh : 0.0)) * sign;
+                double r = Geo.Rad(rot);
+                t.P = new P2(a.X - dy * Math.Sin(r), a.Y + dy * Math.Cos(r));
+            }
+        } else if (hj == 3 || hj == 5) {
+            // Aligned (72=3) 与 Fit (72=5)：首点 10/20 到尾点 11/21 决定基线方向与总跨度
+            P2 a = OcsPt(k, e1, 11);
+            double ddx = a.X - p.X;
+            double ddy = a.Y - p.Y;
+            double span = Math.Sqrt(ddx * ddx + ddy * ddy);
+            if (span > 1e-6) {
+                t.Rot = Geo.NormDeg(Geo.Deg(Math.Atan2(ddy, ddx)));
+                ShxFont sf = styleObj != null && styleObj.IsShx() ? styleObj.ResolveShx() : null;
+                if (sf == null) { sf = ShxFont.BuiltInSimplex(); }
+                double styleWf = (styleObj != null && styleObj.WidthFactor > 1e-4) ? styleObj.WidthFactor : 1.0;
+                double baseW = (sf != null && sf.CanStroke(s)) ? sf.MeasureWidth(s, h, styleWf) : TextEnt.MeasureApprox(s, h) * styleWf;
+                if (baseW > 1e-6) {
+                    if (hj == 3) {
+                        double sc = span / (baseW * wf);
+                        if (sc > 1e-4 && sc < 1e4) { t.H = h * sc; }
+                    } else {
+                        double fitWf = span / baseW;
+                        if (fitWf > 0.02 && fitWf < 50.0) { t.WidthFactor = fitWf; }
+                    }
+                }
+            }
+        } else if (hj != 0 || vj != 0) {
+            // 对齐文字：11 是对齐点，换算回基线左端
+            P2 a = OcsPt(k, e1, 11);
+            double w = t.ApproxWidth();
+            double dx = hj == 1 || hj == 4 ? -w / 2.0 : (hj == 2 ? -w : 0.0);
+            double dy = vj == 1 ? 0.0 : (vj == 2 ? -h / 2.0 : (vj == 3 ? -h : 0.0));
+            if (hj == 4) { dy = -h / 2.0; }
+            double r = Geo.Rad(rot);
+            t.P = new P2(a.X + dx * Math.Cos(r) - dy * Math.Sin(r), a.Y + dx * Math.Sin(r) + dy * Math.Cos(r));
+        }
+        t.FieldExpr = ReadZanFieldXdata(k, e1);
+        return t;
+    }
+
+    string ReadZanFieldXdata(int k, int e1) {
+        bool inField = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            if (Codes[j] == 1001) {
+                inField = (Vals[j].Trim() == "ZANCAD_FIELD");
+                continue;
+            }
+            if (inField && Codes[j] == 1000) { return Vals[j]; }
+        }
+        return "";
+    }
+
+    MTextEnt ReadMText(int k, int e1) {
+        // AC1032 (R2018+) MTEXT 尾部带有 101:Embedded Object，其内部 10/20、11/21、40、41、71 等组码与主 AcDbMText 重名
+        // （例如嵌入式 11/21 实为插入点而非 X 方向向量），主体属性必须截断在 101 / 1001 之前读取。
+        int mainEnd = e1;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            if (Codes[j] == 101 || Codes[j] == 1001) { mainEnd = j; break; }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int j = k + 1; j < mainEnd; j = j + 1) {
+            if (Codes[j] == 3) { sb.Append(Vals[j]); }
+        }
+        for (int j = k + 1; j < mainEnd; j = j + 1) {
+            if (Codes[j] == 1) { sb.Append(Vals[j]); }
+        }
+        string raw = DxfText.DecodeEscapes(sb.ToString());
+        if (DxfText.DecodeMText(raw).Trim() == "") { return null; }
+        double h = Dbl(k, mainEnd, 40, 2.5);
+        double w = Dbl(k, mainEnd, 41, 0.0);
+        // AutoCAD MTEXT 遇到窄参照框(41)内的超长无空格单词时不会硬拆单词，而是撑宽到实际渲染宽度(42)
+        double actualW = Dbl(k, mainEnd, 42, 0.0);
+        if (actualW <= 0.0 && mainEnd < e1) { actualW = Dbl(mainEnd, e1, 42, 0.0); }
+        if (w > 0.0 && actualW > w) { w = actualW * 1.05; }
+        double rot = Dbl(k, mainEnd, 50, 0.0);
+        string dx = Val(k, mainEnd, 11, "");
+        if (dx != "") { rot = Geo.Deg(Math.Atan2(Dbl(k, mainEnd, 21, 0.0), DxfReader.ParseD(dx))); }
+        int attach = IntVal(k, mainEnd, 71, 1);
+        P2 ins = Pt(k, mainEnd, 10);
+        MTextEnt mt = new MTextEnt(ins, h, w, raw);
+        mt.Rot = rot;
+        mt.Attach = attach >= 1 && attach <= 9 ? attach : 1;
+        mt.FlipY = IsFlippedZ(k, mainEnd);
+        double ls = Dbl(k, mainEnd, 44, 1.0);
+        if (ls >= 0.25 && ls <= 4.0) { mt.LineSpace = ls; }
+        int bgMask = IntVal(k, mainEnd, 90, 0);
+        if ((bgMask & 3) != 0) {
+            mt.BgMask = (bgMask & 2) != 0 ? 3 : 1;
+            double bPad = Dbl(k, mainEnd, 45, 1.5);
+            mt.BgBorder = bPad >= 1.0 && bPad <= 5.0 ? bPad : 1.5;
+            if (mt.BgMask == 1) {
+                int tc = IntVal(k, mainEnd, 421, -1);
+                if (tc >= 0) {
+                    mt.BgColor = unchecked((int)0xFF000000) | (tc & 0xFFFFFF);
+                } else {
+                    int aci63 = IntVal(k, mainEnd, 63, 0);
+                    if (aci63 >= 1 && aci63 <= 255) { mt.BgColor = Palette.FromAci(aci63); }
+                }
+            }
+        }
+        string st = Val(k, mainEnd, 7, "");
+        if (st != "") { mt.StyleName = st; }
+        mt.FieldExpr = ReadZanFieldXdata(k, e1);
+        return mt;
+    }
+
+    PolyEnt ReadLwPolyline(int k, int e1) {
+        List<P2> pts = new List<P2>();
+        List<double> bulges = new List<double>();
+        List<double> sws = new List<double>();
+        List<double> ews = new List<double>();
+        double px = 0.0;
+        bool haveX = false;
+        double gw = Dbl(k, e1, 43, 0.0);
+        bool anySegW = false;
+        double firstW = -1.0;
+        bool uniformW = true;
+        bool hasExt = HasExtrusion(k, e1);
+        bool flipZ = IsFlippedZ(k, e1);
+        double nx = hasExt ? Dbl(k, e1, 210, 0.0) : 0.0;
+        double ny = hasExt ? Dbl(k, e1, 220, 0.0) : 0.0;
+        double nz = hasExt ? Dbl(k, e1, 230, 1.0) : 1.0;
+        double elev = hasExt ? Dbl(k, e1, 38, 0.0) : 0.0;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            if (Codes[j] == 10) { px = DxfReader.ParseD(Vals[j]); haveX = true; }
+            else if (Codes[j] == 20 && haveX) {
+                double py = DxfReader.ParseD(Vals[j]);
+                pts.Add(hasExt ? OcsToWcsPt(px, py, elev, nx, ny, nz) : new P2(px, py));
+                bulges.Add(0.0);
+                sws.Add(-1.0);
+                ews.Add(-1.0);
+                haveX = false;
+            }
+            else if (Codes[j] == 42 && bulges.Count > 0) {
+                double b = DxfReader.ParseD(Vals[j]);
+                bulges[bulges.Count - 1] = flipZ ? -b : b;
+            }
+            else if (Codes[j] == 40 && sws.Count > 0) {
+                double vw = Math.Max(0.0, DxfReader.ParseD(Vals[j]));
+                sws[sws.Count - 1] = vw;
+                if (vw > 0.0) { anySegW = true; }
+                if (firstW < 0.0) { firstW = vw; }
+                else if (Math.Abs(vw - firstW) > 1e-6) { uniformW = false; }
+            }
+            else if (Codes[j] == 41 && ews.Count > 0) {
+                double vw = Math.Max(0.0, DxfReader.ParseD(Vals[j]));
+                ews[ews.Count - 1] = vw;
+                if (vw > 0.0) { anySegW = true; }
+                if (firstW < 0.0) { firstW = vw; }
+                else if (Math.Abs(vw - firstW) > 1e-6) { uniformW = false; }
+            }
+        }
+        int flags = IntVal(k, e1, 70, 0);
+        if (pts.Count < 2) { return null; }
+        PolyEnt pe = PolyEnt.WithBulges(pts, bulges, (flags & 1) == 1);
+        if (gw > 0.0) {
+            pe.GlobalWidth = gw;
+        } else if (anySegW) {
+            // 若各段宽全部一致且无未设段，折叠为 GlobalWidth；否则保留逐段变宽 StartWidths/EndWidths
+            bool allSame = uniformW && firstW > 0.0;
+            if (allSame) {
+                int segN = pe.Closed ? pts.Count : pts.Count - 1;
+                for (int i = 0; i < segN; i = i + 1) {
+                    if (sws[i] < 0.0 || ews[i] < 0.0) { allSame = false; break; }
+                }
+            }
+            if (allSame) {
+                pe.GlobalWidth = firstW;
+            } else {
+                pe.StartWidths = new List<double>();
+                pe.EndWidths = new List<double>();
+                for (int i = 0; i < pts.Count; i = i + 1) {
+                    double sw = sws[i] >= 0.0 ? sws[i] : 0.0;
+                    double ew = ews[i] >= 0.0 ? ews[i] : sw;
+                    pe.StartWidths.Add(sw);
+                    pe.EndWidths.Add(ew);
+                }
+            }
+        }
+        return pe;
+    }
+
+    // MLINE（建筑墙体/管线多线）：读取 11/21 顶点与 13/23 斜接方向，按元素偏移展开为平行多段线；无元素参数时输出中心线。
+    void ReadMLine(int k, int e1, List<Entity> outp) {
+        bool closed = (IntVal(k, e1, 71, 0) & 2) != 0;
+        int elemCount = IntVal(k, e1, 73, 0);
+        double scale = Dbl(k, e1, 40, 1.0);
+        List<P2> verts = new List<P2>();
+        List<P2> miters = new List<P2>();
+        List<double> elemOffsets = new List<double>();
+        double vx = 0.0; bool haveV = false;
+        double mx = 0.0; bool haveM = false;
+        bool inFirstVert = false;
+        int seen74 = 0;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 11) {
+                vx = DxfReader.ParseD(Vals[j]); haveV = true;
+                inFirstVert = (verts.Count == 0);
+                seen74 = 0;
+            } else if (c == 21 && haveV) {
+                verts.Add(new P2(vx, DxfReader.ParseD(Vals[j])));
+                miters.Add(new P2(0.0, 0.0));
+                haveV = false;
+            } else if (c == 13) {
+                mx = DxfReader.ParseD(Vals[j]); haveM = true;
+            } else if (c == 23 && haveM && miters.Count > 0) {
+                miters[miters.Count - 1] = new P2(mx, DxfReader.ParseD(Vals[j]));
+                haveM = false;
+            } else if (c == 74 && inFirstVert) {
+                seen74 = seen74 + 1;
+            } else if (c == 41 && inFirstVert && seen74 > elemOffsets.Count) {
+                // 每个元素的第一个 41 参数即为斜接向量方向的偏移量
+                elemOffsets.Add(DxfReader.ParseD(Vals[j]));
+            }
+        }
+        if (verts.Count < 2) { Skip("MLINE"); return; }
+        double effScale = Math.Abs(scale) > 1e-9 ? Math.Abs(scale) : 1.0;
+        MLineEnt ml = new MLineEnt(verts, effScale, closed);
+        int flags71 = IntVal(k, e1, 71, 0);
+        ml.Justification = IntVal(k, e1, 70, 1);
+        ml.CapStart = (flags71 & 4) == 0 ? true : true;
+        ml.CapEnd = (flags71 & 8) == 0 ? true : true;
+        if (elemOffsets.Count >= 1) {
+            ml.Offsets.Clear();
+            for (int ei = 0; ei < elemOffsets.Count; ei = ei + 1) {
+                ml.Offsets.Add(elemOffsets[ei] / effScale);
+            }
+        }
+        ReadStyle(ml, k, e1);
+        outp.Add(ml);
+    }
+
+    // MESH（SubDMesh）：提取 92 顶点与 93/90 面片列表的 2D 投影去重线框边（上限 4000 边防止超大三维网格卡顿）。
+    void ReadMesh(int k, int e1, List<Entity> outp) {
+        List<P2> verts = new List<P2>();
+        List<int> faceTokens = new List<int>();
+        bool inSubd = false;
+        bool inVerts = false;
+        bool inFaces = false;
+        int vCount = 0;
+        int fTokCount = 0;
+        double vx = 0.0; bool haveX = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 100 && Vals[j] == "AcDbSubDMesh") { inSubd = true; continue; }
+            if (!inSubd) { continue; }
+            if (c == 92 && !inVerts && verts.Count == 0) {
+                vCount = (int)Math.Round(DxfReader.ParseD(Vals[j]));
+                inVerts = true; inFaces = false;
+                continue;
+            }
+            if (c == 93 && !inFaces && faceTokens.Count == 0) {
+                fTokCount = (int)Math.Round(DxfReader.ParseD(Vals[j]));
+                inVerts = false; inFaces = true;
+                continue;
+            }
+            if (inVerts && verts.Count < vCount) {
+                if (c == 10) { vx = DxfReader.ParseD(Vals[j]); haveX = true; }
+                else if (c == 20 && haveX) { verts.Add(new P2(vx, DxfReader.ParseD(Vals[j]))); haveX = false; }
+            } else if (inFaces && faceTokens.Count < fTokCount) {
+                if (c == 90) { faceTokens.Add((int)Math.Round(DxfReader.ParseD(Vals[j]))); }
+                else if (c == 94 || c == 95) { inFaces = false; }
+            }
+        }
+        if (verts.Count < 2 || faceTokens.Count < 3) { Skip("MESH"); return; }
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        int idx = 0;
+        int emitted = 0;
+        while (idx < faceTokens.Count && emitted < 4000) {
+            int fc = faceTokens[idx];
+            idx = idx + 1;
+            if (fc < 2 || idx + fc > faceTokens.Count) { break; }
+            for (int fi = 0; fi < fc && emitted < 4000; fi = fi + 1) {
+                int a = faceTokens[idx + fi];
+                int b = faceTokens[idx + ((fi + 1) % fc)];
+                if (a < 0 || a >= verts.Count || b < 0 || b >= verts.Count || a == b) { continue; }
+                int lo = a < b ? a : b;
+                int hi = a < b ? b : a;
+                string key = Convert.ToString(lo) + ":" + Convert.ToString(hi);
+                if (seen.ContainsKey(key)) { continue; }
+                seen.Add(key, true);
+                if (verts[lo].Same(verts[hi])) { continue; }
+                LineEnt le = new LineEnt(verts[lo], verts[hi]);
+                ReadStyle(le, k, e1);
+                outp.Add(le);
+                emitted = emitted + 1;
+            }
+            idx = idx + fc;
+        }
+        if (emitted == 0) { Skip("MESH"); }
+    }
+
+    InsertEnt ReadInsert(Document doc, int k, int e1) {
+        BlockDef def = doc.FindBlock(Val(k, e1, 2, ""));
+        if (def == null) { Skip("INSERT"); return null; }
+        double xs = Dbl(k, e1, 41, 1.0);
+        double ys = Dbl(k, e1, 42, 1.0);
+        double rot = Dbl(k, e1, 50, 0.0);
+        if (Math.Abs(xs) < 1e-12) { xs = 1.0; }
+        if (Math.Abs(ys) < 1e-12) { ys = 1.0; }
+        InsertEnt ins = new InsertEnt(def, OcsPt(k, e1, 10), 1.0, 0.0, false);
+        double r = Geo.Rad(rot);
+        ins.MA = Math.Cos(r) * xs;
+        ins.MB = -Math.Sin(r) * ys;
+        ins.MC = Math.Sin(r) * xs;
+        ins.MD = Math.Cos(r) * ys;
+        if (IsFlippedZ(k, e1)) {
+            ins.MA = -ins.MA;
+            ins.MB = -ins.MB;
+        }
+        // 记录 ACAD_XDICTIONARY 360 句柄，供后处理解析标准 DXF SPATIAL_FILTER (XCLIP)
+        string xdictH = ReadXdictHandle(k, e1);
+        if (xdictH != "") {
+            pendingXclipInserts.Add(ins);
+            pendingXclipDictHandles.Add(xdictH);
+        }
+        // 读取 ZANCAD_XCLIP 扩展数据（裁剪边界多边形 + 开关/反选/外框标志）
+        bool inClip = false;
+        int clipIntIdx = 0;
+        bool cOn = true;
+        bool cInv = false;
+        bool cFrame = true;
+        double cx = 0.0;
+        bool haveCX = false;
+        List<P2> cpts = new List<P2>();
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            string v = Vals[j];
+            if (c == 1001) {
+                inClip = (v == "ZANCAD_XCLIP");
+                clipIntIdx = 0;
+                haveCX = false;
+                continue;
+            }
+            if (!inClip) { continue; }
+            if (c == 1070) {
+                int iv = (int)Math.Round(DxfReader.ParseD(v));
+                if (clipIntIdx == 0) { cOn = iv != 0; }
+                else if (clipIntIdx == 1) { cInv = iv != 0; }
+                else if (clipIntIdx == 2) { cFrame = iv != 0; }
+                clipIntIdx = clipIntIdx + 1;
+            } else if (c == 1010) {
+                cx = DxfReader.ParseD(v); haveCX = true;
+            } else if (c == 1020 && haveCX) {
+                cpts.Add(new P2(cx, DxfReader.ParseD(v))); haveCX = false;
+            }
+        }
+        if (cpts.Count >= 3) {
+            ins.ClipPoly = cpts;
+            ins.ClipEnabled = cOn;
+            ins.ClipInverted = cInv;
+            ins.ClipShowFrame = cFrame;
+            ins.InvalidateCache();
+        }
+        return ins;
+    }
+
+    EllipseEnt ReadEllipse(int k, int e1) {
+        P2 c = Pt(k, e1, 10);
+        double mx = Dbl(k, e1, 11, 1.0);
+        double my = Dbl(k, e1, 21, 0.0);
+        double ratio = Dbl(k, e1, 40, 1.0);
+        double t0 = Dbl(k, e1, 41, 0.0);
+        double t1 = Dbl(k, e1, 42, Math.PI * 2.0);
+        double a = Math.Sqrt(mx * mx + my * my);
+        if (a < 1e-12) { return null; }
+        // DXF AcDbEllipse 的 10/11 为 WCS 坐标，但 210/220/230 法向翻转为 -Z 时副轴反向，需将参数区间映射回 +Z 逆时针
+        if (IsFlippedZ(k, e1) && Math.Abs(t1 - t0) < Math.PI * 2.0 - 1e-6) {
+            double twopi = Math.PI * 2.0;
+            double endT = t1 <= t0 ? t1 + twopi : t1;
+            double sweep = endT - t0;
+            double n0 = -endT;
+            while (n0 < 0.0) { n0 = n0 + twopi; }
+            while (n0 >= twopi) { n0 = n0 - twopi; }
+            double n1 = n0 + sweep;
+            if (n1 > twopi + 1e-9 && sweep > 1e-5) { n1 = n1 - twopi; }
+            t0 = n0;
+            t1 = n1;
+        }
+        return new EllipseEnt(c, new P2(mx, my), ratio, t0, t1);
+    }
+
+    // 样条：保留精确 NURBS 控制点与节点，或拟合点，作为原生 SplineEnt。
+    SplineEnt ReadSpline(int k, int e1) {
+        int degree = IntVal(k, e1, 71, 3);
+        int flags = IntVal(k, e1, 70, 0);
+        List<double> knots = new List<double>();
+        List<double> weights = new List<double>();
+        List<P2> ctrl = new List<P2>();
+        List<P2> fit = new List<P2>();
+        double cx = 0.0;
+        double fx = 0.0;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 40) { knots.Add(DxfReader.ParseD(Vals[j])); }
+            else if (c == 41) { weights.Add(DxfReader.ParseD(Vals[j])); }
+            else if (c == 10) { cx = DxfReader.ParseD(Vals[j]); }
+            else if (c == 20) { ctrl.Add(new P2(cx, DxfReader.ParseD(Vals[j]))); }
+            else if (c == 11) { fx = DxfReader.ParseD(Vals[j]); }
+            else if (c == 21) { fit.Add(new P2(fx, DxfReader.ParseD(Vals[j]))); }
+        }
+        bool closed = (flags & 1) == 1;
+        if (ctrl.Count > degree && knots.Count == ctrl.Count + degree + 1) {
+            SplineEnt sp = new SplineEnt(ctrl, closed);
+            sp.Degree = degree;
+            sp.Knots = knots;
+            sp.Weights = weights;
+            return sp;
+        }
+        if (fit.Count >= 2) {
+            SplineEnt sp = new SplineEnt(fit, closed);
+            sp.Degree = degree;
+            return sp;
+        }
+        if (ctrl.Count >= 2) {
+            SplineEnt sp = new SplineEnt(ctrl, closed);
+            sp.Degree = degree;
+            return sp;
+        }
+        Skip("SPLINE");
+        return null;
+    }
+
+    LeaderEnt ReadLeader(Document doc, int k, int e1) {
+        List<P2> pts = new List<P2>();
+        double vx = 0.0;
+        bool haveX = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 10) { vx = DxfReader.ParseD(Vals[j]); haveX = true; }
+            else if (c == 20 && haveX) { pts.Add(new P2(vx, DxfReader.ParseD(Vals[j]))); haveX = false; }
+        }
+        if (pts.Count < 2) { Skip("LEADER"); return null; }
+        string dsName = Val(k, e1, 3, "");
+        DimStyle ds = (doc != null && dsName != "") ? doc.FindDimStyle(dsName) : null;
+        double defH = ds != null ? ds.TextH * ds.Scale : 3.5;
+        double defArr = ds != null ? ds.Arrow * ds.Scale : 2.5;
+        double h = Dbl(k, e1, 40, defH);
+        double arr = Dbl(k, e1, 41, defArr);
+        if (h <= 1e-6) { h = defH; }
+        if (arr <= 1e-6) { arr = defArr; }
+        string txt = DxfText.DecodeMText(Val(k, e1, 1, ""));
+        LeaderEnt ld = new LeaderEnt(pts, txt, h, arr);
+        ld.HasArrow = IntVal(k, e1, 71, 1) != 0;
+        return ld;
+    }
+
+    LeaderEnt ReadMLeader(Document doc, int k, int e1) {
+        List<List<P2>> branches = new List<List<P2>>();
+        List<P2> curBranch = null;
+        List<P2> fallbackPts = new List<P2>();
+        P2 leaderDogleg = null;
+        P2 contextLanding = null;
+        bool inContext = false;
+        bool inLeader = false;
+        bool inLeaderLine = false;
+        bool inZanXd = false;
+        int xdIntIdx = 0;
+        int xdArrow = 0;
+        int xdCallout = 0;
+        double xdLanding = -1.0;
+        bool sawText = false;
+        double vx = 0.0;
+        bool haveX = false;
+        double lx = 0.0;
+        bool haveLX = false;
+        double dx11 = 0.0;
+        bool haveDX11 = false;
+        int doglegDir = 0;
+        bool sawHasDogleg = false;
+        bool hasDogleg = true;
+        double cx = 0.0;
+        bool haveCX = false;
+        string txt = "";
+        double th = 0.0;
+        double arr = 0.0;
+        double scale = 1.0;
+        double doglegLen = 0.0;
+
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            string v = Vals[j];
+            if (c == 1001) {
+                inZanXd = (v == "ZANCAD_MLEADER");
+                xdIntIdx = 0;
+                continue;
+            }
+            if (inZanXd) {
+                if (c == 1070) {
+                    int iv = (int)Math.Round(DxfReader.ParseD(v));
+                    if (xdIntIdx == 0) { xdArrow = iv; }
+                    else if (xdIntIdx == 1) { xdCallout = iv; }
+                    xdIntIdx = xdIntIdx + 1;
+                } else if (c == 1040) {
+                    xdLanding = DxfReader.ParseD(v);
+                }
+                continue;
+            }
+            if (c == 300 && v == "CONTEXT_DATA{") { inContext = true; continue; }
+            if (c == 301 && inContext && !inLeader) { inContext = false; continue; }
+            if (c == 302 && v == "LEADER{") { inLeader = true; haveLX = false; haveDX11 = false; continue; }
+            if (c == 303 && inLeader && !inLeaderLine) { inLeader = false; continue; }
+            if (c == 304 && v == "LEADER_LINE{") {
+                inLeaderLine = true;
+                haveX = false;
+                curBranch = new List<P2>();
+                continue;
+            }
+            if (c == 305 && inLeaderLine) {
+                inLeaderLine = false;
+                if (curBranch != null && curBranch.Count > 0) { branches.Add(curBranch); }
+                curBranch = null;
+                continue;
+            }
+
+            if (inLeaderLine) {
+                if (c == 10) { vx = DxfReader.ParseD(v); haveX = true; }
+                else if (c == 20 && haveX && curBranch != null) { curBranch.Add(new P2(vx, DxfReader.ParseD(v))); haveX = false; }
+            } else if (inLeader) {
+                if (c == 10) { lx = DxfReader.ParseD(v); haveLX = true; }
+                else if (c == 20 && haveLX) { leaderDogleg = new P2(lx, DxfReader.ParseD(v)); haveLX = false; }
+                else if (c == 11) { dx11 = DxfReader.ParseD(v); haveDX11 = true; }
+                else if (c == 21 && haveDX11) {
+                    if (Math.Abs(dx11) > 1e-6) { doglegDir = dx11 >= 0.0 ? 1 : -1; }
+                    haveDX11 = false;
+                } else if (c == 291) {
+                    sawHasDogleg = true;
+                    hasDogleg = ((int)Math.Round(DxfReader.ParseD(v))) != 0;
+                } else if (c == 40) {
+                    double dv = DxfReader.ParseD(v);
+                    if (dv > 1e-6) { doglegLen = dv; }
+                }
+            } else if (inContext) {
+                if (c == 304 && v != "" && !v.EndsWith("{")) {
+                    if (txt != "") { txt = txt + "\n"; }
+                    txt = txt + DxfText.DecodeMText(v);
+                    sawText = true;
+                } else if (c == 12) {
+                    cx = DxfReader.ParseD(v); haveCX = true;
+                } else if (c == 22 && haveCX) {
+                    contextLanding = new P2(cx, DxfReader.ParseD(v)); haveCX = false;
+                } else if (c == 40) {
+                    double fv = DxfReader.ParseD(v);
+                    if (sawText && th <= 0.0) {
+                        if (fv > 1e-6) { th = fv; }
+                    } else if (!sawText) {
+                        if (fv > 1e-6) { scale = fv; }
+                    }
+                } else if (c == 41) {
+                    double hv = DxfReader.ParseD(v);
+                    if (hv > 1e-6) { th = hv; }
+                } else if (c == 140) {
+                    // CONTEXT_DATA 内 140 为箭头尺寸；42 为 MTEXT 旋转弧度，不能混作箭头尺寸
+                    double av = DxfReader.ParseD(v);
+                    if (av > 1e-6) { arr = av; }
+                } else if (c == 145) {
+                    double lv = DxfReader.ParseD(v);
+                    if (lv > 1e-6 && doglegLen <= 0.0) { doglegLen = lv; }
+                }
+            } else {
+                if (c == 10) { vx = DxfReader.ParseD(v); haveX = true; }
+                else if (c == 20 && haveX) { fallbackPts.Add(new P2(vx, DxfReader.ParseD(v))); haveX = false; }
+                else if ((c == 42 || c == 140) && arr <= 0.0) {
+                    double av = DxfReader.ParseD(v);
+                    if (av > 1e-6) { arr = av; }
+                } else if (c == 41 && th <= 0.0) {
+                    double hv = DxfReader.ParseD(v);
+                    if (hv > 1e-6) { th = hv; }
+                } else if ((c == 1 || c == 302) && txt == "" && v != "" && !v.EndsWith("{")) {
+                    txt = DxfText.DecodeMText(v);
+                }
+            }
+        }
+        List<P2> pts = branches.Count > 0 ? branches[0] : fallbackPts;
+        P2 landPt = leaderDogleg != null ? leaderDogleg : contextLanding;
+        if (landPt != null && pts.Count > 0 && !pts[pts.Count - 1].Same(landPt)) {
+            pts.Add(landPt);
+        }
+        if (pts.Count < 2) { Skip("MLEADER"); return null; }
+        if (th <= 0.0) { th = doc.Dim.TextH * doc.Dim.Scale; }
+        else if (scale > 1e-6 && Math.Abs(scale - 1.0) > 1e-6 && th < 10.0) { th = th * scale; }
+        if (arr <= 0.0) { arr = doc.Dim.Arrow * doc.Dim.Scale; }
+        if (sawHasDogleg && !hasDogleg && xdLanding < 0.0) { doglegLen = 0.0; }
+        LeaderEnt ld = new LeaderEnt(pts, txt, th, arr);
+        for (int b = 1; b < branches.Count; b = b + 1) {
+            if (branches[b].Count > 0) { ld.AddBranchPts(branches[b]); }
+        }
+        ld.ArrowStyle = xdArrow;
+        ld.CalloutType = xdCallout;
+        ld.LandingGap = xdLanding >= 0.0 ? xdLanding : doglegLen;
+        ld.LandingDir = doglegDir;
+        ld.FieldExpr = ReadZanFieldXdata(k, e1);
+        return ld;
+    }
+
+    ToleranceEnt ReadTolerance(Document doc, int k, int e1) {
+        P2 p = Pt(k, e1, 10);
+        P2 dir = Pt(k, e1, 11);
+        double rot = (dir.X * dir.X + dir.Y * dir.Y > 1e-12) ? Geo.Deg(Math.Atan2(dir.Y, dir.X)) : 0.0;
+        double h = Dbl(k, e1, 40, doc.Dim.TextH * doc.Dim.Scale);
+        string raw = Val(k, e1, 1, "");
+        return ToleranceEnt.FromDxfString(p, h, rot, raw);
+    }
+
+    TableEnt ReadTable(int k, int e1) {
+        P2 p = Pt(k, e1, 10);
+        int rows = IntVal(k, e1, 91, 0);
+        int cols = IntVal(k, e1, 92, 0);
+        if (rows < 1 || cols < 1) { return null; }
+        double th = Dbl(k, e1, 40, 3.0);
+        double rot = Dbl(k, e1, 50, 0.0);
+        if (Math.Abs(rot) < 1e-9) {
+            // AutoCAD AcDbTable 规范：表头（首个单元格 171 之前）用 11/21 水平方向向量表示旋角
+            double dx11 = 0.0; double dy21 = 0.0; bool has11 = false; bool has21 = false;
+            for (int j = k + 1; j < e1; j = j + 1) {
+                if (Codes[j] == 171) { break; }
+                if (Codes[j] == 11) { dx11 = DxfReader.ParseD(Vals[j]); has11 = true; }
+                else if (Codes[j] == 21) { dy21 = DxfReader.ParseD(Vals[j]); has21 = true; }
+            }
+            if ((has11 || has21) && (dx11 * dx11 + dy21 * dy21) > 1e-12) {
+                rot = Geo.NormDeg(Geo.Deg(Math.Atan2(dy21, dx11)));
+            }
+        }
+        TableEnt tb = new TableEnt(p, rows, cols, th * 8.0, th * 2.2, th);
+        tb.Rot = rot;
+        List<double> rhs = new List<double>();
+        List<double> cws = new List<double>();
+        List<string> texts = new List<string>();
+        List<int> aligns = new List<int>();
+        List<int> spanCs = new List<int>();
+        List<int> spanRs = new List<int>();
+        bool inCell = false;
+        bool sawCellValue = false;
+        int curAlign = 1; int curSpanC = 1; int curSpanR = 1;
+        string curText1 = "";
+        string curText302 = "";
+        string curLegacy = "";
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 141) { rhs.Add(DxfReader.ParseD(Vals[j])); }
+            else if (c == 142) { cws.Add(DxfReader.ParseD(Vals[j])); }
+            else if (c == 171) {
+                if (inCell) {
+                    string chosen = sawCellValue ? (curText302 != "" ? curText302 : curText1) : curLegacy;
+                    texts.Add(DxfText.DecodeMText(chosen));
+                    aligns.Add(curAlign);
+                    spanCs.Add(curSpanC);
+                    spanRs.Add(curSpanR);
+                }
+                inCell = true;
+                sawCellValue = false;
+                curAlign = 1; curSpanC = 1; curSpanR = 1; curText1 = ""; curText302 = ""; curLegacy = "";
+            }
+            else if (c == 301 && Vals[j].Trim() == "CELL_VALUE") { sawCellValue = true; }
+            else if (c == 170) { int v = 1; if (int.TryParse(Vals[j], out v)) { curAlign = v; } }
+            else if (c == 175) { int v = 1; if (int.TryParse(Vals[j], out v) && v >= 1) { curSpanC = v; } }
+            else if (c == 176) { int v = 1; if (int.TryParse(Vals[j], out v) && v >= 1) { curSpanR = v; } }
+            else if (c == 1 || c == 3) {
+                if (inCell) {
+                    curText1 = curText1 + Vals[j];
+                    curLegacy = curLegacy + Vals[j];
+                } else {
+                    texts.Add(DxfText.DecodeMText(Vals[j]));
+                    aligns.Add(curAlign);
+                    spanCs.Add(curSpanC);
+                    spanRs.Add(curSpanR);
+                }
+            }
+            else if (c == 302 || c == 303) {
+                if (inCell) {
+                    curText302 = curText302 + Vals[j];
+                    curLegacy = curLegacy + Vals[j];
+                } else {
+                    texts.Add(DxfText.DecodeMText(Vals[j]));
+                    aligns.Add(curAlign);
+                    spanCs.Add(curSpanC);
+                    spanRs.Add(curSpanR);
+                }
+            }
+        }
+        if (inCell) {
+            string chosen = sawCellValue ? (curText302 != "" ? curText302 : curText1) : curLegacy;
+            texts.Add(DxfText.DecodeMText(chosen));
+            aligns.Add(curAlign);
+            spanCs.Add(curSpanC);
+            spanRs.Add(curSpanR);
+        }
+        for (int r = 0; r < rows && r < rhs.Count; r = r + 1) {
+            if (rhs[r] > 0.1) { tb.RowHeights[r] = rhs[r]; }
+        }
+        for (int c = 0; c < cols && c < cws.Count; c = c + 1) {
+            if (cws[c] > 0.1) { tb.ColWidths[c] = cws[c]; }
+        }
+        for (int i = 0; i < texts.Count && i < rows * cols; i = i + 1) {
+            int r = i / cols;
+            int c = i % cols;
+            tb.SetCell(r, c, texts[i]);
+            tb.SetCellAlign(r, c, aligns[i]);
+            if (spanRs[i] > 1 || spanCs[i] > 1) {
+                tb.Merge(r, c, Math.Min(rows - 1, r + spanRs[i] - 1), Math.Min(cols - 1, c + spanCs[i] - 1));
+            }
+        }
+        return tb;
+    }
+
+    WipeoutEnt ReadWipeout(int k, int e1) {
+        P2 org = Pt(k, e1, 10);
+        P2 u = Pt(k, e1, 11);
+        P2 v = Pt(k, e1, 12);
+        if (u.X * u.X + u.Y * u.Y < 1e-12) { u = new P2(1.0, 0.0); }
+        if (v.X * v.X + v.Y * v.Y < 1e-12) { v = new P2(0.0, 1.0); }
+        bool showFrame = IntVal(k, e1, 280, 1) != 0;
+        List<P2> normPts = new List<P2>();
+        double vx = 0.0;
+        bool haveX = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            int c = Codes[j];
+            if (c == 14) { vx = DxfReader.ParseD(Vals[j]); haveX = true; }
+            else if (c == 24 && haveX) { normPts.Add(new P2(vx, DxfReader.ParseD(Vals[j]))); haveX = false; }
+        }
+        List<P2> pts = new List<P2>();
+        if (normPts.Count >= 3) {
+            for (int i = 0; i < normPts.Count; i = i + 1) {
+                double sx = normPts[i].X + 0.5;
+                double sy = 0.5 - normPts[i].Y;
+                pts.Add(new P2(org.X + sx * u.X + sy * v.X, org.Y + sx * u.Y + sy * v.Y));
+            }
+            if (pts.Count > 3 && pts[0].Same(pts[pts.Count - 1])) { pts.RemoveAt(pts.Count - 1); }
+        } else {
+            pts.Add(org.Copy());
+            pts.Add(new P2(org.X + u.X, org.Y + u.Y));
+            pts.Add(new P2(org.X + u.X + v.X, org.Y + u.Y + v.Y));
+            pts.Add(new P2(org.X + v.X, org.Y + v.Y));
+        }
+        return new WipeoutEnt(pts, showFrame);
+    }
+
+    ImageEnt ReadImage(int k, int e1) {
+        P2 org = Pt(k, e1, 10);
+        P2 u = Pt(k, e1, 11);
+        P2 v = Pt(k, e1, 12);
+        P2 sz = Pt(k, e1, 13);
+        int pw = sz.X > 0.5 ? (int)Math.Round(sz.X) : 100;
+        int ph = sz.Y > 0.5 ? (int)Math.Round(sz.Y) : 100;
+        double uLen = Math.Sqrt(u.X * u.X + u.Y * u.Y);
+        double vLen = Math.Sqrt(v.X * v.X + v.Y * v.Y);
+        double w = uLen > 1e-12 ? uLen * (double)pw : (double)pw;
+        double h = vLen > 1e-12 ? vLen * (double)ph : (double)ph;
+        double rot = uLen > 1e-12 ? Geo.Deg(Math.Atan2(u.Y, u.X)) : 0.0;
+        ImageEnt im = new ImageEnt(org, w, h, "");
+        im.Rot = rot;
+        im.PixelW = pw;
+        im.PixelH = ph;
+        im.ShowFrame = IntVal(k, e1, 280, 1) != 0;
+        im.Clipped = (IntVal(k, e1, 70, 3) & 4) != 0;
+        im.Fade = Math.Max(0, Math.Min(90, IntVal(k, e1, 283, 0)));
+        int clipType = IntVal(k, e1, 71, 1);
+        List<P2> rawClip = new List<P2>();
+        double cpx = 0.0;
+        bool haveCx = false;
+        for (int j = k + 1; j < e1; j = j + 1) {
+            if (Codes[j] == 14) { cpx = DxfReader.ParseD(Vals[j]); haveCx = true; }
+            else if (Codes[j] == 24 && haveCx) {
+                double cpy = DxfReader.ParseD(Vals[j]);
+                double uNorm = (cpx + 0.5) / (double)pw;
+                double vNorm = 1.0 - (cpy + 0.5) / (double)ph;
+                rawClip.Add(new P2(uNorm, vNorm));
+                haveCx = false;
+            }
+        }
+        if (clipType == 1 && rawClip.Count >= 2) {
+            double u0 = Math.Min(rawClip[0].X, rawClip[1].X);
+            double u1 = Math.Max(rawClip[0].X, rawClip[1].X);
+            double v0 = Math.Min(rawClip[0].Y, rawClip[1].Y);
+            double v1 = Math.Max(rawClip[0].Y, rawClip[1].Y);
+            bool isFull = Math.Abs(u0) < 1e-4 && Math.Abs(v0) < 1e-4 && Math.Abs(u1 - 1.0) < 1e-4 && Math.Abs(v1 - 1.0) < 1e-4;
+            if (im.Clipped || !isFull) {
+                im.ClipPts.Add(new P2(u0, v0));
+                im.ClipPts.Add(new P2(u1, v0));
+                im.ClipPts.Add(new P2(u1, v1));
+                im.ClipPts.Add(new P2(u0, v1));
+            }
+        } else if (clipType == 2 && rawClip.Count >= 3) {
+            if (rawClip.Count >= 4 && rawClip[0].DistTo(rawClip[rawClip.Count - 1]) < 1e-6) {
+                rawClip.RemoveAt(rawClip.Count - 1);
+            }
+            for (int ci = 0; ci < rawClip.Count; ci = ci + 1) { im.ClipPts.Add(rawClip[ci]); }
+        }
+        string refH = Val(k, e1, 340, "").Trim().ToUpper();
+        pendingImgs.Add(im);
+        pendingImgRefHandles.Add(refH);
+        return im;
+    }
+
+    static P2 DeBoor(int p, List<double> t, List<P2> c, List<double> w, double u) {
+        int n = c.Count;
+        int k = p;
+        while (k < n - 1 && u >= t[k + 1]) { k = k + 1; }
+        bool rational = w.Count == n;
+        double[] dx = new double[p + 1];
+        double[] dy = new double[p + 1];
+        double[] dw = new double[p + 1];
+        for (int j = 0; j <= p; j = j + 1) {
+            int idx = j + k - p;
+            if (idx < 0) { idx = 0; }
+            if (idx >= n) { idx = n - 1; }
+            double wt = rational ? w[idx] : 1.0;
+            dx[j] = c[idx].X * wt;
+            dy[j] = c[idx].Y * wt;
+            dw[j] = wt;
+        }
+        for (int r = 1; r <= p; r = r + 1) {
+            for (int j = p; j >= r; j = j - 1) {
+                int i = j + k - p;
+                double den = t[i + p - r + 1] - t[i];
+                double a = den == 0.0 ? 0.0 : (u - t[i]) / den;
+                dx[j] = (1.0 - a) * dx[j - 1] + a * dx[j];
+                dy[j] = (1.0 - a) * dy[j - 1] + a * dy[j];
+                dw[j] = (1.0 - a) * dw[j - 1] + a * dw[j];
+            }
+        }
+        if (dw[p] == 0.0) { return new P2(dx[p], dy[p]); }
+        return new P2(dx[p] / dw[p], dy[p] / dw[p]);
+    }
+
+    // HATCH（R2000+）：按顺序读取边界路径；图案名不在支持列表里时用 ANSI31 近似。
+    HatchEnt ReadHatch(int k, int e1) {
+        string pat = Val(k, e1, 2, "SOLID");
+        bool solid = IntVal(k, e1, 70, 0) == 1;
+        List<List<P2>> loops = new List<List<P2>>();
+        int j = k + 1;
+        // 定位到路径数 91
+        while (j < e1 && Codes[j] != 91) { j = j + 1; }
+        if (j >= e1) { Skip("HATCH"); return null; }
+        int paths = (int)DxfReader.ParseD(Vals[j]);
+        j = j + 1;
+        for (int pi = 0; pi < paths && j < e1; pi = pi + 1) {
+            while (j < e1 && Codes[j] != 92) { j = j + 1; }
+            if (j >= e1) { break; }
+            int flags = (int)DxfReader.ParseD(Vals[j]);
+            j = j + 1;
+            List<P2> loop = new List<P2>();
+            if ((flags & 2) != 0) {
+                // 多段线路径：72 有凸度，73 闭合，93 顶点数，然后 10/20(/42)
+                bool hasBulge = false;
+                int count = 0;
+                while (j < e1 && Codes[j] != 10 && Codes[j] != 97 && Codes[j] != 92 && Codes[j] != 75 && Codes[j] != 76 && Codes[j] != 98) {
+                    if (Codes[j] == 72) { hasBulge = Vals[j] != "0"; }
+                    if (Codes[j] == 93) { count = (int)DxfReader.ParseD(Vals[j]); }
+                    j = j + 1;
+                }
+                List<P2> pts = new List<P2>();
+                List<double> bs = new List<double>();
+                while (j < e1 && pts.Count < count && Codes[j] != 97 && Codes[j] != 92 && Codes[j] != 75 && Codes[j] != 76 && Codes[j] != 98) {
+                    if (Codes[j] == 10 && j + 1 < e1 && Codes[j + 1] == 20) {
+                        pts.Add(new P2(DxfReader.ParseD(Vals[j]), DxfReader.ParseD(Vals[j + 1])));
+                        bs.Add(0.0);
+                        j = j + 2;
+                        if (hasBulge && j < e1 && Codes[j] == 42) { bs[bs.Count - 1] = DxfReader.ParseD(Vals[j]); j = j + 1; }
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                if (pts.Count >= 2) {
+                    List<P2> l = HatchEnt.LoopOf(PolyEnt.WithBulges(pts, bs, true));
+                    if (l != null) { loop = l; }
+                }
+            } else {
+                // 边路径：93 边数；每条边 72 类型 1 直线 2 圆弧 3 椭圆弧 4 样条
+                int edges = 0;
+                while (j < e1 && Codes[j] != 93) { j = j + 1; }
+                if (j < e1) { edges = (int)DxfReader.ParseD(Vals[j]); j = j + 1; }
+                for (int ei = 0; ei < edges && j < e1; ei = ei + 1) {
+                    while (j < e1 && Codes[j] != 72) { j = j + 1; }
+                    if (j >= e1) { break; }
+                    int et = (int)DxfReader.ParseD(Vals[j]);
+                    j = j + 1;
+                    int stop = j;
+                    bool seenFit97 = false;
+                    while (stop < e1 && Codes[stop] != 72 && Codes[stop] != 92 && Codes[stop] != 75 && Codes[stop] != 76 && Codes[stop] != 98) {
+                        if (Codes[stop] == 97) {
+                            // R2010+ 样条边内部允许带 97（拟合点数）后接 11/21 拟合点与 12/13 切矢，不可误当作边界源对象数 97 截断
+                            if (et == 4 && !seenFit97 && stop + 1 < e1 && (Codes[stop + 1] == 11 || Codes[stop + 1] == 12 || Codes[stop + 1] == 13)) {
+                                seenFit97 = true;
+                                stop = stop + 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        stop = stop + 1;
+                    }
+                    if (et == 1) {
+                        loop.Add(new P2(Dbl(j - 1, stop, 10, 0.0), Dbl(j - 1, stop, 20, 0.0)));
+                        loop.Add(new P2(Dbl(j - 1, stop, 11, 0.0), Dbl(j - 1, stop, 21, 0.0)));
+                    } else if (et == 2) {
+                        P2 c = new P2(Dbl(j - 1, stop, 10, 0.0), Dbl(j - 1, stop, 20, 0.0));
+                        double r = Dbl(j - 1, stop, 40, 1.0);
+                        double a0 = Dbl(j - 1, stop, 50, 0.0);
+                        double a1 = Dbl(j - 1, stop, 51, 360.0);
+                        bool ccw = IntVal(j - 1, stop, 73, 1) == 1;
+                        double sweep = Geo.SweepCCW(a0, a1);
+                        int segs = (int)Math.Ceiling(sweep / 5.0);
+                        if (segs < 2) { segs = 2; }
+                        for (int q = 0; q <= segs; q = q + 1) {
+                            double ang = ccw ? a0 + sweep * (double)q / (double)segs : -a0 - sweep * (double)q / (double)segs;
+                            double rad = Geo.Rad(ang);
+                            loop.Add(new P2(c.X + r * Math.Cos(rad), c.Y + r * Math.Sin(rad)));
+                        }
+                    } else if (et == 3) {
+                        // DXF HATCH 椭圆边 50/51 为相对主轴的极角（度；73=0 顺时针时存 360-angle），需转为椭圆参数角 t = atan2(sin θ, ratio * cos θ)
+                        P2 c = new P2(Dbl(j - 1, stop, 10, 0.0), Dbl(j - 1, stop, 20, 0.0));
+                        double mx = Dbl(j - 1, stop, 11, 1.0);
+                        double my = Dbl(j - 1, stop, 21, 0.0);
+                        double r = Math.Sqrt(mx * mx + my * my);
+                        double ratio = Dbl(j - 1, stop, 40, 1.0);
+                        if (ratio <= 1e-12) { ratio = 1.0; }
+                        double rotE = Math.Atan2(my, mx);
+                        double cosR = Math.Cos(rotE);
+                        double sinR = Math.Sin(rotE);
+                        double a0 = Dbl(j - 1, stop, 50, 0.0);
+                        double a1 = Dbl(j - 1, stop, 51, 360.0);
+                        bool ccw = IntVal(j - 1, stop, 73, 1) == 1;
+                        double sweepDeg = Geo.SweepCCW(a0, a1);
+                        bool fullEll = sweepDeg >= 360.0 - 1e-6;
+                        double p0 = Geo.Rad(ccw ? a0 : -a0);
+                        double p1 = Geo.Rad(ccw ? a1 : -a1);
+                        double t0 = Math.Atan2(Math.Sin(p0), ratio * Math.Cos(p0));
+                        double t1 = Math.Atan2(Math.Sin(p1), ratio * Math.Cos(p1));
+                        double tSweep = 2.0 * Math.PI;
+                        if (!fullEll) {
+                            tSweep = ccw ? (t1 - t0) : (t0 - t1);
+                            while (tSweep <= 1e-9) { tSweep = tSweep + 2.0 * Math.PI; }
+                            while (tSweep > 2.0 * Math.PI + 1e-9) { tSweep = tSweep - 2.0 * Math.PI; }
+                        }
+                        int segs = (int)Math.Ceiling(Geo.Deg(tSweep) / 5.0);
+                        if (segs < 4) { segs = 4; }
+                        for (int q = 0; q <= segs; q = q + 1) {
+                            double t = ccw ? (t0 + tSweep * (double)q / (double)segs) : (t0 - tSweep * (double)q / (double)segs);
+                            double lx = r * Math.Cos(t);
+                            double ly = r * ratio * Math.Sin(t);
+                            loop.Add(new P2(c.X + lx * cosR - ly * sinR, c.Y + lx * sinR + ly * cosR));
+                        }
+                    } else if (et == 4) {
+                        int deg = IntVal(j - 1, stop, 94, 3);
+                        List<double> knots = new List<double>();
+                        List<double> weights = new List<double>();
+                        List<P2> ctrl = new List<P2>();
+                        List<P2> fit = new List<P2>();
+                        double cx = 0.0; bool haveCx = false;
+                        double fx = 0.0; bool haveFx = false;
+                        for (int q = j; q < stop; q = q + 1) {
+                            int gc = Codes[q];
+                            if (gc == 40) { knots.Add(DxfReader.ParseD(Vals[q])); }
+                            else if (gc == 42 || gc == 41) { weights.Add(DxfReader.ParseD(Vals[q])); }
+                            else if (gc == 10) { cx = DxfReader.ParseD(Vals[q]); haveCx = true; }
+                            else if (gc == 20 && haveCx) { ctrl.Add(new P2(cx, DxfReader.ParseD(Vals[q]))); haveCx = false; }
+                            else if (gc == 11) { fx = DxfReader.ParseD(Vals[q]); haveFx = true; }
+                            else if (gc == 21 && haveFx) { fit.Add(new P2(fx, DxfReader.ParseD(Vals[q]))); haveFx = false; }
+                        }
+                        if (ctrl.Count > deg && knots.Count == ctrl.Count + deg + 1) {
+                            int steps = Math.Max(16, ctrl.Count * 8);
+                            double u0 = knots[deg];
+                            double u1 = knots[knots.Count - deg - 1];
+                            for (int s = 0; s <= steps; s = s + 1) {
+                                double u = u0 + (u1 - u0) * (double)s / (double)steps;
+                                if (s == steps) { u = u1 - 1e-12 * Math.Max(1.0, Math.Abs(u1 - u0)); }
+                                loop.Add(DxfReader.DeBoor(deg, knots, ctrl, weights, u));
+                            }
+                        } else if (fit.Count >= 2 || ctrl.Count >= 2) {
+                            SplineEnt tmp = new SplineEnt(fit.Count >= 2 ? fit : ctrl, false);
+                            tmp.Degree = deg;
+                            List<P2> sp = tmp.SamplePoints(0.05);
+                            for (int s = 0; s < sp.Count; s = s + 1) { loop.Add(sp[s]); }
+                        }
+                    } else {
+                        for (int q = j; q + 1 < stop; q = q + 1) {
+                            if (Codes[q] == 10 && Codes[q + 1] == 20) { loop.Add(new P2(DxfReader.ParseD(Vals[q]), DxfReader.ParseD(Vals[q + 1]))); }
+                        }
+                    }
+                    j = stop;
+                }
+            }
+            // 去掉相邻重复点
+            for (int q = loop.Count - 1; q > 0; q = q - 1) {
+                if (loop[q].DistTo(loop[q - 1]) < 1e-9) { loop.RemoveAt(q); }
+            }
+            if (loop.Count > 1 && loop[0].DistTo(loop[loop.Count - 1]) < 1e-9) { loop.RemoveAt(loop.Count - 1); }
+            if (loop.Count >= 3) { loops.Add(loop); }
+        }
+        if (loops.Count == 0) { Skip("HATCH"); return null; }
+        if (HasExtrusion(k, e1)) {
+            double hnx = Dbl(k, e1, 210, 0.0);
+            double hny = Dbl(k, e1, 220, 0.0);
+            double hnz = Dbl(k, e1, 230, 1.0);
+            if (!(Math.Abs(hnx) < 1e-9 && Math.Abs(hny) < 1e-9 && hnz > 0.999999)) {
+                double helev = Dbl(k, e1, 30, 0.0);
+                for (int li = 0; li < loops.Count; li = li + 1) {
+                    List<P2> lp = loops[li];
+                    for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                        lp[pi] = OcsToWcsPt(lp[pi].X, lp[pi].Y, helev, hnx, hny, hnz);
+                    }
+                }
+            }
+        }
+        // 孤岛样式（75）、图案类型（76）、双向交叉（77）、图案角度与比例（52 / 41），以及可选内联图案定义线（78 / 53 / 43 / 44 / 45 / 46 / 79 / 49）
+        int hatchStyle = 0;
+        int patType = 1;
+        int dblFlag = 0;
+        double ang2 = 0.0;
+        double sc = 1.0;
+        int patDefIdx = -1;
+        int patDefCount = 0;
+        for (int q = j; q < e1; q = q + 1) {
+            int c = Codes[q];
+            if (c == 78 && patDefIdx < 0) {
+                patDefCount = (int)DxfReader.ParseD(Vals[q]);
+                patDefIdx = q + 1;
+                break;
+            }
+            if (c == 75) { hatchStyle = (int)DxfReader.ParseD(Vals[q]); }
+            if (c == 76) { patType = (int)DxfReader.ParseD(Vals[q]); }
+            if (c == 77) { dblFlag = (int)DxfReader.ParseD(Vals[q]); }
+            if (c == 52) { ang2 = DxfReader.ParseD(Vals[q]); }
+            if (c == 41) { sc = DxfReader.ParseD(Vals[q]); }
+        }
+        double useSc = sc > 1e-9 ? sc : 1.0;
+        List<HatchPatLine> inlineLines = null;
+        if (!solid && patDefIdx >= 0 && patDefCount > 0) {
+            inlineLines = new List<HatchPatLine>();
+            double gRad = Geo.Rad(-ang2);
+            double gc = Math.Cos(gRad);
+            double gs = Math.Sin(gRad);
+            int q = patDefIdx;
+            for (int li = 0; li < patDefCount && q < e1; li = li + 1) {
+                while (q < e1 && Codes[q] != 53 && Codes[q] != 47 && Codes[q] != 98 && Codes[q] != 450 && Codes[q] != 1001) { q = q + 1; }
+                if (q >= e1 || Codes[q] != 53) { break; }
+                double a53 = DxfReader.ParseD(Vals[q]);
+                q = q + 1;
+                double bx = 0.0; double by = 0.0;
+                double ox = 0.0; double oy = 0.0;
+                List<double> dashes = new List<double>();
+                while (q < e1 && Codes[q] != 53 && Codes[q] != 47 && Codes[q] != 98 && Codes[q] != 450 && Codes[q] != 1001) {
+                    int gc2 = Codes[q];
+                    if (gc2 == 43) { bx = DxfReader.ParseD(Vals[q]); }
+                    else if (gc2 == 44) { by = DxfReader.ParseD(Vals[q]); }
+                    else if (gc2 == 45) { ox = DxfReader.ParseD(Vals[q]); }
+                    else if (gc2 == 46) { oy = DxfReader.ParseD(Vals[q]); }
+                    else if (gc2 == 49) { dashes.Add(DxfReader.ParseD(Vals[q]) / useSc); }
+                    q = q + 1;
+                }
+                // DXF 内联定义线已含全局旋转 ang2 与全局比例 useSc，反变换回 .pat 局部参数供 HatchEnt 扫描引擎统一渲染
+                double patAng = a53 - ang2;
+                double patOx = (bx * gc - by * gs) / useSc;
+                double patOy = (bx * gs + by * gc) / useSc;
+                double aRad = Geo.Rad(a53);
+                double ca = Math.Cos(aRad);
+                double sa = Math.Sin(aRad);
+                double patDx = (ox * ca + oy * sa) / useSc;
+                double patDy = (-ox * sa + oy * ca) / useSc;
+                if (Math.Abs(patDy) > 1e-9) {
+                    HatchPatLine pl = new HatchPatLine(patAng, patOx, patOy, patDx, patDy);
+                    for (int di = 0; di < dashes.Count; di = di + 1) { pl.Dashes.Add(dashes[di]); }
+                    inlineLines.Add(pl);
+                }
+            }
+            if (inlineLines.Count == 0) { inlineLines = null; }
+        }
+        if (!solid && inlineLines == null && patType == 0) {
+            // 用户定义填充（76=0 且无 78 内联线）：0° 平行线间距为 41（局部 DeltaY=1.0），77=1 时叠加 90° 交叉线
+            inlineLines = new List<HatchPatLine>();
+            inlineLines.Add(new HatchPatLine(0.0, 0.0, 0.0, 0.0, 1.0));
+            if (dblFlag != 0) {
+                inlineLines.Add(new HatchPatLine(90.0, 0.0, 0.0, 0.0, 1.0));
+            }
+        }
+        string patTrim = pat.Trim();
+        string our = solid ? "SOLID" : (inlineLines != null ? (patTrim != "" ? patTrim.ToUpper() : "_USER") : HatchEnt.CanonicalPattern(pat));
+        if (our == "") { our = "ANSI31"; }
+        HatchEnt he = new HatchEnt(loops, our, useSc, ang2);
+        he.HatchStyle = hatchStyle >= 0 && hatchStyle <= 2 ? hatchStyle : 0;
+        if (inlineLines != null) {
+            he.Pattern = our;
+            he.CustomLines = inlineLines;
+        } else if (!solid && dblFlag != 0) {
+            List<HatchPatLine> baseLines = he.ResolvedPatLines();
+            if (baseLines.Count > 0) {
+                List<HatchPatLine> dblLines = new List<HatchPatLine>();
+                for (int bi = 0; bi < baseLines.Count; bi = bi + 1) {
+                    dblLines.Add(baseLines[bi].Copy());
+                }
+                for (int bi = 0; bi < baseLines.Count; bi = bi + 1) {
+                    HatchPatLine src = baseLines[bi];
+                    HatchPatLine rot = new HatchPatLine(Geo.NormDeg(src.Angle + 90.0), -src.OriginY, src.OriginX, src.DeltaX, src.DeltaY);
+                    for (int di = 0; di < src.Dashes.Count; di = di + 1) { rot.Dashes.Add(src.Dashes[di]); }
+                    dblLines.Add(rot);
+                }
+                he.CustomLines = dblLines;
+            }
+        }
+        return he;
+    }
+}

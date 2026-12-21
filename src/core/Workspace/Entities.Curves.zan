@@ -1,0 +1,1349 @@
+using System;
+using Zan.Json;
+
+// 捕捉点种类。
+// 样条曲线：支持拟合点（Catmull-Rom 平滑插值）及 DXF 导入的精确 NURBS（de Boor 求值）。
+public class SplineEnt : Entity {
+    public List<P2> Pts;
+    public bool Closed;
+    public int Degree = 3;
+    public List<double> Knots;
+    public List<double> Weights;
+
+    public SplineEnt(List<P2> pts, bool closed) {
+        Pts = new List<P2>();
+        if (pts != null) {
+            for (int i = 0; i < pts.Count; i = i + 1) { Pts.Add(pts[i].Copy()); }
+        }
+        Closed = closed;
+        Knots = new List<double>();
+        Weights = new List<double>();
+        Layer = "0";
+        Color = 0;
+    }
+
+    public static P2 EvalDeBoor(int p, List<double> t, List<P2> c, List<double> w, double u) {
+        int n = c.Count;
+        int k = p;
+        while (k < n - 1 && u >= t[k + 1]) { k = k + 1; }
+        bool rational = w != null && w.Count == n;
+        double[] dx = new double[p + 1];
+        double[] dy = new double[p + 1];
+        double[] dw = new double[p + 1];
+        for (int j = 0; j <= p; j = j + 1) {
+            int idx = j + k - p;
+            if (idx < 0) { idx = 0; }
+            if (idx >= n) { idx = n - 1; }
+            double wt = rational ? w[idx] : 1.0;
+            dx[j] = c[idx].X * wt;
+            dy[j] = c[idx].Y * wt;
+            dw[j] = wt;
+        }
+        for (int r = 1; r <= p; r = r + 1) {
+            for (int j = p; j >= r; j = j - 1) {
+                int i = j + k - p;
+                double den = t[i + p - r + 1] - t[i];
+                double a = den == 0.0 ? 0.0 : (u - t[i]) / den;
+                dx[j] = (1.0 - a) * dx[j - 1] + a * dx[j];
+                dy[j] = (1.0 - a) * dy[j - 1] + a * dy[j];
+                dw[j] = (1.0 - a) * dw[j - 1] + a * dw[j];
+            }
+        }
+        if (dw[p] == 0.0) { return new P2(dx[p], dy[p]); }
+        return new P2(dx[p] / dw[p], dy[p] / dw[p]);
+    }
+
+    public List<P2> SamplePoints(double tol) {
+        List<P2> outp = new List<P2>();
+        int n = Pts.Count;
+        if (n < 2) {
+            for (int i = 0; i < n; i = i + 1) { outp.Add(Pts[i].Copy()); }
+            return outp;
+        }
+        if (Knots != null && Knots.Count == n + Degree + 1 && n > Degree) {
+            double u0 = Knots[Degree];
+            double u1 = Knots[n];
+            int samples = n * 16;
+            if (samples < 32) { samples = 32; }
+            if (samples > 2000) { samples = 2000; }
+            for (int i = 0; i <= samples; i = i + 1) {
+                double u = u0 + (u1 - u0) * (double)i / (double)samples;
+                outp.Add(SplineEnt.EvalDeBoor(Degree, Knots, Pts, Weights, u));
+            }
+            return outp;
+        }
+        if (n == 2) {
+            outp.Add(Pts[0].Copy());
+            outp.Add(Pts[1].Copy());
+            return outp;
+        }
+        int segs = Closed ? n : n - 1;
+        int steps = 16;
+        for (int i = 0; i < segs; i = i + 1) {
+            P2 p1 = Pts[i];
+            P2 p2 = Pts[(i + 1) % n];
+            P2 p0 = Closed ? Pts[(i - 1 + n) % n] : (i > 0 ? Pts[i - 1] : new P2(2.0 * p1.X - p2.X, 2.0 * p1.Y - p2.Y));
+            P2 p3 = Closed ? Pts[(i + 2) % n] : (i + 2 < n ? Pts[i + 2] : new P2(2.0 * p2.X - p1.X, 2.0 * p2.Y - p1.Y));
+            int startS = i == 0 ? 0 : 1;
+            for (int s = startS; s <= steps; s = s + 1) {
+                double t = (double)s / (double)steps;
+                double t2 = t * t;
+                double t3 = t2 * t;
+                double x = 0.5 * ((2.0 * p1.X) + (-p0.X + p2.X) * t + (2.0 * p0.X - 5.0 * p1.X + 4.0 * p2.X - p3.X) * t2 + (-p0.X + 3.0 * p1.X - 3.0 * p2.X + p3.X) * t3);
+                double y = 0.5 * ((2.0 * p1.Y) + (-p0.Y + p2.Y) * t + (2.0 * p0.Y - 5.0 * p1.Y + 4.0 * p2.Y - p3.Y) * t2 + (-p0.Y + 3.0 * p1.Y - 3.0 * p2.Y + p3.Y) * t3);
+                outp.Add(new P2(x, y));
+            }
+        }
+        return outp;
+    }
+
+    public bool IsNurbs() {
+        return Knots != null && Knots.Count == Pts.Count + Degree + 1 && Pts.Count > Degree && Degree >= 1;
+    }
+
+    // 把拟合点样条转换为精确钳位 B-Spline（按弦长参数化 + 三次/降次 B-Spline 全局插值方程，保证精确穿过原拟合点）。
+    public bool ConvertFitToCV() {
+        int n = Pts.Count;
+        if (n < 2) { return false; }
+        if (IsNurbs()) { return true; }
+        int p = n >= 4 ? 3 : (n - 1);
+        double[] u = new double[n];
+        u[0] = 0.0;
+        double total = 0.0;
+        for (int i = 1; i < n; i = i + 1) {
+            total = total + Math.Max(1e-6, Pts[i].DistTo(Pts[i - 1]));
+            u[i] = total;
+        }
+        for (int i = 0; i < n; i = i + 1) { u[i] = total > 1e-12 ? (u[i] / total) : ((double)i / (double)(n - 1)); }
+        u[n - 1] = 1.0;
+
+        int m = n + p + 1;
+        List<double> knots = new List<double>();
+        for (int i = 0; i < m; i = i + 1) { knots.Add(0.0); }
+        for (int i = 0; i <= p; i = i + 1) { knots[i] = 0.0; }
+        for (int i = n; i < m; i = i + 1) { knots[i] = 1.0; }
+        for (int j = 1; j <= n - p - 1; j = j + 1) {
+            double sum = 0.0;
+            for (int i = j; i <= j + p - 1; i = i + 1) { sum = sum + u[i]; }
+            knots[j + p] = sum / (double)p;
+        }
+
+        // 组装 N_{j,p}(u_i) * P_j = Q_i 并高斯主元消去求精确控制顶点
+        double[] A = new double[n * n];
+        double[] bx = new double[n];
+        double[] by = new double[n];
+        for (int i = 0; i < n; i = i + 1) {
+            bx[i] = Pts[i].X;
+            by[i] = Pts[i].Y;
+            double[] basis = EvalBasisRow(p, knots, n, u[i]);
+            for (int j = 0; j < n; j = j + 1) { A[i * n + j] = basis[j]; }
+        }
+        double[] cx = new double[n];
+        double[] cy = new double[n];
+        if (!SolveLinearPair(A, bx, by, n, cx, cy)) { return false; }
+        Degree = p;
+        Knots = knots;
+        Weights = new List<double>();
+        for (int i = 0; i < n; i = i + 1) {
+            Pts[i] = new P2(cx[i], cy[i]);
+            Weights.Add(1.0);
+        }
+        GeometryChanged();
+        return true;
+    }
+
+    static double[] EvalBasisRow(int p, List<double> t, int n, double u) {
+        double[] N = new double[n];
+        if (u <= t[p]) { N[0] = 1.0; return N; }
+        if (u >= t[n]) { N[n - 1] = 1.0; return N; }
+        int span = p;
+        while (span < n - 1 && u >= t[span + 1]) { span = span + 1; }
+        double[] left = new double[p + 1];
+        double[] right = new double[p + 1];
+        double[] nv = new double[p + 1];
+        nv[0] = 1.0;
+        for (int j = 1; j <= p; j = j + 1) {
+            left[j] = u - t[span + 1 - j];
+            right[j] = t[span + j] - u;
+            double saved = 0.0;
+            for (int r = 0; r < j; r = r + 1) {
+                double den = right[r + 1] + left[j - r];
+                double temp = Math.Abs(den) > 1e-15 ? (nv[r] / den) : 0.0;
+                nv[r] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            nv[j] = saved;
+        }
+        for (int j = 0; j <= p; j = j + 1) {
+            int idx = span - p + j;
+            if (idx >= 0 && idx < n) { N[idx] = nv[j]; }
+        }
+        return N;
+    }
+
+    static bool SolveLinearPair(double[] A, double[] bx, double[] by, int n, double[] outX, double[] outY) {
+        for (int col = 0; col < n; col = col + 1) {
+            int piv = col;
+            double best = Math.Abs(A[col * n + col]);
+            for (int row = col + 1; row < n; row = row + 1) {
+                double v = Math.Abs(A[row * n + col]);
+                if (v > best) { best = v; piv = row; }
+            }
+            if (best < 1e-14) { return false; }
+            if (piv != col) {
+                for (int k = col; k < n; k = k + 1) {
+                    double tmp = A[col * n + k]; A[col * n + k] = A[piv * n + k]; A[piv * n + k] = tmp;
+                }
+                double tx = bx[col]; bx[col] = bx[piv]; bx[piv] = tx;
+                double ty = by[col]; by[col] = by[piv]; by[piv] = ty;
+            }
+            double diag = A[col * n + col];
+            for (int row = col + 1; row < n; row = row + 1) {
+                double f = A[row * n + col] / diag;
+                if (Math.Abs(f) < 1e-18) { continue; }
+                for (int k = col; k < n; k = k + 1) { A[row * n + k] = A[row * n + k] - f * A[col * n + k]; }
+                bx[row] = bx[row] - f * bx[col];
+                by[row] = by[row] - f * by[col];
+            }
+        }
+        for (int i = n - 1; i >= 0; i = i - 1) {
+            double sx = bx[i]; double sy = by[i];
+            for (int k = i + 1; k < n; k = k + 1) {
+                sx = sx - A[i * n + k] * outX[k];
+                sy = sy - A[i * n + k] * outY[k];
+            }
+            outX[i] = sx / A[i * n + i];
+            outY[i] = sy / A[i * n + i];
+        }
+        return true;
+    }
+
+    // Boehm 精确节点插入（齐次坐标下保持 NURBS 曲线几何 100% 不变）。
+    public bool InsertKnot(double u) {
+        if (!IsNurbs() && !ConvertFitToCV()) { return false; }
+        int p = Degree;
+        int n = Pts.Count;
+        double uMin = Knots[p];
+        double uMax = Knots[n];
+        if (u <= uMin + 1e-12 || u >= uMax - 1e-12) { return false; }
+        int k = p;
+        while (k < n - 1 && u >= Knots[k + 1]) { k = k + 1; }
+        bool rational = Weights != null && Weights.Count == n;
+        List<P2> newPts = new List<P2>();
+        List<double> newW = new List<double>();
+        for (int i = 0; i <= n; i = i + 1) {
+            if (i <= k - p) {
+                newPts.Add(Pts[i].Copy());
+                newW.Add(rational ? Weights[i] : 1.0);
+            } else if (i > k) {
+                newPts.Add(Pts[i - 1].Copy());
+                newW.Add(rational ? Weights[i - 1] : 1.0);
+            } else {
+                double den = Knots[i + p] - Knots[i];
+                double a = Math.Abs(den) > 1e-15 ? ((u - Knots[i]) / den) : 0.0;
+                double w0 = rational ? Weights[i - 1] : 1.0;
+                double w1 = rational ? Weights[i] : 1.0;
+                double nw = (1.0 - a) * w0 + a * w1;
+                double hx = (1.0 - a) * (Pts[i - 1].X * w0) + a * (Pts[i].X * w1);
+                double hy = (1.0 - a) * (Pts[i - 1].Y * w0) + a * (Pts[i].Y * w1);
+                newPts.Add(Math.Abs(nw) > 1e-15 ? new P2(hx / nw, hy / nw) : new P2(hx, hy));
+                newW.Add(nw);
+            }
+        }
+        List<double> newKnots = new List<double>();
+        for (int i = 0; i <= k; i = i + 1) { newKnots.Add(Knots[i]); }
+        newKnots.Add(u);
+        for (int i = k + 1; i < Knots.Count; i = i + 1) { newKnots.Add(Knots[i]); }
+        Pts = newPts;
+        Weights = newW;
+        Knots = newKnots;
+        GeometryChanged();
+        return true;
+    }
+
+    // 修改指定控制点的有理权重（自动转为 NURBS 表示）。
+    public bool SetControlWeight(int idx, double weight) {
+        if (weight <= 1e-6) { return false; }
+        if (!IsNurbs() && !ConvertFitToCV()) { return false; }
+        if (idx < 0 || idx >= Pts.Count) { return false; }
+        if (Weights == null || Weights.Count != Pts.Count) {
+            Weights = new List<double>();
+            for (int i = 0; i < Pts.Count; i = i + 1) { Weights.Add(1.0); }
+        }
+        Weights[idx] = weight;
+        GeometryChanged();
+        return true;
+    }
+
+    // 精确升阶（p -> p+1）：先经 Boehm 节点插入分解为分段 Bezier，逐段齐次升阶后重组，几何严格守恒。
+    public bool ElevateDegree() {
+        if (!IsNurbs() && !ConvertFitToCV()) { return false; }
+        if (Degree >= 7) { return false; }
+        int p = Degree;
+        double uMin = Knots[p];
+        double uMax = Knots[Pts.Count];
+        List<double> interior = new List<double>();
+        for (int i = p + 1; i < Pts.Count; i = i + 1) {
+            double kv = Knots[i];
+            if (kv <= uMin + 1e-12 || kv >= uMax - 1e-12) { continue; }
+            if (interior.Count == 0 || Math.Abs(kv - interior[interior.Count - 1]) > 1e-12) {
+                interior.Add(kv);
+            }
+        }
+        for (int ii = 0; ii < interior.Count; ii = ii + 1) {
+            double kv = interior[ii];
+            int mult = 0;
+            for (int k = 0; k < Knots.Count; k = k + 1) {
+                if (Math.Abs(Knots[k] - kv) <= 1e-12) { mult = mult + 1; }
+            }
+            while (mult < p) {
+                if (!InsertKnot(kv)) { break; }
+                mult = mult + 1;
+            }
+        }
+        int spans = interior.Count + 1;
+        if (Pts.Count != spans * p + 1) { return false; }
+        bool rational = Weights != null && Weights.Count == Pts.Count;
+        List<P2> outPts = new List<P2>();
+        List<double> outW = new List<double>();
+        for (int s = 0; s < spans; s = s + 1) {
+            int baseIdx = s * p;
+            int startI = s == 0 ? 0 : 1;
+            for (int i = startI; i <= p + 1; i = i + 1) {
+                if (i == 0) {
+                    outPts.Add(Pts[baseIdx].Copy());
+                    outW.Add(rational ? Weights[baseIdx] : 1.0);
+                } else if (i == p + 1) {
+                    outPts.Add(Pts[baseIdx + p].Copy());
+                    outW.Add(rational ? Weights[baseIdx + p] : 1.0);
+                } else {
+                    double a = (double)i / (double)(p + 1);
+                    double w0 = rational ? Weights[baseIdx + i - 1] : 1.0;
+                    double w1 = rational ? Weights[baseIdx + i] : 1.0;
+                    double nw = a * w0 + (1.0 - a) * w1;
+                    double hx = a * (Pts[baseIdx + i - 1].X * w0) + (1.0 - a) * (Pts[baseIdx + i].X * w1);
+                    double hy = a * (Pts[baseIdx + i - 1].Y * w0) + (1.0 - a) * (Pts[baseIdx + i].Y * w1);
+                    outPts.Add(Math.Abs(nw) > 1e-15 ? new P2(hx / nw, hy / nw) : new P2(hx, hy));
+                    outW.Add(nw);
+                }
+            }
+        }
+        int newP = p + 1;
+        List<double> outKnots = new List<double>();
+        for (int i = 0; i <= newP; i = i + 1) { outKnots.Add(uMin); }
+        for (int ii = 0; ii < interior.Count; ii = ii + 1) {
+            for (int m = 0; m < newP; m = m + 1) { outKnots.Add(interior[ii]); }
+        }
+        for (int i = 0; i <= newP; i = i + 1) { outKnots.Add(uMax); }
+        Degree = newP;
+        Pts = outPts;
+        Weights = outW;
+        Knots = outKnots;
+        GeometryChanged();
+        return true;
+    }
+
+    public void Reverse() {
+        int lo = 0; int hi = Pts.Count - 1;
+        while (lo < hi) { P2 tmp = Pts[lo]; Pts[lo] = Pts[hi]; Pts[hi] = tmp; lo = lo + 1; hi = hi - 1; }
+        if (Weights != null && Weights.Count == Pts.Count) {
+            lo = 0; hi = Weights.Count - 1;
+            while (lo < hi) { double tw = Weights[lo]; Weights[lo] = Weights[hi]; Weights[hi] = tw; lo = lo + 1; hi = hi - 1; }
+        }
+        if (IsNurbs()) {
+            double uMin = Knots[0];
+            double uMax = Knots[Knots.Count - 1];
+            List<double> rk = new List<double>();
+            for (int i = Knots.Count - 1; i >= 0; i = i - 1) { rk.Add(uMax + uMin - Knots[i]); }
+            Knots = rk;
+        }
+        GeometryChanged();
+    }
+
+    public double ApproxLength() {
+        List<P2> pts = SamplePoints(0.0);
+        double s = 0.0;
+        for (int i = 0; i + 1 < pts.Count; i = i + 1) { s = s + pts[i].DistTo(pts[i + 1]); }
+        return s;
+    }
+
+    public double Area() {
+        if (!Closed || Pts.Count < 3) { return 0.0; }
+        List<P2> pts = SamplePoints(1e-3);
+        int n = pts.Count;
+        if (n >= 2 && pts[0].DistTo(pts[n - 1]) < 1e-9) { n = n - 1; }
+        if (n < 3) { return 0.0; }
+        double sum = 0.0;
+        for (int i = 0; i < n; i = i + 1) {
+            int j = (i + 1) % n;
+            sum = sum + pts[i].X * pts[j].Y - pts[j].X * pts[i].Y;
+        }
+        return Math.Abs(sum) * 0.5;
+    }
+
+    public override string Kind() { return "spline"; }
+    public override Entity Clone() {
+        SplineEnt e = new SplineEnt(Pts, Closed);
+        e.Degree = Degree;
+        for (int i = 0; i < Knots.Count; i = i + 1) { e.Knots.Add(Knots[i]); }
+        for (int i = 0; i < Weights.Count; i = i + 1) { e.Weights.Add(Weights[i]); }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        for (int i = 0; i < Pts.Count; i = i + 1) { Pts[i] = t.Apply(Pts[i]); }
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        List<P2> pts = SamplePoints(tol);
+        if (pts.Count >= 2) { outp.Add(pts); }
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        for (int i = 0; i < Pts.Count; i = i + 1) {
+            outp.Add(new SnapPoint(Pts[i], SnapKind.End));
+        }
+        List<P2> sp = SamplePoints(0.0);
+        if (sp.Count >= 3) { outp.Add(new SnapPoint(sp[sp.Count / 2], SnapKind.Mid)); }
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Pts.Count; i = i + 1) { arr.Append(Entity.PointJson(Pts[i])); }
+        o.Put("pts", arr);
+        o.PutBool("closed", Closed);
+        if (Degree != 3) { o.PutInt("deg", Degree); }
+        if (Knots.Count > 0) {
+            JsonValue ka = JsonValue.NewArray();
+            for (int i = 0; i < Knots.Count; i = i + 1) { ka.AppendDouble(Knots[i]); }
+            o.Put("knots", ka);
+        }
+        if (Weights.Count > 0) {
+            JsonValue wa = JsonValue.NewArray();
+            for (int i = 0; i < Weights.Count; i = i + 1) { wa.AppendDouble(Weights[i]); }
+            o.Put("weights", wa);
+        }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Points|" + Convert.ToString(Pts.Count));
+        outp.Add("Closed|" + (Closed ? "Yes" : "No"));
+        outp.Add("Length|" + Geo.Fmt(ApproxLength()));
+    }
+}
+
+// 引线 / 多重引线标注（LEADER / MLEADER）：
+// Pts[0] 为主分支箭头尖端，Pts[last] 为引出连接点；
+// 支持 ExtraBranches 多分支箭头、水平引出基线 LandingGap、4 种箭头样式、以及圆形/矩形/胶囊/六边形气泡框。
+public class LeaderEnt : Entity {
+    public const int CalloutNone = 0;
+    public const int CalloutCircle = 1;
+    public const int CalloutBox = 2;
+    public const int CalloutSlot = 3;
+    public const int CalloutHex = 4;
+
+    public List<P2> Pts;
+    public List<List<P2>> ExtraBranches;
+    public string Text;
+    public double H;
+    public double ArrowSize;
+    public string StyleName = "Standard";
+    public bool HasArrow = true;     // DXF LEADER 71：1=绘制箭头，0=无箭头
+    public int ArrowStyle = 0;       // 0=Closed, 1=Open, 2=Tick, 3=Dot (同 DimStyle)
+    public double LandingGap = 0.0;  // 0=传统引线；>0=MLEADER 水平引出基线长度
+    public int LandingDir = 0;       // 0=自动由末段推导, 1=向右(+X), -1=向左(-X)（对应 DXF MLEADER LEADER{ 11/21）
+    public int CalloutType = 0;      // 0=无框, 1=圆形气泡, 2=矩形框, 3=胶囊框, 4=六边形框
+
+    public LeaderEnt(List<P2> pts, string text, double h, double arrow) {
+        Pts = new List<P2>();
+        if (pts != null) {
+            for (int i = 0; i < pts.Count; i = i + 1) { Pts.Add(pts[i].Copy()); }
+        }
+        ExtraBranches = new List<List<P2>>();
+        Text = text == null ? "" : text;
+        H = h > 1e-6 ? h : 3.5;
+        ArrowSize = arrow > 1e-6 ? arrow : 2.5;
+        Layer = "0";
+        Color = 0;
+    }
+
+    public bool IsMLeader() {
+        return ExtraBranches.Count > 0 || LandingGap > 1e-6 || CalloutType != LeaderEnt.CalloutNone || ArrowStyle != 0;
+    }
+
+    public static string CalloutName(int c) {
+        if (c == LeaderEnt.CalloutCircle) { return "Circle"; }
+        if (c == LeaderEnt.CalloutBox) { return "Box"; }
+        if (c == LeaderEnt.CalloutSlot) { return "Slot"; }
+        if (c == LeaderEnt.CalloutHex) { return "Hex"; }
+        return "None";
+    }
+
+    public static int ParseCallout(string s, int fallback) {
+        if (s == null) { return fallback; }
+        string k = s.Trim().ToLower();
+        if (k == "none" || k == "text" || k == "plain" || k == "0") { return LeaderEnt.CalloutNone; }
+        if (k == "circle" || k == "balloon" || k == "bubble" || k == "1") { return LeaderEnt.CalloutCircle; }
+        if (k == "box" || k == "rect" || k == "rectangle" || k == "2") { return LeaderEnt.CalloutBox; }
+        if (k == "slot" || k == "capsule" || k == "pill" || k == "3") { return LeaderEnt.CalloutSlot; }
+        if (k == "hex" || k == "hexagon" || k == "4") { return LeaderEnt.CalloutHex; }
+        return fallback;
+    }
+
+    public void AddBranch(P2 tip) {
+        if (tip == null) { return; }
+        List<P2> br = new List<P2>();
+        br.Add(tip.Copy());
+        ExtraBranches.Add(br);
+        GeometryChanged();
+    }
+
+    public void AddBranchPts(List<P2> bpts) {
+        if (bpts == null || bpts.Count == 0) { return; }
+        List<P2> br = new List<P2>();
+        for (int i = 0; i < bpts.Count; i = i + 1) { br.Add(bpts[i].Copy()); }
+        ExtraBranches.Add(br);
+        GeometryChanged();
+    }
+
+    public bool LandingRight() {
+        if (LandingDir != 0) { return LandingDir > 0; }
+        int n = Pts.Count;
+        if (n < 2) { return true; }
+        return Pts[n - 1].X >= Pts[n - 2].X;
+    }
+
+    public P2 LandingStart() {
+        int n = Pts.Count;
+        if (n == 0) { return new P2(0.0, 0.0); }
+        return Pts[n - 1].Copy();
+    }
+
+    public P2 LandingEnd() {
+        P2 ls = LandingStart();
+        if (LandingGap <= 1e-6) { return ls; }
+        double dir = LandingRight() ? 1.0 : -1.0;
+        return new P2(ls.X + dir * LandingGap, ls.Y);
+    }
+
+    static double EstimateLineWidth(string line, double h) {
+        if (line == null || line.Length == 0) { return 0.0; }
+        double w = 0.0;
+        for (int i = 0; i < line.Length; i = i + 1) {
+            int ch = (int)line[i];
+            w = w + (ch > 127 ? h * 1.25 : h * 0.78);
+        }
+        return w;
+    }
+
+    public List<string> SplitLines() {
+        List<string> outp = new List<string>();
+        if (Text == null || Text == "") { return outp; }
+        string norm = Text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\\P", "\n");
+        List<string> parts = norm.Split('\n');
+        for (int i = 0; i < parts.Count; i = i + 1) { outp.Add(parts[i]); }
+        return outp;
+    }
+
+    void MeasureText(out double maxW, out double totalH, out List<string> lines) {
+        lines = SplitLines();
+        maxW = 0.0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            double lw = LeaderEnt.EstimateLineWidth(lines[i], H);
+            if (lw > maxW) { maxW = lw; }
+        }
+        if (lines.Count == 0) { totalH = H; }
+        else { totalH = lines.Count * H * 1.35 - H * 0.35; }
+    }
+
+    public P2 CalloutCenter(out double halfW, out double halfH) {
+        double maxW = 0.0;
+        double totalH = H;
+        List<string> lines = null;
+        MeasureText(out maxW, out totalH, out lines);
+        P2 le = LandingEnd();
+        double dir = LandingRight() ? 1.0 : -1.0;
+        if (CalloutType == LeaderEnt.CalloutCircle) {
+            double r = Math.Max(H * 1.15, Math.Sqrt(maxW * maxW + totalH * totalH) * 0.54 + H * 0.42);
+            halfW = r; halfH = r;
+            return new P2(le.X + dir * r, le.Y);
+        }
+        if (CalloutType == LeaderEnt.CalloutBox) {
+            halfW = Math.Max(H * 1.0, maxW * 0.5 + H * 0.55);
+            halfH = Math.Max(H * 0.92, totalH * 0.5 + H * 0.45);
+            return new P2(le.X + dir * halfW, le.Y);
+        }
+        if (CalloutType == LeaderEnt.CalloutSlot) {
+            halfH = Math.Max(H * 0.92, totalH * 0.5 + H * 0.42);
+            double hs = Math.Max(H * 0.4, maxW * 0.5 - halfH * 0.2 + H * 0.38);
+            halfW = hs + halfH;
+            return new P2(le.X + dir * halfW, le.Y);
+        }
+        if (CalloutType == LeaderEnt.CalloutHex) {
+            double r = Math.Max(H * 1.25, Math.Max(maxW * 0.62 + H * 0.45, totalH * 0.68 + H * 0.42));
+            halfW = r; halfH = r * 0.8660254;
+            return new P2(le.X + dir * r, le.Y);
+        }
+        halfW = maxW * 0.5;
+        halfH = totalH * 0.5;
+        return le;
+    }
+
+    public List<TextEnt> LabelTexts() {
+        List<TextEnt> outp = new List<TextEnt>();
+        if (Text == null || Text == "") { return outp; }
+        double maxW = 0.0;
+        double totalH = H;
+        List<string> lines = null;
+        MeasureText(out maxW, out totalH, out lines);
+        if (lines.Count == 0) { return outp; }
+        double lineStep = H * 1.35;
+        if (CalloutType != LeaderEnt.CalloutNone) {
+            double hw = 0.0; double hh = 0.0;
+            P2 cc = CalloutCenter(out hw, out hh);
+            double topY = cc.Y + (lines.Count - 1) * lineStep * 0.5 - H * 0.45;
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                double lw = LeaderEnt.EstimateLineWidth(lines[i], H);
+                P2 org = new P2(cc.X - lw * 0.5, topY - i * lineStep);
+                TextEnt te = new TextEnt(org, H, lines[i]);
+                te.StyleName = StyleName;
+                CopyStyleTo(te);
+                outp.Add(te);
+            }
+            return outp;
+        }
+        P2 le = LandingEnd();
+        double gap = H * 0.38;
+        bool right = LandingRight();
+        double topBaseY = le.Y + (lines.Count - 1) * lineStep * 0.5 - H * 0.35;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            double lw = LeaderEnt.EstimateLineWidth(lines[i], H);
+            double ox = right ? (le.X + gap) : (le.X - gap - lw);
+            TextEnt te = new TextEnt(new P2(ox, topBaseY - i * lineStep), H, lines[i]);
+            te.StyleName = StyleName;
+            CopyStyleTo(te);
+            outp.Add(te);
+        }
+        return outp;
+    }
+
+    public P2 TextOrigin() {
+        List<TextEnt> lts = LabelTexts();
+        if (lts.Count > 0) { return lts[0].P.Copy(); }
+        P2 end = LandingEnd();
+        double gap = H * 0.4;
+        if (LandingRight()) { return new P2(end.X + gap, end.Y - H * 0.35); }
+        double w = LeaderEnt.EstimateLineWidth(Text, H);
+        return new P2(end.X - gap - w, end.Y - H * 0.35);
+    }
+
+    public TextEnt LabelText() {
+        List<TextEnt> lts = LabelTexts();
+        if (lts.Count > 0) { return lts[0]; }
+        TextEnt te = new TextEnt(TextOrigin(), H, Text);
+        te.StyleName = StyleName;
+        CopyStyleTo(te);
+        return te;
+    }
+
+    public override string Kind() { return "leader"; }
+    public override Entity Clone() {
+        LeaderEnt e = new LeaderEnt(Pts, Text, H, ArrowSize);
+        e.StyleName = StyleName;
+        e.HasArrow = HasArrow;
+        e.ArrowStyle = ArrowStyle;
+        e.LandingGap = LandingGap;
+        e.LandingDir = LandingDir;
+        e.CalloutType = CalloutType;
+        for (int i = 0; i < ExtraBranches.Count; i = i + 1) {
+            e.AddBranchPts(ExtraBranches[i]);
+        }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        if (LandingDir != 0) {
+            P2 o = t.Apply(new P2(0.0, 0.0));
+            P2 d = t.Apply(new P2((double)LandingDir, 0.0));
+            double dx = d.X - o.X;
+            if (Math.Abs(dx) > 1e-9) { LandingDir = dx >= 0.0 ? 1 : -1; }
+        }
+        for (int i = 0; i < Pts.Count; i = i + 1) { Pts[i] = t.Apply(Pts[i]); }
+        for (int b = 0; b < ExtraBranches.Count; b = b + 1) {
+            List<P2> br = ExtraBranches[b];
+            for (int i = 0; i < br.Count; i = i + 1) { br[i] = t.Apply(br[i]); }
+        }
+        double sf = t.ScaleFactor();
+        if (sf > 1e-9) {
+            H = H * sf;
+            ArrowSize = ArrowSize * sf;
+            LandingGap = LandingGap * sf;
+        }
+    }
+
+    void EmitArrowHead(List<List<P2>> outp, P2 tip, P2 nxt) {
+        double dx = nxt.X - tip.X;
+        double dy = nxt.Y - tip.Y;
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len <= 1e-9) { return; }
+        double ux = dx / len;
+        double uy = dy / len;
+        double px = -uy;
+        double py = ux;
+        if (ArrowStyle == 3) {
+            // Dot 圆点箭头（适用于指向面/区域内部）
+            double r = ArrowSize * 0.28;
+            List<P2> ring = new List<P2>();
+            for (int k = 0; k <= 12; k = k + 1) {
+                double a = (double)k * Math.PI * 2.0 / 12.0;
+                ring.Add(new P2(tip.X + Math.Cos(a) * r, tip.Y + Math.Sin(a) * r));
+            }
+            outp.Add(ring);
+            List<P2> f1 = new List<P2>();
+            f1.Add(new P2(tip.X - r * 0.65, tip.Y)); f1.Add(new P2(tip.X + r * 0.65, tip.Y));
+            outp.Add(f1);
+            List<P2> f2 = new List<P2>();
+            f2.Add(new P2(tip.X, tip.Y - r * 0.65)); f2.Add(new P2(tip.X, tip.Y + r * 0.65));
+            outp.Add(f2);
+            return;
+        }
+        if (ArrowStyle == 2) {
+            // Tick 斜线箭头
+            double t = ArrowSize * 0.45;
+            double sx = (ux + px) * 0.70710678 * t;
+            double sy = (uy + py) * 0.70710678 * t;
+            List<P2> tk = new List<P2>();
+            tk.Add(new P2(tip.X - sx, tip.Y - sy));
+            tk.Add(new P2(tip.X + sx, tip.Y + sy));
+            outp.Add(tk);
+            return;
+        }
+        double al = ArrowSize;
+        double aw = ArrowSize * 0.28;
+        P2 w1 = new P2(tip.X + ux * al + px * aw, tip.Y + uy * al + py * aw);
+        P2 w2 = new P2(tip.X + ux * al - px * aw, tip.Y + uy * al - py * aw);
+        if (ArrowStyle == 1) {
+            // Open 开口箭头
+            List<P2> head = new List<P2>();
+            head.Add(w1); head.Add(tip.Copy()); head.Add(w2);
+            outp.Add(head);
+            return;
+        }
+        // Closed 闭合实心箭头（外轮廓 + 内部填充线）
+        List<P2> tri = new List<P2>();
+        tri.Add(tip.Copy()); tri.Add(w1); tri.Add(w2); tri.Add(tip.Copy());
+        outp.Add(tri);
+        for (int k = 1; k <= 3; k = k + 1) {
+            double f = (double)k / 4.0;
+            P2 q1 = new P2(tip.X + (w1.X - tip.X) * f, tip.Y + (w1.Y - tip.Y) * f);
+            P2 q2 = new P2(tip.X + (w2.X - tip.X) * f, tip.Y + (w2.Y - tip.Y) * f);
+            List<P2> fill = new List<P2>();
+            fill.Add(q1); fill.Add(q2);
+            outp.Add(fill);
+        }
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        if (Pts.Count < 2) { return; }
+        // 主引线
+        List<P2> main = new List<P2>();
+        for (int i = 0; i < Pts.Count; i = i + 1) { main.Add(Pts[i].Copy()); }
+        P2 ls = Pts[Pts.Count - 1];
+        P2 le = LandingEnd();
+        if (LandingGap > 1e-6) { main.Add(le.Copy()); }
+        outp.Add(main);
+        if (HasArrow) { EmitArrowHead(outp, Pts[0], Pts[1]); }
+
+        // 附加分支（每条分支末端自动连接至主引出连接点 ls）
+        for (int b = 0; b < ExtraBranches.Count; b = b + 1) {
+            List<P2> br = ExtraBranches[b];
+            if (br.Count == 0) { continue; }
+            List<P2> bpath = new List<P2>();
+            for (int i = 0; i < br.Count; i = i + 1) { bpath.Add(br[i].Copy()); }
+            if (bpath[bpath.Count - 1].DistTo(ls) > 1e-6) { bpath.Add(ls.Copy()); }
+            if (bpath.Count >= 2) {
+                outp.Add(bpath);
+                if (HasArrow) { EmitArrowHead(outp, bpath[0], bpath[1]); }
+            }
+        }
+
+        // 气泡 / 外框（仅在 CalloutType != None 时绘制）
+        if (CalloutType != LeaderEnt.CalloutNone) {
+            double hw = 0.0; double hh = 0.0;
+            P2 cc = CalloutCenter(out hw, out hh);
+            if (CalloutType == LeaderEnt.CalloutCircle) {
+                List<P2> cir = new List<P2>();
+                for (int k = 0; k <= 32; k = k + 1) {
+                    double a = (double)k * Math.PI * 2.0 / 32.0;
+                    cir.Add(new P2(cc.X + Math.Cos(a) * hw, cc.Y + Math.Sin(a) * hw));
+                }
+                outp.Add(cir);
+            } else if (CalloutType == LeaderEnt.CalloutBox) {
+                List<P2> bx = new List<P2>();
+                bx.Add(new P2(cc.X - hw, cc.Y - hh));
+                bx.Add(new P2(cc.X + hw, cc.Y - hh));
+                bx.Add(new P2(cc.X + hw, cc.Y + hh));
+                bx.Add(new P2(cc.X - hw, cc.Y + hh));
+                bx.Add(new P2(cc.X - hw, cc.Y - hh));
+                outp.Add(bx);
+            } else if (CalloutType == LeaderEnt.CalloutSlot) {
+                double r = hh;
+                double hs = Math.Max(0.0, hw - r);
+                List<P2> sl = new List<P2>();
+                for (int k = 0; k <= 12; k = k + 1) {
+                    double a = -Math.PI * 0.5 + (double)k * Math.PI / 12.0;
+                    sl.Add(new P2(cc.X + hs + Math.Cos(a) * r, cc.Y + Math.Sin(a) * r));
+                }
+                for (int k = 0; k <= 12; k = k + 1) {
+                    double a = Math.PI * 0.5 + (double)k * Math.PI / 12.0;
+                    sl.Add(new P2(cc.X - hs + Math.Cos(a) * r, cc.Y + Math.Sin(a) * r));
+                }
+                sl.Add(sl[0].Copy());
+                outp.Add(sl);
+            } else if (CalloutType == LeaderEnt.CalloutHex) {
+                List<P2> hx = new List<P2>();
+                for (int k = 0; k <= 6; k = k + 1) {
+                    double a = (double)k * Math.PI / 3.0;
+                    hx.Add(new P2(cc.X + Math.Cos(a) * hw, cc.Y + Math.Sin(a) * hw));
+                }
+                outp.Add(hx);
+            }
+        }
+    }
+
+    public override void ComputeBounds(BBox b) {
+        base.ComputeBounds(b);
+        List<TextEnt> lts = LabelTexts();
+        for (int i = 0; i < lts.Count; i = i + 1) { lts[i].ComputeBounds(b); }
+    }
+
+    public override double Distance(P2 p, double tol) {
+        double d = base.Distance(p, tol);
+        List<TextEnt> lts = LabelTexts();
+        for (int i = 0; i < lts.Count; i = i + 1) {
+            double dt = lts[i].Distance(p, tol);
+            if (dt < d) { d = dt; }
+        }
+        return d;
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        for (int i = 0; i < Pts.Count; i = i + 1) {
+            outp.Add(new SnapPoint(Pts[i], SnapKind.End));
+        }
+        if (LandingGap > 1e-6) {
+            outp.Add(new SnapPoint(LandingEnd(), SnapKind.End));
+        }
+        for (int b = 0; b < ExtraBranches.Count; b = b + 1) {
+            List<P2> br = ExtraBranches[b];
+            for (int i = 0; i < br.Count; i = i + 1) {
+                outp.Add(new SnapPoint(br[i], SnapKind.End));
+            }
+        }
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < Pts.Count; i = i + 1) { arr.Append(Entity.PointJson(Pts[i])); }
+        o.Put("pts", arr);
+        o.PutStr("text", Text);
+        o.PutDouble("h", H);
+        o.PutDouble("arrow", ArrowSize);
+        if (StyleName != "" && StyleName != "Standard") { o.PutStr("style", StyleName); }
+        if (!HasArrow) { o.PutBool("hasArrow", false); }
+        if (ArrowStyle != 0) { o.PutInt("arrStyle", ArrowStyle); }
+        if (LandingGap > 1e-6) { o.PutDouble("landing", LandingGap); }
+        if (LandingDir != 0) { o.PutInt("landDir", LandingDir); }
+        if (CalloutType != LeaderEnt.CalloutNone) { o.PutInt("callout", CalloutType); }
+        if (ExtraBranches.Count > 0) {
+            JsonValue brs = JsonValue.NewArray();
+            for (int b = 0; b < ExtraBranches.Count; b = b + 1) {
+                JsonValue ba = JsonValue.NewArray();
+                for (int i = 0; i < ExtraBranches[b].Count; i = i + 1) {
+                    ba.Append(Entity.PointJson(ExtraBranches[b][i]));
+                }
+                brs.Append(ba);
+            }
+            o.Put("branches", brs);
+        }
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Points|" + Convert.ToString(Pts.Count));
+        if (ExtraBranches.Count > 0) { outp.Add("Branches|" + Convert.ToString(ExtraBranches.Count + 1)); }
+        if (Text != "") { outp.Add("Content|" + Text); }
+        outp.Add("Height|" + Geo.Fmt(H));
+        if (LandingGap > 1e-6) { outp.Add("Landing|" + Geo.Fmt(LandingGap)); }
+        if (CalloutType != LeaderEnt.CalloutNone) { outp.Add("Callout|" + LeaderEnt.CalloutName(CalloutType)); }
+        if (FieldExpr != "") { outp.Add("Field|" + FieldExpr); }
+    }
+}
+
+// 点对象（POINT）：支持 PDMODE/PDSIZE 显示模式与 NOD 节点捕捉。
+public class PointEnt : Entity {
+    public P2 P;
+
+    public PointEnt(P2 p) {
+        P = p != null ? p.Copy() : new P2(0.0, 0.0);
+        Layer = "0";
+        Color = 0;
+    }
+
+    public override string Kind() { return "point"; }
+    public override Entity Clone() {
+        PointEnt e = new PointEnt(P);
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) { P = t.Apply(P); }
+
+    public override void Outline(List<List<P2>> outp, double tol) { }
+
+    public override void ComputeBounds(BBox b) { b.AddPoint(P); }
+
+    public override double Distance(P2 p, double tol) { return P.DistTo(p); }
+
+    public override bool HitsBox(BBox r, double tol) {
+        return r.Inflate(tol).Contains(P.X, P.Y);
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        outp.Add(new SnapPoint(P, SnapKind.Node));
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        o.Put("p", Entity.PointJson(P));
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("X|" + Geo.Fmt(P.X));
+        outp.Add("Y|" + Geo.Fmt(P.Y));
+    }
+
+    // 按 AutoCAD PDMODE 位掩码生成点标记线段（x0,y0,x1,y1,...）与圆/方框标记。
+    public static void BuildSymbol(P2 p, int pdMode, double half, List<double> segs, out bool drawDot, out bool drawCircle, out bool drawSquare) {
+        int baseMode = pdMode & 7;
+        drawDot = baseMode == 0;
+        drawCircle = (pdMode & 32) != 0;
+        drawSquare = (pdMode & 64) != 0;
+        if (baseMode == 2) {
+            segs.Add(p.X - half); segs.Add(p.Y); segs.Add(p.X + half); segs.Add(p.Y);
+            segs.Add(p.X); segs.Add(p.Y - half); segs.Add(p.X); segs.Add(p.Y + half);
+        } else if (baseMode == 3) {
+            double d = half * 0.75;
+            segs.Add(p.X - d); segs.Add(p.Y - d); segs.Add(p.X + d); segs.Add(p.Y + d);
+            segs.Add(p.X - d); segs.Add(p.Y + d); segs.Add(p.X + d); segs.Add(p.Y - d);
+        } else if (baseMode == 4) {
+            segs.Add(p.X); segs.Add(p.Y); segs.Add(p.X); segs.Add(p.Y + half);
+        }
+        if (drawSquare) {
+            double s = half * 0.72;
+            segs.Add(p.X - s); segs.Add(p.Y - s); segs.Add(p.X + s); segs.Add(p.Y - s);
+            segs.Add(p.X + s); segs.Add(p.Y - s); segs.Add(p.X + s); segs.Add(p.Y + s);
+            segs.Add(p.X + s); segs.Add(p.Y + s); segs.Add(p.X - s); segs.Add(p.Y + s);
+            segs.Add(p.X - s); segs.Add(p.Y + s); segs.Add(p.X - s); segs.Add(p.Y - s);
+        }
+    }
+}
+
+// 从 JSON 还原图元。
+public class EntityIO {
+    public static Entity FromJson(JsonValue o) { return EntityIO.FromJson(o, null); }
+
+    // doc 用于解析块插入引用的块定义；找不到定义的插入被丢弃。
+    public static Entity FromJson(JsonValue o, Document doc) {
+        string t = o.Str("t", "");
+        Entity e = null;
+        if (t == "insert") {
+            if (doc == null) { return null; }
+            BlockDef def = doc.FindBlock(o.Str("block", ""));
+            if (def == null) { return null; }
+            e = InsertEnt.FromJson(o, def);
+            e.ReadBase(o);
+            return e;
+        }
+        if (t == "point") {
+            e = new PointEnt(Entity.ReadPoint(o, "p"));
+        } else if (t == "line") {
+            e = new LineEnt(Entity.ReadPoint(o, "a"), Entity.ReadPoint(o, "b"));
+        } else if (t == "circle") {
+            e = new CircleEnt(Entity.ReadPoint(o, "c"), o.Double("r", 1.0));
+        } else if (t == "arc") {
+            e = new ArcEnt(Entity.ReadPoint(o, "c"), o.Double("r", 1.0), o.Double("a0", 0.0), o.Double("a1", 90.0));
+        } else if (t == "polyline") {
+            List<P2> pts = new List<P2>();
+            JsonValue arr = o.Get("pts");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i = i + 1) {
+                    JsonValue pa = arr.At(i);
+                    if (pa == null || !pa.IsArray() || pa.Count() < 2) { continue; }
+                    JsonValue x = pa.At(0);
+                    JsonValue y = pa.At(1);
+                    if (x == null || y == null) { continue; }
+                    pts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0)));
+                }
+            }
+            if (pts.Count < 2) { return null; }
+            List<double> bulges = new List<double>();
+            JsonValue ba = o.Get("bulges");
+            if (ba != null && ba.IsArray()) {
+                for (int i = 0; i < ba.Count(); i = i + 1) {
+                    JsonValue bv = ba.At(i);
+                    bulges.Add(bv == null ? 0.0 : bv.AsDouble(0.0));
+                }
+            }
+            PolyEnt pe = PolyEnt.WithBulges(pts, bulges, o.Bool("closed", false));
+            pe.GlobalWidth = o.Double("gw", 0.0);
+            JsonValue swa = o.Get("sw");
+            JsonValue ewa = o.Get("ew");
+            if (swa != null && swa.IsArray()) {
+                pe.StartWidths = new List<double>();
+                for (int i = 0; i < swa.Count(); i = i + 1) {
+                    JsonValue v = swa.At(i);
+                    pe.StartWidths.Add(v == null ? -1.0 : v.AsDouble(-1.0));
+                }
+            }
+            if (ewa != null && ewa.IsArray()) {
+                pe.EndWidths = new List<double>();
+                for (int i = 0; i < ewa.Count(); i = i + 1) {
+                    JsonValue v = ewa.At(i);
+                    pe.EndWidths.Add(v == null ? -1.0 : v.AsDouble(-1.0));
+                }
+            }
+            e = pe;
+        } else if (t == "text") {
+            TextEnt te = new TextEnt(Entity.ReadPoint(o, "p"), o.Double("h", 5.0), o.Str("text", ""));
+            te.Rot = o.Double("rot", 0.0);
+            te.StyleName = o.Str("style", "Standard");
+            te.WidthFactor = o.Double("wf", 1.0);
+            te.Oblique = o.Double("oblique", 0.0);
+            te.GenFlags = o.Int("genFlags", 0);
+            e = te;
+        } else if (t == "mtext") {
+            MTextEnt mt = new MTextEnt(Entity.ReadPoint(o, "p"), o.Double("h", 5.0), o.Double("w", 0.0), o.Str("text", ""));
+            mt.Rot = o.Double("rot", 0.0);
+            mt.StyleName = o.Str("style", "Standard");
+            mt.Attach = o.Int("attach", 1);
+            mt.LineSpace = o.Double("ls", 1.0);
+            mt.FlipY = o.Bool("flipy", false);
+            mt.BgMask = o.Int("bgmask", 0);
+            mt.BgColor = o.Int("bgcol", 0);
+            mt.BgBorder = o.Double("bgpad", 1.5);
+            e = mt;
+        } else if (t == "xline" || t == "ray") {
+            e = new XlineEnt(Entity.ReadPoint(o, "p"), Entity.ReadPoint(o, "dir"), t == "ray");
+        } else if (t == "ellipse") {
+            e = new EllipseEnt(Entity.ReadPoint(o, "c"), Entity.ReadPoint(o, "major"), o.Double("ratio", 0.5),
+                               o.Double("p0", 0.0), o.Double("p1", 2.0 * Math.PI));
+        } else if (t == "spline") {
+            List<P2> pts = new List<P2>();
+            JsonValue arr = o.Get("pts");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i = i + 1) {
+                    JsonValue pa = arr.At(i);
+                    if (pa == null || !pa.IsArray() || pa.Count() < 2) { continue; }
+                    JsonValue x = pa.At(0); JsonValue y = pa.At(1);
+                    if (x == null || y == null) { continue; }
+                    pts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0)));
+                }
+            }
+            if (pts.Count < 2) { return null; }
+            SplineEnt sp = new SplineEnt(pts, o.Bool("closed", false));
+            sp.Degree = o.Int("deg", 3);
+            JsonValue ka = o.Get("knots");
+            if (ka != null && ka.IsArray()) {
+                for (int i = 0; i < ka.Count(); i = i + 1) {
+                    JsonValue kv = ka.At(i);
+                    sp.Knots.Add(kv == null ? 0.0 : kv.AsDouble(0.0));
+                }
+            }
+            JsonValue wa = o.Get("weights");
+            if (wa != null && wa.IsArray()) {
+                for (int i = 0; i < wa.Count(); i = i + 1) {
+                    JsonValue wv = wa.At(i);
+                    sp.Weights.Add(wv == null ? 1.0 : wv.AsDouble(1.0));
+                }
+            }
+            e = sp;
+        } else if (t == "leader") {
+            List<P2> pts = new List<P2>();
+            JsonValue arr = o.Get("pts");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i = i + 1) {
+                    JsonValue pa = arr.At(i);
+                    if (pa == null || !pa.IsArray() || pa.Count() < 2) { continue; }
+                    JsonValue x = pa.At(0); JsonValue y = pa.At(1);
+                    if (x == null || y == null) { continue; }
+                    pts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0)));
+                }
+            }
+            if (pts.Count < 2) { return null; }
+            LeaderEnt ld = new LeaderEnt(pts, o.Str("text", ""), o.Double("h", 3.5), o.Double("arrow", 2.5));
+            ld.StyleName = o.Str("style", "Standard");
+            ld.HasArrow = o.Bool("hasArrow", true);
+            ld.ArrowStyle = o.Int("arrStyle", 0);
+            ld.LandingGap = o.Double("landing", 0.0);
+            ld.LandingDir = o.Int("landDir", 0);
+            ld.CalloutType = o.Int("callout", 0);
+            JsonValue brs = o.Get("branches");
+            if (brs != null && brs.IsArray()) {
+                for (int b = 0; b < brs.Count(); b = b + 1) {
+                    JsonValue ba = brs.At(b);
+                    if (ba == null || !ba.IsArray() || ba.Count() == 0) { continue; }
+                    List<P2> bpts = new List<P2>();
+                    for (int i = 0; i < ba.Count(); i = i + 1) {
+                        JsonValue pa = ba.At(i);
+                        if (pa == null || !pa.IsArray() || pa.Count() < 2) { continue; }
+                        JsonValue x = pa.At(0); JsonValue y = pa.At(1);
+                        if (x == null || y == null) { continue; }
+                        bpts.Add(new P2(x.AsDouble(0.0), y.AsDouble(0.0)));
+                    }
+                    if (bpts.Count > 0) { ld.AddBranchPts(bpts); }
+                }
+            }
+            e = ld;
+        } else if (t == "hatch") {
+            return HatchEnt.FromJson(o);
+        } else if (t == "attdef") {
+            e = AttDefEnt.FromJson(o);
+        } else if (t == "tolerance") {
+            e = ToleranceEnt.FromJson(o);
+        } else if (t == "table") {
+            e = TableEnt.FromJson(o);
+        } else if (t == "wipeout") {
+            e = WipeoutEnt.FromJson(o);
+        } else if (t == "image") {
+            e = ImageEnt.FromJson(o);
+        } else if (t == "mline") {
+            e = MLineEnt.FromJson(o);
+        } else if (t == "solid3d") {
+            return Solid3DEnt.FromJson(o);
+        } else if (t == "dimension" || t == "radialdim" || t == "angulardim" || t == "ordinatedim" || t == "arclendim") {
+            e = DimBase.FromJson(o, t);
+        }
+        if (e != null) { e.ReadBase(o); }
+        return e;
+    }
+}
+
+// 原生多线实体（MLINE：建筑墙体/双线管路，支持自定义偏移元素组、比例、对齐方式、斜接拐角与端盖封口）。
+public class MLineEnt : Entity {
+    public List<P2> Pts;
+    public List<double> Offsets;  // 相对中心线的元素偏移表（乘以 Scale），默认 [+0.5, -0.5]
+    public double Scale = 20.0;
+    public int Justification = 1; // 0=Top, 1=Zero(Center), 2=Bottom
+    public bool Closed = false;
+    public bool CapStart = true;
+    public bool CapEnd = true;
+
+    public MLineEnt(List<P2> pts, double scale, bool closed) {
+        Pts = new List<P2>();
+        if (pts != null) {
+            for (int i = 0; i < pts.Count; i = i + 1) { Pts.Add(pts[i].Copy()); }
+        }
+        Scale = Math.Abs(scale) > 1e-6 ? Math.Abs(scale) : 20.0;
+        Closed = closed;
+        Offsets = new List<double>();
+        Offsets.Add(0.5);
+        Offsets.Add(-0.5);
+        Layer = "0";
+        Color = 0;
+    }
+
+    public override string Kind() { return "mline"; }
+
+    public override Entity Clone() {
+        MLineEnt e = new MLineEnt(Pts, Scale, Closed);
+        e.Justification = Justification;
+        e.CapStart = CapStart;
+        e.CapEnd = CapEnd;
+        e.Offsets.Clear();
+        for (int i = 0; i < Offsets.Count; i = i + 1) { e.Offsets.Add(Offsets[i]); }
+        CopyBaseTo(e);
+        return e;
+    }
+
+    protected override void DoTransform(Xform t) {
+        for (int i = 0; i < Pts.Count; i = i + 1) { Pts[i] = t.Apply(Pts[i]); }
+        double sf = t.ScaleFactor();
+        if (sf > 1e-9) { Scale = Scale * sf; }
+    }
+
+    double EffectiveOffset(int elemIdx) {
+        double raw = Offsets[elemIdx];
+        double shift = 0.0;
+        if (Justification == 0 && Offsets.Count > 0) {
+            double mx = Offsets[0];
+            for (int i = 1; i < Offsets.Count; i = i + 1) { if (Offsets[i] > mx) { mx = Offsets[i]; } }
+            shift = -mx;
+        } else if (Justification == 2 && Offsets.Count > 0) {
+            double mn = Offsets[0];
+            for (int i = 1; i < Offsets.Count; i = i + 1) { if (Offsets[i] < mn) { mn = Offsets[i]; } }
+            shift = -mn;
+        }
+        return (raw + shift) * Scale;
+    }
+
+    // 计算每个顶点处的斜接偏移向量（乘以 EffectiveOffset 即为元素顶点偏移）
+    public List<P2> MiterVectors() {
+        int n = Pts.Count;
+        List<P2> ms = new List<P2>();
+        if (n < 2) {
+            for (int i = 0; i < n; i = i + 1) { ms.Add(new P2(0.0, 1.0)); }
+            return ms;
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            bool hasPrev = Closed || i > 0;
+            bool hasNext = Closed || i < n - 1;
+            P2 nPrev = new P2(0.0, 0.0);
+            P2 nNext = new P2(0.0, 0.0);
+            if (hasPrev) {
+                P2 a = Pts[(i - 1 + n) % n]; P2 b = Pts[i];
+                double dx = b.X - a.X; double dy = b.Y - a.Y;
+                double l = Math.Sqrt(dx * dx + dy * dy);
+                if (l > 1e-12) { nPrev = new P2(-dy / l, dx / l); }
+            }
+            if (hasNext) {
+                P2 a = Pts[i]; P2 b = Pts[(i + 1) % n];
+                double dx = b.X - a.X; double dy = b.Y - a.Y;
+                double l = Math.Sqrt(dx * dx + dy * dy);
+                if (l > 1e-12) { nNext = new P2(-dy / l, dx / l); }
+            }
+            if (hasPrev && hasNext) {
+                double bx = nPrev.X + nNext.X;
+                double by = nPrev.Y + nNext.Y;
+                double bl = Math.Sqrt(bx * bx + by * by);
+                if (bl < 1e-6) {
+                    ms.Add(nNext);
+                } else {
+                    double ux = bx / bl; double uy = by / bl;
+                    double denom = ux * nNext.X + uy * nNext.Y;
+                    if (denom < 0.25) { denom = 0.25; }
+                    ms.Add(new P2(ux / denom, uy / denom));
+                }
+            } else if (hasNext) {
+                ms.Add(nNext);
+            } else {
+                ms.Add(nPrev);
+            }
+        }
+        return ms;
+    }
+
+    public List<List<P2>> ElementPolys() {
+        List<List<P2>> res = new List<List<P2>>();
+        if (Pts.Count < 2) { return res; }
+        List<P2> ms = MiterVectors();
+        int ec = Offsets != null && Offsets.Count > 0 ? Offsets.Count : 1;
+        for (int ei = 0; ei < ec; ei = ei + 1) {
+            double off = Offsets != null && Offsets.Count > 0 ? EffectiveOffset(ei) : 0.0;
+            List<P2> ep = new List<P2>();
+            for (int vi = 0; vi < Pts.Count; vi = vi + 1) {
+                ep.Add(new P2(Pts[vi].X + ms[vi].X * off, Pts[vi].Y + ms[vi].Y * off));
+            }
+            res.Add(ep);
+        }
+        return res;
+    }
+
+    public override void Outline(List<List<P2>> outp, double tol) {
+        List<List<P2>> eps = ElementPolys();
+        for (int i = 0; i < eps.Count; i = i + 1) {
+            List<P2> pl = new List<P2>();
+            for (int k = 0; k < eps[i].Count; k = k + 1) { pl.Add(eps[i][k]); }
+            if (Closed && pl.Count >= 2) { pl.Add(pl[0]); }
+            outp.Add(pl);
+        }
+        if (!Closed && eps.Count >= 2 && Pts.Count >= 2) {
+            int lastIdx = Pts.Count - 1;
+            if (CapStart) {
+                List<P2> cs = new List<P2>();
+                cs.Add(eps[0][0]);
+                cs.Add(eps[eps.Count - 1][0]);
+                outp.Add(cs);
+            }
+            if (CapEnd) {
+                List<P2> ce = new List<P2>();
+                ce.Add(eps[0][lastIdx]);
+                ce.Add(eps[eps.Count - 1][lastIdx]);
+                outp.Add(ce);
+            }
+        }
+    }
+
+    public override void SnapPoints(List<SnapPoint> outp) {
+        for (int i = 0; i < Pts.Count; i = i + 1) {
+            outp.Add(new SnapPoint(Pts[i], SnapKind.End));
+            if (i + 1 < Pts.Count || Closed) {
+                P2 a = Pts[i]; P2 b = Pts[(i + 1) % Pts.Count];
+                outp.Add(new SnapPoint(new P2((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5), SnapKind.Mid));
+            }
+        }
+        List<List<P2>> eps = ElementPolys();
+        for (int i = 0; i < eps.Count; i = i + 1) {
+            for (int k = 0; k < eps[i].Count; k = k + 1) {
+                outp.Add(new SnapPoint(eps[i][k], SnapKind.End));
+            }
+        }
+    }
+
+    public double CenterLength() {
+        double len = 0.0;
+        int n = Pts.Count;
+        int segs = Closed ? n : n - 1;
+        for (int i = 0; i < segs; i = i + 1) { len = len + Pts[i].DistTo(Pts[(i + 1) % n]); }
+        return len;
+    }
+
+    public override void WriteJson(JsonValue o) {
+        WriteBase(o);
+        JsonValue pa = JsonValue.NewArray();
+        for (int i = 0; i < Pts.Count; i = i + 1) { pa.Append(Entity.PointJson(Pts[i])); }
+        o.Put("pts", pa);
+        o.PutDouble("scale", Scale);
+        if (Justification != 1) { o.PutInt("just", Justification); }
+        if (Closed) { o.PutBool("closed", true); }
+        if (!CapStart) { o.PutBool("capS", false); }
+        if (!CapEnd) { o.PutBool("capE", false); }
+        JsonValue oa = JsonValue.NewArray();
+        for (int i = 0; i < Offsets.Count; i = i + 1) { oa.AppendDouble(Offsets[i]); }
+        o.Put("offsets", oa);
+    }
+
+    public static MLineEnt FromJson(JsonValue o) {
+        List<P2> pts = new List<P2>();
+        JsonValue pa = o.Get("pts");
+        if (pa != null && pa.IsArray()) {
+            for (int i = 0; i < pa.Count(); i = i + 1) {
+                JsonValue p = pa.At(i);
+                if (p != null && p.IsArray() && p.Count() >= 2) {
+                    pts.Add(new P2(p.At(0).AsDouble(0.0), p.At(1).AsDouble(0.0)));
+                }
+            }
+        }
+        if (pts.Count < 2) { return null; }
+        MLineEnt m = new MLineEnt(pts, o.Double("scale", 20.0), o.Bool("closed", false));
+        m.Justification = o.Int("just", 1);
+        m.CapStart = o.Bool("capS", true);
+        m.CapEnd = o.Bool("capE", true);
+        JsonValue oa = o.Get("offsets");
+        if (oa != null && oa.IsArray() && oa.Count() > 0) {
+            m.Offsets.Clear();
+            for (int i = 0; i < oa.Count(); i = i + 1) { m.Offsets.Add(oa.At(i).AsDouble(0.0)); }
+        }
+        return m;
+    }
+
+    public override void Describe(List<string> outp) {
+        outp.Add("Elements|" + Convert.ToString(Offsets.Count));
+        outp.Add("Scale|" + Geo.Fmt(Scale));
+        outp.Add("Length|" + Geo.Fmt(CenterLength()));
+        outp.Add("Closed|" + (Closed ? "Yes" : "No"));
+    }
+}

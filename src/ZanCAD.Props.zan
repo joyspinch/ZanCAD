@@ -1,0 +1,2192 @@
+using System;
+using System.IO;
+using Zan.Account;
+using Zan.Json;
+using System.Diagnostics;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Markup;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.Testing;
+using Zan.Gui.Widget;
+using Zan.Gui.Workplace;
+using Zan.Gui.Component;
+using Zan.Gui.Theme;
+
+partial class ZanCAD : Form {
+
+    public static List<string> WrapText(string text, int maxUnits) {
+        List<string> outp = new List<string>();
+        int start = 0;
+        int units = 0;
+        int lastSpace = -1;
+        int i = 0;
+        while (i < text.Length) {
+            int b = text[i] & 255;
+            int len = b < 128 ? 1 : (b >= 240 ? 4 : (b >= 224 ? 3 : (b >= 192 ? 2 : 1)));
+            int w = b < 128 ? 1 : 2;
+            if (b == 32) { lastSpace = i; }
+            if (units + w > maxUnits && i > start) {
+                int cut = lastSpace > start ? lastSpace : i;
+                outp.Add(text.Substring(start, cut - start));
+                start = cut == lastSpace ? cut + 1 : cut;
+                units = 0;
+                lastSpace = -1;
+                i = start;
+                continue;
+            }
+            units = units + w;
+            i = i + len;
+        }
+        outp.Add(text.Substring(start));
+        return outp;
+    }
+
+    public bool DialogOpen() { return dlg != null && dlg.IsOpen(); }
+
+    public void DialogKey(bool primary) {
+        List<Action> acts = dlgActs;
+        if (!DialogOpen() || acts == null || acts.Count == 0) { return; }
+        int ci = dlgCancel >= 0 && dlgCancel < acts.Count ? dlgCancel : acts.Count - 1;
+        Action run = primary ? acts[0] : acts[ci];
+        CloseDialog();
+        if (run != null) { run(); }
+    }
+
+    void ConfirmDiscardSlot(int slotIdx, Action next) {
+        if (slotIdx < 0 || slotIdx >= docSlots.Count) { next(); return; }
+        Document d = docSlots[slotIdx].Doc;
+        if (!d.Dirty) { next(); return; }
+        string name = d.FilePath == "" ? I18n.T("Untitled") : ZanCAD.FileName(d.FilePath);
+        string saveTarget = d.FilePath != "" ? d.FilePath : docSlots[slotIdx].WorkingPath;
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Save"));
+        acts.Add(() => {
+            if (slotIdx != activeDocIdx) { SwitchToTab(slotIdx); }
+            SaveTo(ZanCAD.ExpandPath(saveTarget), false, () => { if (!doc.Dirty) { next(); } });
+        });
+        labels.Add(I18n.T("Don't save"));
+        acts.Add(() => { next(); });
+        labels.Add(I18n.T("Cancel"));
+        acts.Add(() => { });
+        ShowDialog(I18n.T("Unsaved changes"), I18n.F("Save changes to {0} before continuing?", name), labels, acts);
+    }
+
+    void ConfirmDiscard(Action next) {
+        ConfirmDiscardSlot(activeDocIdx, next);
+    }
+
+    int FirstDirtySlot() {
+        for (int i = 0; i < docSlots.Count; i = i + 1) {
+            if (docSlots[i].Doc.Dirty) { return i; }
+        }
+        return -1;
+    }
+
+    void CloseNextDirtyTab() {
+        int di = FirstDirtySlot();
+        if (di < 0) {
+            allowClose = true;
+            recoveryClosed = true;
+            this.ShutdownCadLiveCollab();
+            if (recovery != null) { recovery.Finish(); }
+            LaunchUpdateHelper();
+            ui.GetApp().RequestClose();
+            return;
+        }
+        SwitchToTab(di);
+        ConfirmDiscardSlot(di, () => {
+            if (di >= 0 && di < docSlots.Count) { docSlots[di].Doc.Dirty = false; }
+            CloseNextDirtyTab();
+        });
+    }
+
+    bool OnCloseGuard() {
+        if (allowClose || FirstDirtySlot() < 0) {
+            recoveryClosed = true;
+            this.ShutdownCadLiveCollab();
+            if (recovery != null) { recovery.Finish(); }
+            if (view != null) { view.Dispose(); }
+            LaunchUpdateHelper();
+            return true;
+        }
+        CloseNextDirtyTab();
+        return false;
+    }
+
+    void OnTick() {
+        if (recovery == null) { return; }
+        RefreshHeartbeat();
+        long now = Recovery.Now();
+        if (AutosaveMinutes > 0 && now - lastAutosaveAt >= (long)AutosaveMinutes * 60) {
+            lastAutosaveAt = now;
+            QueueRecovery();
+        }
+    }
+
+    void OfferRecovery(List<OrphanSession> orphans) {
+        OrphanSession os = orphans[0];
+        string name = os.OriginalPath == "" ? I18n.T("Untitled") : ZanCAD.FileName(os.OriginalPath);
+        if (orphans.Count > 1) {
+            name = name + " (+" + Convert.ToString(orphans.Count - 1) + ")";
+        }
+        string savedAt = DateTime.FromUnixSeconds(os.SavedAt).ToLocalTime().ToString();
+        string msg = I18n.F2("ZanCAD did not close normally. Recover the automatically saved copy of {0} ({1})?", name, savedAt)
+            + "\n" + I18n.F("Crash reports: {0}", AppInfo.CrashLogDir(ZanCAD.Home()));
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Recover"));
+        acts.Add(() => {
+            for (int oi = 0; oi < orphans.Count; oi = oi + 1) {
+                OrphanSession item = orphans[oi];
+                if (oi > 0) { NewTab(true); }
+                string err = Recovery.Restore(item, doc);
+                if (err != "") { ed.Say(I18n.T(err)); continue; }
+                ed.Cancel();
+                SetPathText(doc.FilePath != "" ? doc.FilePath : ZanCAD.DefaultPath());
+                string itemName = item.OriginalPath == "" ? I18n.T("Untitled") : ZanCAD.FileName(item.OriginalPath);
+                ed.Say(I18n.F("Recovered {0}", itemName));
+                view.ZoomExtents();
+                ed.Touch();
+            }
+            SyncDocTabs();
+        });
+        labels.Add(I18n.T("Discard"));
+        acts.Add(() => {
+            for (int oi = 0; oi < orphans.Count; oi = oi + 1) { Recovery.Discard(orphans[oi]); }
+        });
+        labels.Add(I18n.T("Later"));
+        acts.Add(() => { });
+        ShowDialog(I18n.T("Recover unsaved work"), msg, labels, acts);
+    }
+
+    void ShowAbout() {
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string appTitle = rel != null ? rel.ResolveAppTitle(AppInfo.Name) : AppInfo.Name;
+        string vendor = rel != null ? rel.ResolveVendorName(AppInfo.Copyright) : AppInfo.Copyright;
+        string msg = appTitle + " " + AppInfo.Version + " · " + AppInfo.Platform() + "\n"
+            + vendor + "\n"
+            + I18n.F("Settings and recovery files: {0}", ZanCAD.Home() + "/.zancad") + "\n"
+            + I18n.F("Crash reports: {0}", AppInfo.CrashLogDir(ZanCAD.Home()));
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("OK"));
+        acts.Add(() => { });
+        labels.Add("实时协同...");
+        acts.Add(() => { OnCollabClick(); });
+        labels.Add(I18n.T("Account..."));
+        acts.Add(() => { OpenAccountDialog(); });
+        labels.Add("检查更新...");
+        acts.Add(() => { OpenCadUpdateDialog(); });
+        labels.Add("协议与诊断...");
+        acts.Add(() => { OpenCadLegalDialog(); });
+        ShowDialogEx(I18n.T("About ZanCAD"), msg, labels, acts, 0);
+    }
+
+    // ---- 原生风格文件对话框（Open / Save As）----
+
+    void EnsurePicker() {
+        if (filePicker != null) { return; }
+        filePicker = new FilePicker();
+        pickerRelay = new CadPickerRelay();
+        pickerRelay.Owner = this;
+        filePicker.Accepted.Add(pickerRelay.Accept);
+    }
+
+    void OnSave() {
+        if (doc != null && doc.FilePath != "") {
+            SaveTo(doc.FilePath, true, null);
+        } else {
+            OnBrowseSave();
+        }
+    }
+
+    void OnBrowseOpen() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 0;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("CAD Drawings (*.zcad;*.dxf;*.dwg)", "*.zcad;*.dxf;*.dwg"));
+        filters.Add(new FileFilter("ZanCAD (*.zcad)", "*.zcad"));
+        filters.Add(new FileFilter("DXF (*.dxf)", "*.dxf"));
+        filters.Add(new FileFilter("DWG (*.dwg)", "*.dwg"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        string dir = ZanCAD.InitialDialogDir(CurrentPathText());
+        filePicker.BeginOpenFileFilters(dir, filters, I18n.T("Open"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseSave() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 1;
+        string cur = ZanCAD.ExpandPath(CurrentPathText());
+        string dir = ZanCAD.InitialDialogDir(cur);
+        string defName = ZanCAD.FileName(cur);
+        if (defName == "") { defName = "drawing.zcad"; }
+        filePicker.BeginSaveFile(dir, ".zcad", defName, I18n.T("Save"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowsePatFile() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 2;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("Hatch Pattern (*.pat)", "*.pat"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Load .pat file..."));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseXref() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 3;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("CAD Drawings (*.zcad;*.dxf)", "*.zcad;*.dxf"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Attach XREF"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseImage() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 4;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("Images (*.png;*.jpg;*.jpeg;*.bmp)", "*.png;*.jpg;*.jpeg;*.bmp"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Image"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseCompare() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 5;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("CAD Drawings (*.zcad;*.dxf)", "*.zcad;*.dxf"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Compare drawings"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseRecover() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 6;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("CAD Drawings (*.zcad;*.dxf)", "*.zcad;*.dxf"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Recover"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowseStandards(bool autoFix) {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = autoFix ? 8 : 7;
+        List<FileFilter> filters = new List<FileFilter>();
+        filters.Add(new FileFilter("Standards Templates (*.zcad;*.dxf)", "*.zcad;*.dxf"));
+        filters.Add(new FileFilter("All Files (*.*)", "*.*"));
+        filePicker.BeginOpenFileFilters(ZanCAD.InitialDialogDir(CurrentPathText()), filters, I18n.T("Check standards"));
+        app.RequestRedraw();
+    }
+
+    void OnBrowsePublishTarget() {
+        EnsurePicker();
+        App app = ui.GetApp();
+        ChildWindows.RegisterComponentPicker(filePicker);
+        filePicker.ApplySkin(app.ThemeMenuIndex());
+        pickerRelay.Mode = 9;
+        string dir = ZanCAD.InitialDialogDir(CurrentPathText());
+        string stem = doc.FilePath != "" ? Path.GetFileNameWithoutExtension(doc.FilePath) : "drawing";
+        filePicker.BeginSaveFile(dir, ".pdf", stem + "_publish.pdf", I18n.T("Publish"));
+        app.RequestRedraw();
+    }
+
+    void OpenCompareAction() {
+        if (ed == null) { return; }
+        if (ed.CompareOverlay == null) {
+            OnBrowseCompare();
+            return;
+        }
+        ClearDlgFields();
+        App app = ui.GetApp();
+        Column body = new Column().Gap(app.Scale(6));
+        body.Add(new Label(ed.CompareOverlay.Summary()).Small());
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Compare drawings"));
+        acts.Add(() => { OnBrowseCompare(); });
+        labels.Add(I18n.T("Clear comparison"));
+        acts.Add(() => {
+            ed.Execute("compare clear");
+            view.Invalidate();
+            FocusCanvas();
+        });
+        labels.Add(I18n.T("Cancel"));
+        acts.Add(() => { FocusCanvas(); });
+        ShowFormDialog(I18n.T("Compare drawings"), body, labels, acts, 2, null);
+    }
+
+    public void OnPickerAccepted(int mode) {
+        if (filePicker == null) { return; }
+        string p = filePicker.SelectedPath();
+        if (p == "") { return; }
+        if (mode>=31 && mode<=33) { PickedThreeView(mode,p); return; }
+        if (mode==34) {
+            int previousCount=doc.Entities.Count;
+            ed.Cancel(); ed.Execute("objin \""+p+"\"");
+            if (doc.Entities.Count>previousCount) { ShowMeshTools(); }
+            view.Invalidate(); Sync(); FocusCanvas(); return;
+        }
+        if (mode == 1) {
+            SaveTo(p, false, null);
+        } else if (mode == 2) {
+            List<string> loaded = HatchEnt.LoadPatFile(ZanCAD.ExpandPath(p));
+            if (loaded.Count == 0) {
+                Message.Warning(ui.GetApp(), I18n.F("No patterns found in: {0}", p));
+            } else {
+                ed.HatchPattern = loaded[0];
+                ed.Say(I18n.F("Loaded {0} pattern(s)", Convert.ToString(loaded.Count)));
+                Message.Success(ui.GetApp(), I18n.F("Loaded {0} pattern(s)", Convert.ToString(loaded.Count)));
+                OpenHatchModal();
+            }
+        } else if (mode == 3) {
+            ed.Execute("xattach \"" + p + "\"");
+            FocusCanvas();
+        } else if (mode == 4) {
+            ed.Execute("image 0,0 50 \"" + p + "\"");
+            FocusCanvas();
+        } else if (mode == 5) {
+            ed.Execute("compare \"" + p + "\"");
+            view.Invalidate();
+            FocusCanvas();
+        } else if (mode == 6) {
+            RecoverReport rep = DrawingRecovery.Recover(p, doc);
+            ed.Say(rep.Summary());
+            for (int i = 0; i < rep.Warnings.Count && i < 8; i = i + 1) { ed.Say("  ! " + rep.Warnings[i]); }
+            if (rep.Success) {
+                ed.Cancel();
+                view.ZoomExtents();
+                view.Invalidate();
+                Sync();
+                Message.Success(ui.GetApp(), rep.Summary());
+            } else {
+                Message.Warning(ui.GetApp(), rep.Summary());
+            }
+            FocusCanvas();
+        } else if (mode == 7 || mode == 8) {
+            bool fix = mode == 8;
+            StandardsReport rep = StandardsChecker.CheckFile(doc, p, fix);
+            ed.Say(I18n.F("Standards: {0}", rep.Summary()));
+            int lim = Math.Min(rep.Violations.Count, 12);
+            for (int i = 0; i < lim; i = i + 1) {
+                StandardsViolation v = rep.Violations[i];
+                ed.Say("  [" + v.Category + "] " + v.ObjectName + ": " + v.Message + (v.Fixed ? " [FIXED]" : ""));
+            }
+            if (dock != null && rep.ViolationCount > 0) { dock.Focus("console"); }
+            if (rep.Error != "") {
+                Message.Warning(ui.GetApp(), rep.Summary());
+            } else if (rep.RemainingCount() == 0) {
+                Message.Success(ui.GetApp(), I18n.F("Standards: {0}", rep.Summary()));
+            } else {
+                Message.Warning(ui.GetApp(), I18n.F("Standards: {0}", rep.Summary()));
+            }
+            view.Invalidate();
+            Sync();
+            FocusCanvas();
+        } else if (mode == 9) {
+            publishDraftPath = p;
+            OpenPublishModal();
+        } else {
+            RunFileAction("open", p);
+        }
+    }
+
+    // ---- Ribbon 功能区（5 页签含 View 面板管理）----
+
+    RibbonItem RibLarge(string icon, string label, int act, bool toggle, bool on, string tip) {
+        RibbonItem it = RibbonItem.Large(icon, label);
+        it.act = act;
+        it.toggle = toggle;
+        it.on = on;
+        if (tip != "") { it.SetTip(tip); }
+        return it;
+    }
+
+    RibbonItem RibSmall(string icon, string label, int act, bool toggle, bool on, string tip) {
+        RibbonItem it = RibbonItem.Small(icon, label);
+        it.act = act;
+        it.toggle = toggle;
+        it.on = on;
+        if (tip != "") { it.SetTip(tip); }
+        return it;
+    }
+
+    bool ribbonHooked = false;
+
+    void SetupRibbon() {
+        Ribbon rib = Get<Ribbon>("MainRibbon");
+        if (rib == null) { return; }
+        int curTab = rib.activeTab != null ? rib.activeTab.Get() : 0;
+        if (curTab < 0 || curTab > 5) { curTab = 0; }
+        rib.tabs.Clear();
+        rib.tabs.Add(I18n.T("Home"));
+        rib.tabs.Add(I18n.T("Annotate"));
+        rib.tabs.Add(I18n.T("Blocks & Layers"));
+        rib.tabs.Add(I18n.T("Plot"));
+        rib.tabs.Add(I18n.T("View"));
+        rib.tabs.Add(I18n.T("3D Modeling"));
+        rib.activeTab.Set(curTab);
+        if (!ribbonHooked) {
+            ribbonHooked = true;
+            rib.TabChanged.Add(() => { PopulateRibbonGroups(); });
+            rib.CommandClicked.Add(() => { OnRibbonCommand(); });
+        }
+        PopulateRibbonGroups();
+    }
+
+    void PopulateRibbonGroups() {
+        Ribbon rib = Get<Ribbon>("MainRibbon");
+        if (rib == null) { return; }
+        int tab = rib.activeTab != null ? rib.activeTab.Get() : 0;
+        string t = ed != null ? ed.Tool : "select";
+        List<RibbonGroup> gs = new List<RibbonGroup>();
+        dockSwitchBase = -1;
+        dockSwitchIds.Clear();
+
+        if (tab == 0) {
+            if (dock != null) { dock.ClearSwitches(); }
+            RibbonGroup gView = new RibbonGroup(I18n.T("View"));
+            gView.Add(RibLarge("cad-select", I18n.T("Select"), 1, true, t == "select", I18n.T("Select") + " (Esc)"));
+            gView.Add(RibLarge("cad-pan", I18n.T("Pan"), 2, true, t == "pan", I18n.T("Pan")));
+            gView.Add(RibSmall("cad-zoom-extents", I18n.T("Zoom extents"), 3, false, false, "Z"));
+            gView.Add(RibSmall("cad-zoom-win", I18n.T("Zoom window"), 5, true, t == "zoomwin", "ZW"));
+            gView.Add(RibSmall("cad-qselect", I18n.T("Quick select"), 80, false, false, "QS"));
+            gView.Add(RibSmall("cad-qselect", I18n.T("Select similar"), 135, false, false, "SS"));
+            gView.Add(RibSmall("cad-dsettings", I18n.T("Drafting settings"), 132, false, false, "SE"));
+            gs.Add(gView);
+
+            RibbonGroup gDraw = new RibbonGroup(I18n.T("Draw"));
+            gDraw.Add(RibLarge("cad-line", I18n.T("Line"), 10, true, t == "line", "L"));
+            gDraw.Add(RibLarge("cad-pline", I18n.T("Polyline"), 11, true, t == "pline", "PL"));
+            gDraw.Add(RibLarge("cad-rect", I18n.T("Rectangle"), 12, true, t == "rect", "REC"));
+            gDraw.Add(RibLarge("cad-circle", I18n.T("Circle"), 13, true, t == "circle", "C"));
+            gDraw.Add(RibSmall("cad-arc", I18n.T("Arc"), 14, true, t == "arc", "A"));
+            gDraw.Add(RibSmall("cad-donut", I18n.T("Donut"), 129, true, t == "donut", "DO"));
+            gDraw.Add(RibSmall("cad-ellipse", I18n.T("Ellipse"), 81, true, t == "ellipse", "EL"));
+            gDraw.Add(RibSmall("cad-spline", I18n.T("Spline"), 82, true, t == "spline", "SPL"));
+            gDraw.Add(RibSmall("cad-polygon", I18n.T("Polygon"), 17, true, t == "polygon", "POL"));
+            gDraw.Add(RibSmall("cad-xline", I18n.T("Construction line"), 18, true, t == "xline", "XL"));
+            gDraw.Add(RibSmall("cad-ray", I18n.T("Ray"), 19, true, t == "ray", "RAY"));
+            gDraw.Add(RibSmall("cad-point", I18n.T("Point"), 92, true, t == "point", "PO"));
+            gDraw.Add(RibSmall("cad-revcloud", I18n.T("Revision cloud"), 93, true, t == "revcloud", "RC"));
+            gDraw.Add(RibSmall("cad-divide", I18n.T("Divide"), 94, true, t == "divide", "DIV"));
+            gDraw.Add(RibSmall("cad-wipeout", I18n.T("Wipeout"), 96, true, t == "wipeout", "WO"));
+            gDraw.Add(RibSmall("cad-text", I18n.T("Text"), 15, true, t == "text", "T"));
+            gDraw.Add(RibSmall("cad-hatch", I18n.T("Hatch"), 16, true, t == "hatch", "H / BH"));
+            gs.Add(gDraw);
+
+            RibbonGroup gMod = new RibbonGroup(I18n.T("Modify"));
+            gMod.Add(RibLarge("cad-move", I18n.T("Move"), 20, true, t == "move", "M"));
+            gMod.Add(RibLarge("cad-copy", I18n.T("Copy"), 21, true, t == "copy", "CO"));
+            gMod.Add(RibSmall("cad-rotate", I18n.T("Rotate"), 22, true, t == "rotate", "RO"));
+            gMod.Add(RibSmall("cad-scale", I18n.T("Scale"), 23, true, t == "scale", "SC"));
+            gMod.Add(RibSmall("cad-mirror", I18n.T("Mirror"), 24, true, t == "mirror", "MI"));
+            gMod.Add(RibSmall("cad-align", I18n.T("Align"), 128, true, t == "align", "AL"));
+            gMod.Add(RibSmall("cad-trim", I18n.T("Trim"), 25, true, t == "trim", "TR"));
+            gMod.Add(RibSmall("cad-extend", I18n.T("Extend"), 26, true, t == "extend", "EX"));
+            gMod.Add(RibSmall("cad-offset", I18n.T("Offset"), 27, true, t == "offset", "O"));
+            gMod.Add(RibSmall("cad-fillet", I18n.T("Fillet"), 28, true, t == "fillet", "F"));
+            gMod.Add(RibSmall("cad-chamfer", I18n.T("Chamfer"), 29, true, t == "chamfer", "CHA"));
+            gMod.Add(RibSmall("cad-stretch", I18n.T("Stretch"), 35, true, t == "stretch", "S"));
+            gMod.Add(RibSmall("cad-break", I18n.T("Break"), 30, true, t == "break", "BR"));
+            gMod.Add(RibSmall("cad-join", I18n.T("Join"), 36, true, t == "join", "J"));
+            gMod.Add(RibSmall("cad-array", I18n.T("Array"), 31, true, t == "array", "AR"));
+            gMod.Add(RibSmall("cad-explode", I18n.T("Explode"), 32, false, false, "X"));
+            gMod.Add(RibSmall("cad-matchprop", I18n.T("Match properties"), 34, true, t == "matchprop", "MA"));
+            gMod.Add(RibSmall("cad-purge", I18n.T("Overkill"), 97, false, false, "OVERKILL"));
+            gMod.Add(RibSmall("cad-erase", I18n.T("Erase"), 33, false, false, "E / Del"));
+            gs.Add(gMod);
+        } else if (tab == 1) {
+            if (dock != null) { dock.ClearSwitches(); }
+            RibbonGroup gDim = new RibbonGroup(I18n.T("Annotate"));
+            gDim.Add(RibLarge("cad-dim-ali", I18n.T("Aligned"), 40, true, t == "dim", "DAL"));
+            gDim.Add(RibLarge("cad-dim-lin", I18n.T("Linear"), 41, true, t == "dimlin", "DLI"));
+            gDim.Add(RibSmall("cad-dim-rad", I18n.T("Radius"), 42, true, t == "dimrad", "DRA"));
+            gDim.Add(RibSmall("cad-dim-dia", I18n.T("Diameter"), 43, true, t == "dimdia", "DDI"));
+            gDim.Add(RibSmall("cad-dim-ang", I18n.T("Angular"), 44, true, t == "dimang", "DAN"));
+            gDim.Add(RibSmall("cad-arc", I18n.T("Arc length"), 137, true, t == "dimarc", "DAR"));
+            gDim.Add(RibSmall("cad-dim-dco", I18n.T("Continue"), 66, true, t == "dimcontinue", "DCO"));
+            gDim.Add(RibSmall("cad-dim-dba", I18n.T("Baseline"), 67, true, t == "dimbaseline", "DBA"));
+            gDim.Add(RibSmall("cad-dim-ord", I18n.T("Ordinate"), 68, true, t == "dimordinate", "DOR"));
+            gDim.Add(RibSmall("cad-centermark", I18n.T("Center mark"), 98, true, t == "centermark", "CM"));
+            gDim.Add(RibSmall("cad-centerline", I18n.T("Centerline"), 99, true, t == "centerline", "CL"));
+            gDim.Add(RibSmall("cad-dimstyle", I18n.T("Dim style"), 123, false, false, "DS"));
+            gDim.Add(RibSmall("cad-rename", I18n.T("Edit"), 133, false, false, "ED"));
+            gs.Add(gDim);
+
+            RibbonGroup gNote = new RibbonGroup(I18n.T("Text") + " & " + I18n.T("Hatch"));
+            gNote.Add(RibLarge("cad-text", I18n.T("Text"), 15, true, t == "text", "T"));
+            gNote.Add(RibLarge("cad-text", I18n.T("MText"), 6, true, t == "mtext", "MT"));
+            gNote.Add(RibLarge("cad-leader", I18n.T("Leader"), 83, true, t == "leader", "LE"));
+            gNote.Add(RibSmall("cad-leader", I18n.T("Multileader"), 141, true, t == "mleader", "MLD"));
+            gNote.Add(RibSmall("cad-table", I18n.T("Table"), 120, false, false, "TB"));
+            gNote.Add(RibSmall("cad-tolerance", I18n.T("Tolerance"), 121, false, false, "TOL"));
+            gNote.Add(RibSmall("cad-rename", I18n.T("Text style"), 49, false, false, "ST"));
+            gNote.Add(RibSmall("cad-text", I18n.T("Field"), 147, false, false, "FIELD"));
+            gNote.Add(RibSmall("cad-find", I18n.T("Update fields"), 148, false, false, "UPDATEFIELD"));
+            gNote.Add(RibSmall("cad-find", I18n.T("Find"), 125, false, false, "FIND"));
+            gNote.Add(RibSmall("cad-hatch", I18n.T("Hatch"), 16, true, t == "hatch", "H / BH"));
+            gNote.Add(RibSmall("cad-boundary", I18n.T("Boundary"), 124, true, t == "boundary", "BO"));
+            gNote.Add(RibSmall("cad-pedit", I18n.T("Edit polyline"), 38, true, t == "pedit", "PE"));
+            gNote.Add(RibSmall("cad-lengthen", I18n.T("Lengthen"), 37, true, t == "lengthen", "LEN"));
+            gNote.Add(RibSmall("cad-draworder", I18n.T("Draw order"), 39, true, t == "draworder", "DR"));
+            gs.Add(gNote);
+
+            RibbonGroup gMeas = new RibbonGroup(I18n.T("Measure"));
+            gMeas.Add(RibLarge("cad-dist", I18n.T("Distance"), 45, true, t == "dist", "DI"));
+            gMeas.Add(RibLarge("cad-area", I18n.T("Area"), 46, true, t == "area", "AA"));
+            gMeas.Add(RibSmall("cad-list", I18n.T("List"), 47, false, false, "LI"));
+            gMeas.Add(RibSmall("cad-select", I18n.T("ID point"), 48, true, t == "id", "ID"));
+            gMeas.Add(RibSmall("cad-measure", I18n.T("Measure points"), 95, true, t == "measure", "ME"));
+            gMeas.Add(RibSmall("cad-fab", I18n.T("Fabrication stats"), 126, false, false, "FAB"));
+            gs.Add(gMeas);
+        } else if (tab == 2) {
+            if (dock != null) { dock.ClearSwitches(); }
+            RibbonGroup gBlk = new RibbonGroup(I18n.T("Blocks"));
+            gBlk.Add(RibLarge("cad-block", I18n.T("Block"), 50, false, false, "B"));
+            gBlk.Add(RibLarge("cad-insert", I18n.T("Insert"), 51, true, t == "insert", "I"));
+            gBlk.Add(RibSmall("cad-bedit", I18n.T("Block editor"), 84, true, ed != null && ed.IsEditingBlock(), "BEDIT"));
+            gBlk.Add(RibSmall("cad-attdef", I18n.T("Attribute"), 85, false, false, "ATTDEF"));
+            gBlk.Add(RibSmall("cad-rename", I18n.T("Edit attributes"), 86, false, false, "ATTEDIT"));
+            gBlk.Add(RibSmall("cad-explode", I18n.T("Explode"), 32, false, false, "X"));
+            gBlk.Add(RibSmall("cad-wipeout", I18n.T("XClip"), 142, true, t == "xclip", "XC"));
+            gBlk.Add(RibSmall("cad-list", I18n.T("Block count"), 136, false, false, "BCOUNT"));
+            gBlk.Add(RibSmall("cad-table", I18n.T("BOM table"), 140, false, false, "BOM"));
+            gBlk.Add(RibSmall("cad-purge", I18n.T("Purge"), 56, false, false, "PU"));
+            gBlk.Add(RibSmall("cad-purge", I18n.T("Audit"), 139, false, false, "AUDIT"));
+            gBlk.Add(RibSmall("cad-open", I18n.T("Recover"), 146, false, false, "RECOVER"));
+            gBlk.Add(RibSmall("cad-list", I18n.T("Check standards"), 145, false, false, "CHKSTD"));
+            gs.Add(gBlk);
+
+            RibbonGroup gXref = new RibbonGroup(I18n.T("XREF"));
+            gXref.Add(RibLarge("cad-xref", I18n.T("External references"), 87, false, false, "XREF"));
+            gXref.Add(RibSmall("cad-open", I18n.T("Attach XREF"), 88, false, false, "XATTACH"));
+            gXref.Add(RibSmall("cad-open", I18n.T("Image"), 122, false, false, "IM"));
+            gs.Add(gXref);
+
+            CadLayer cur = doc != null ? doc.FindLayer(doc.CurrentLayer) : null;
+            RibbonGroup gLay = new RibbonGroup(I18n.T("Layers"));
+            gLay.Add(RibLarge("cad-layer", I18n.T("New layer"), 52, false, false, "LA"));
+            gLay.Add(RibSmall("cad-to-layer", I18n.T("Assign"), 53, false, false, ""));
+            gLay.Add(RibSmall("cad-eye", I18n.T(cur != null && !cur.Visible ? "Show" : "Hide"), 54, true, cur != null && !cur.Visible, ""));
+            gLay.Add(RibSmall("cad-lock", I18n.T(cur != null && cur.Locked ? "Unlock" : "Lock"), 55, true, cur != null && cur.Locked, ""));
+            gLay.Add(RibSmall("cad-noplot", I18n.T(cur != null && !cur.Plottable ? "No plot" : "Plot"), 57, true, cur != null && !cur.Plottable, ""));
+            gLay.Add(RibSmall("cad-eye", I18n.T("Layer isolate"), 58, true, t == "layiso", "LAYISO"));
+            gLay.Add(RibSmall("cad-eye", I18n.T("Layer unisolate"), 134, false, false, "LAYUNISO"));
+            gLay.Add(RibSmall("cad-eye", I18n.T("Layer on"), 59, false, false, "LAYON"));
+            gLay.Add(RibSmall("cad-laymcur", I18n.T("Make layer current"), 130, true, t == "laymcur", "LAYMCUR"));
+            gLay.Add(RibSmall("cad-laycur", I18n.T("Match current layer"), 131, true, t == "laycur", "LAYCUR"));
+            gLay.Add(RibSmall("cad-layer", I18n.T("Layer states"), 138, false, false, "LAS"));
+            gs.Add(gLay);
+        } else if (tab == 3) {
+            if (dock != null) { dock.ClearSwitches(); }
+            RibbonGroup gPlot = new RibbonGroup(I18n.T("Plot"));
+            gPlot.Add(RibLarge("cad-preview", I18n.T("Preview"), 60, true, ed != null && ed.PlotPreview, "PREVIEW"));
+            gPlot.Add(RibLarge("cad-pdf", I18n.T("PDF"), 61, false, false, "PLOT"));
+            gPlot.Add(RibSmall("cad-pdf", I18n.T("PDF (all sheets)"), 62, false, false, "PDF ALL"));
+            gPlot.Add(RibSmall("cad-print", I18n.T("Print"), 63, false, false, "PRINT"));
+            gPlot.Add(RibSmall("cad-ctb", I18n.T("Plot styles (CTB)"), 89, false, false, "CTB"));
+            gPlot.Add(RibSmall("cad-mview", I18n.T("Viewport"), 90, false, false, "MVIEW"));
+            gPlot.Add(RibSmall("cad-table", I18n.T("Title block"), 143, false, false, "TBGEN"));
+            gPlot.Add(RibSmall("cad-pdf", I18n.T("Publish"), 144, false, false, "PUBLISH"));
+            gs.Add(gPlot);
+
+            RibbonGroup gExp = new RibbonGroup(I18n.T("Export"));
+            gExp.Add(RibLarge("cad-export-dxf", I18n.T("Export DXF"), 64, false, false, "DXF"));
+            gExp.Add(RibLarge("cad-export-svg", I18n.T("Export SVG"), 65, false, false, "SVG"));
+            gExp.Add(RibSmall("cad-export-dxf", I18n.T("Export DXF R2010"), 91, false, false, "DXF2010"));
+            gExp.Add(RibSmall("cad-zoom-paper", I18n.T("Paper"), 4, false, false, ""));
+            gExp.Add(RibSmall("cad-zoom-extents", I18n.T("Zoom extents"), 3, false, false, "Z"));
+            gs.Add(gExp);
+        } else if (tab == 4) {
+            RibbonGroup gWs = new RibbonGroup(I18n.T("Workspace"));
+            gWs.Add(RibLarge("cad-new", I18n.T("New tab"), 76, false, false, "Ctrl+N"));
+            gWs.Add(RibLarge("cad-reset-layout", I18n.T("Reset layout"), 70, false, false, I18n.T("Reset layout")));
+            gWs.Add(RibSmall("cad-zoom-extents", I18n.T("Zoom extents"), 3, false, false, "Z"));
+            gWs.Add(RibSmall("cad-zoom-paper", I18n.T("Paper"), 4, false, false, ""));
+            gWs.Add(RibSmall("cad-compare", I18n.T("Compare drawings"), 127, true, ed != null && ed.CompareOverlay != null, "COMPARE"));
+            gs.Add(gWs);
+
+            RibbonGroup gUcs = new RibbonGroup(I18n.T("UCS"));
+            gUcs.Add(RibLarge("cad-select", I18n.T("WCS"), 71, true, doc != null && doc.IsWorldUcs(), "UCS W"));
+            gUcs.Add(RibSmall("cad-select", I18n.T("UCS Origin"), 72, true, t == "ucs", "UCS O"));
+            gUcs.Add(RibSmall("cad-rotate", I18n.T("UCS Z-Rotate"), 75, false, false, "UCS Z"));
+            gUcs.Add(RibSmall("cad-line", I18n.T("UCS 3-Point"), 73, false, false, "UCS 3P"));
+            gUcs.Add(RibSmall("cad-select", I18n.T("UCS Object"), 74, false, false, "UCS OB"));
+            gs.Add(gUcs);
+
+            if (dock != null) {
+                dockSwitchBase = 0;
+                for (int gi = 0; gi < gs.Count; gi = gi + 1) { dockSwitchBase = dockSwitchBase + gs[gi].items.Count; }
+                dock.AddSwitchGroup(gs, I18n.T("Panels"));
+                string[] panelOrder = new string[] { "outline", "properties", "layers", "plot", "commands", "console" };
+                RibbonGroup gPanels = gs[gs.Count - 1];
+                for (int pi = 0; pi < gPanels.items.Count && pi < panelOrder.Length; pi = pi + 1) {
+                    gPanels.items[pi].act = 100 + pi;
+                    dockSwitchIds.Add(panelOrder[pi]);
+                }
+            }
+        } else {
+            if (dock != null) { dock.ClearSwitches(); }
+            bool m3d = ed != null && ed.Mode3D;
+            int vs3 = ed != null ? ed.VisualStyle3D : 0;
+            bool hasClip = ed != null && ed.SectionPlanes != null && ed.SectionPlanes.Count > 0;
+            RibbonGroup g3View = new RibbonGroup(I18n.T("3D Viewport"));
+            g3View.Add(RibLarge("cad-preview", I18n.T(m3d ? "3D View" : "2D / 3D"), 200, true, m3d, "3D / 2D"));
+            g3View.Add(RibLarge("cad-rotate", I18n.T("Orbit"), 201, true, ed != null && ed.OrbitMode3D, "3DORBIT"));
+            g3View.Add(RibSmall("cad-zoom-extents", I18n.T("SW ISO"), 202, false, false, "VIEW3D ISO"));
+            g3View.Add(RibSmall("cad-zoom-extents", I18n.T("Top"), 203, false, false, "VIEW3D TOP"));
+            g3View.Add(RibSmall("cad-zoom-extents", I18n.T("Front"), 204, false, false, "VIEW3D FRONT"));
+            g3View.Add(RibSmall("cad-zoom-extents", I18n.T("Right"), 205, false, false, "VIEW3D RIGHT"));
+            g3View.Add(RibSmall("cad-zoom-win", I18n.T("Perspective"), 206, true, ed != null && ed.Perspective3D, "PERSPECTIVE"));
+            gs.Add(g3View);
+            RibbonGroup images=new RibbonGroup(I18n.T("Image modeling"));
+            images.Add(RibSmall("cad-mview",I18n.T("Three views"),249,false,false,"THREEVIEW"));
+            images.Add(RibSmall("cad-open",I18n.T("Import OBJ"),250,false,false,"OBJIN"));
+            images.Add(RibSmall("cad-preview",I18n.T("Image colors"),251,true,ed!=null && ed.ImageColors3D,"IMAGECOLORS"));
+            gs.Add(images);
+
+            RibbonGroup g3Vis = new RibbonGroup(I18n.T("Visual & Section"));
+            g3Vis.Add(RibSmall("cad-hatch", I18n.T("Shaded+Edges"), 207, true, m3d && vs3 == 0, "VS SHADEDEDGES"));
+            g3Vis.Add(RibSmall("cad-line", I18n.T("Wireframe"), 208, true, m3d && vs3 == 2, "VS WIREFRAME"));
+            g3Vis.Add(RibSmall("cad-preview", I18n.T("X-Ray"), 209, true, m3d && vs3 == 3, "VS XRAY"));
+            g3Vis.Add(RibSmall("cad-break", I18n.T("Section Z"), 210, true, hasClip, "SECTIONPLANE"));
+            g3Vis.Add(RibSmall("cad-move", I18n.T("3D Gizmo"), 234, true, ed != null && ed.Gizmo3D, "GIZMO3D"));
+            g3Vis.Add(RibSmall("cad-explode", I18n.T("Explode 3D"), 240, true, ed != null && ed.Explode3D != null && ed.Explode3D.Active, "EXPLODE3D"));
+            gs.Add(g3Vis);
+
+            RibbonGroup g3Sol = new RibbonGroup(I18n.T("Solids"));
+            g3Sol.Add(RibSmall("cad-rect", I18n.T("Box"), 212, false, false, "BOX"));
+            g3Sol.Add(RibSmall("cad-circle", I18n.T("Cylinder"), 213, false, false, "CYLINDER"));
+            g3Sol.Add(RibSmall("cad-circle", I18n.T("Sphere"), 214, false, false, "SPHERE"));
+            g3Sol.Add(RibSmall("cad-polygon", I18n.T("Cone"), 215, false, false, "CONE"));
+            g3Sol.Add(RibSmall("cad-donut", I18n.T("Torus"), 216, false, false, "TORUS"));
+            g3Sol.Add(RibSmall("cad-stretch", I18n.T("Extrude"), 217, false, false, "EXTRUDE 20"));
+            g3Sol.Add(RibSmall("cad-rotate", I18n.T("Revolve"), 218, false, false, "REVOLVE 360"));
+            g3Sol.Add(RibSmall("cad-spline", I18n.T("Sweep"), 225, false, false, "SWEEP"));
+            g3Sol.Add(RibSmall("cad-ellipse", I18n.T("Loft"), 226, false, false, "LOFT"));
+            gs.Add(g3Sol);
+
+            RibbonGroup g3Feat = new RibbonGroup(I18n.T("3D Features"));
+            g3Feat.Add(RibSmall("cad-offset", I18n.T("Shell"), 227, false, false, "SHELL 3"));
+            g3Feat.Add(RibSmall("cad-fillet", I18n.T("Fillet 3D"), 228, false, false, "FILLET3D 3"));
+            g3Feat.Add(RibSmall("cad-chamfer", I18n.T("Chamfer 3D"), 229, false, false, "CHAMFER3D 3"));
+            g3Feat.Add(RibSmall("cad-stretch", I18n.T("PressPull"), 230, false, false, "PRESSPULL 10"));
+            g3Feat.Add(RibSmall("cad-circle", I18n.T("Hole 3D"), 241, false, false, "HOLE3D"));
+            g3Feat.Add(RibSmall("cad-join", I18n.T("Boss 3D"), 242, false, false, "BOSS3D"));
+            g3Feat.Add(RibSmall("cad-rect", I18n.T("Face UCS"), 235, true, ed != null && ed.WorkPlane != null && ed.WorkPlane.Active, "UCSFACE"));
+            g3Feat.Add(RibSmall("cad-array", I18n.T("Polar Array"), 246, false, false, "ARRAY3D POLAR 6"));
+            g3Feat.Add(RibSmall("cad-mirror", I18n.T("Mirror 3D"), 247, false, false, "MIRROR3D"));
+            gs.Add(g3Feat);
+
+            RibbonGroup g3Ops = new RibbonGroup(I18n.T("Inspect & Export"));
+            g3Ops.Add(RibSmall("cad-compare", I18n.T("Clash Check"), 238, true, ed != null && ed.LastInterference != null && ed.LastInterference.HasClash(), "INTERFERE"));
+            g3Ops.Add(RibSmall("cad-dist", I18n.T("Measure 3D"), 243, true, ed != null && ed.Measure3DResult != null && ed.Measure3DResult.Active, "MEASURE3D"));
+            g3Ops.Add(RibSmall("cad-mview", I18n.T("4-View Sheet"), 231, false, false, "VIEWBASE"));
+            g3Ops.Add(RibSmall("cad-save", I18n.T("Export STEP"), 232, false, false, "STEPOUT"));
+            g3Ops.Add(RibSmall("cad-export-dxf", I18n.T("Export GLB"), 244, false, false, "GLBOUT"));
+            g3Ops.Add(RibSmall("cad-block", I18n.T("Gearbox Demo"), 248, false, false, "DEMO3D6"));
+            gs.Add(g3Ops);
+        }
+        rib.SetGroups(gs);
+    }
+
+    void OnRibbonCommand() {
+        Ribbon rib = Get<Ribbon>("MainRibbon");
+        if (rib == null) { return; }
+        int act = rib.lastAct;
+        if (act >= 100 && act < 120 && dock != null) {
+            int idx = act - 100;
+            if (dockSwitchBase >= 0 && dock.HandleRibbon(dockSwitchBase + idx)) {
+                SyncRibbonState();
+                ui.GetApp().RequestRedraw();
+            }
+            return;
+        }
+        if (act == 1) { OnTool("select"); }
+        else if (act == 2) { OnTool("pan"); }
+        else if (act == 3) { view.FitDrawing(); FocusCanvas(); }
+        else if (act == 4) { ZoomToPaper(); FocusCanvas(); }
+        else if (act == 5) { OnTool("zoomwin"); }
+        else if (act == 6) { OnTool("mtext"); }
+        else if (act == 10) { OnTool("line"); }
+        else if (act == 11) { OnTool("pline"); }
+        else if (act == 12) { OnTool("rect"); }
+        else if (act == 13) { OnTool("circle"); }
+        else if (act == 14) { OnTool("arc"); }
+        else if (act == 15) { OnTool("text"); }
+        else if (act == 16) { OnTool("hatch"); }
+        else if (act == 17) { OnTool("polygon"); }
+        else if (act == 18) { OnTool("xline"); }
+        else if (act == 19) { OnTool("ray"); }
+        else if (act == 20) { OnTool("move"); }
+        else if (act == 21) { OnTool("copy"); }
+        else if (act == 22) { OnTool("rotate"); }
+        else if (act == 23) { OnTool("scale"); }
+        else if (act == 24) { OnTool("mirror"); }
+        else if (act == 25) { OnTool("trim"); }
+        else if (act == 26) { OnTool("extend"); }
+        else if (act == 27) { OnTool("offset"); }
+        else if (act == 28) { OnTool("fillet"); }
+        else if (act == 29) { OnTool("chamfer"); }
+        else if (act == 30) { OnTool("break"); }
+        else if (act == 31) { OnTool("array"); }
+        else if (act == 32) { OnTool("explode"); }
+        else if (act == 33) { OnTool("erase"); }
+        else if (act == 34) { OnTool("matchprop"); }
+        else if (act == 35) { OnTool("stretch"); }
+        else if (act == 36) { OnTool("join"); }
+        else if (act == 37) { OnTool("lengthen"); }
+        else if (act == 38) { OnTool("pedit"); }
+        else if (act == 39) { OnTool("draworder"); }
+        else if (act == 40) { OnTool("dim"); }
+        else if (act == 41) { OnTool("dimlin"); }
+        else if (act == 42) { OnTool("dimrad"); }
+        else if (act == 43) { OnTool("dimdia"); }
+        else if (act == 44) { OnTool("dimang"); }
+        else if (act == 45) { OnTool("dist"); }
+        else if (act == 46) { OnTool("area"); }
+        else if (act == 47) { ed.ListSelection(); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 48) { OnTool("id"); }
+        else if (act == 49) { OpenTextStyleModal(); }
+        else if (act == 50) { OnTool("block"); }
+        else if (act == 51) { OnTool("insert"); }
+        else if (act == 52) { OnAddLayer(); }
+        else if (act == 53) { OnMoveToLayer(); }
+        else if (act == 54) { OnToggleLayerVisible(); }
+        else if (act == 55) { OnToggleLayerLock(); }
+        else if (act == 56) { OnPurge(); }
+        else if (act == 57) { OnToggleLayerPlot(); }
+        else if (act == 58) { OnTool("layiso"); }
+        else if (act == 59) { ed.Execute("layon"); FocusCanvas(); }
+        else if (act == 60) { OnPlotPreview(); }
+        else if (act == 61) { OnPdf(); }
+        else if (act == 62) { OnPdfAll(); }
+        else if (act == 63) { OnPrint(); }
+        else if (act == 64) { RunFileAction("dxf", ""); }
+        else if (act == 65) { RunFileAction("svg", ""); }
+        else if (act == 66) { OnTool("dimcontinue"); }
+        else if (act == 67) { OnTool("dimbaseline"); }
+        else if (act == 68) { OnTool("dimordinate"); }
+        else if (act == 70) { ResetDockLayout(); }
+        else if (act == 71) { ed.Execute("ucs w"); FocusCanvas(); }
+        else if (act == 72) { ed.Execute("ucs o"); FocusCanvas(); }
+        else if (act == 73) { ed.Execute("ucs 3p"); FocusCanvas(); }
+        else if (act == 74) { ed.Execute("ucs ob"); FocusCanvas(); }
+        else if (act == 75) { ed.Execute("ucs z"); FocusCanvas(); }
+        else if (act == 76) { NewTab(true); }
+        else if (act == 80) { OpenQSelectModal(); }
+        else if (act == 81) { OnTool("ellipse"); }
+        else if (act == 82) { OnTool("spline"); }
+        else if (act == 83) { OnTool("leader"); }
+        else if (act == 84) { OpenBeditModal(); }
+        else if (act == 85) { OpenAttDefModal(); }
+        else if (act == 86) { OpenAttEditModal(); }
+        else if (act == 87) { OpenXrefModal(); }
+        else if (act == 88) { OnBrowseXref(); }
+        else if (act == 89) { OpenCtbModal(); }
+        else if (act == 90) { OpenMviewModal(); }
+        else if (act == 91) { RunFileAction("dxf2010", ""); }
+        else if (act == 92) { OnTool("point"); }
+        else if (act == 93) { OnTool("revcloud"); }
+        else if (act == 94) { OnTool("divide"); }
+        else if (act == 95) { OnTool("measure"); }
+        else if (act == 96) { OnTool("wipeout"); }
+        else if (act == 97) { ed.Execute("overkill"); FocusCanvas(); }
+        else if (act == 98) { OnTool("centermark"); }
+        else if (act == 99) { OnTool("centerline"); }
+        else if (act == 120) { OpenTableModal(); }
+        else if (act == 121) { OpenToleranceModal(); }
+        else if (act == 122) { OnBrowseImage(); }
+        else if (act == 123) { OpenDimStyleModal(); }
+        else if (act == 124) { OnTool("boundary"); }
+        else if (act == 125) { OpenFindModal(); }
+        else if (act == 126) { ed.Execute("fab"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 127) { OpenCompareAction(); }
+        else if (act == 128) { OnTool("align"); }
+        else if (act == 129) { OnTool("donut"); }
+        else if (act == 130) { OnTool("laymcur"); }
+        else if (act == 131) { OnTool("laycur"); }
+        else if (act == 132) { OpenDraftSettingsModal(); }
+        else if (act == 133) { ed.Execute("ed"); FocusCanvas(); }
+        else if (act == 134) { ed.Execute("layuniso"); FocusCanvas(); }
+        else if (act == 135) { ed.Execute("selectsimilar"); FocusCanvas(); }
+        else if (act == 136) { ed.Execute("bcount"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 137) { OnTool("dimarc"); }
+        else if (act == 138) { OpenLayerStateModal(); }
+        else if (act == 139) { ed.Execute("audit"); if (dock != null) { dock.Focus("console"); } view.Invalidate(); FocusCanvas(); }
+        else if (act == 140) { ed.Execute("bom table"); view.Invalidate(); FocusCanvas(); }
+        else if (act == 141) { OnTool("mleader"); }
+        else if (act == 142) { OnTool("xclip"); }
+        else if (act == 143) { OpenTitleBlockModal(); }
+        else if (act == 144) { OpenPublishModal(); }
+        else if (act == 145) { OpenStandardsModal(); }
+        else if (act == 146) { OnBrowseRecover(); }
+        else if (act == 147) { OpenFieldModal(); }
+        else if (act == 148) { ed.Execute("updatefield"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 200) { ed.Execute(ed.Mode3D ? "2d" : "3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 201) { ed.Execute("3dorbit"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 202) { ed.Execute("view3d iso"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 203) { ed.Execute("view3d top"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 204) { ed.Execute("view3d front"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 205) { ed.Execute("view3d right"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 206) { ed.Execute("perspective"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 207) { ed.Execute("vs shadededges"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 208) { ed.Execute("vs wireframe"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 209) { ed.Execute("vs xray"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 210) { ed.Execute("sectionplane"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 211) { ed.Execute("sectionplane off"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 212) { ed.Execute("box"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 213) { ed.Execute("cylinder"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 214) { ed.Execute("sphere"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 215) { ed.Execute("cone"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 216) { ed.Execute("torus"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 217) { Open3DParamModal("Extrude", "Height", "20", "extrude"); }
+        else if (act == 218) { Open3DParamModal("Revolve", "Angle (deg)", "360", "revolve"); }
+        else if (act == 219) { ed.Execute("union3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 220) { ed.Execute("subtract3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 221) { ed.Execute("intersect3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 222) { ed.Execute("massprop"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 223) { ed.Execute("flatshot iso"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 224) { ed.Execute("demo3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 225) { ed.Execute("sweep"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 226) { ed.Execute("loft"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 227) { Open3DParamModal("Shell", "Wall thickness", "3", "shell"); }
+        else if (act == 228) { Open3DParamModal("Fillet 3D", "Radius", "3", "fillet3d"); }
+        else if (act == 229) { Open3DParamModal("Chamfer 3D", "Distance", "3", "chamfer3d"); }
+        else if (act == 230) { Open3DParamModal("PressPull", "Offset distance", "10", "presspull"); }
+        else if (act == 231) { ed.Execute("viewbase"); view.ZoomExtents(); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 232) { ed.Execute("stepout"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 233) { ed.Execute("demo3d2"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 234) { ed.Execute("gizmo3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 235) {
+            if (ed.WorkPlane != null && ed.WorkPlane.Active) { ed.Execute("ucsworld"); }
+            else { ed.Execute("ucsface"); }
+            view.Invalidate(); Sync(); FocusCanvas();
+        }
+        else if (act == 236) { ed.Execute("featrollback"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 237) { ed.Execute("align3d top"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 238) {
+            if (ed.LastInterference != null && ed.LastInterference.HasClash()) { ed.Execute("interfere clear"); }
+            else { ed.Execute("interfere"); }
+            view.Invalidate(); Sync(); FocusCanvas();
+        }
+        else if (act == 239) { ed.Execute("demo3d3"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 240) { ed.Execute("explode3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 241) { ed.Execute("hole3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 242) { ed.Execute("boss3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 243) {
+            if (ed.Measure3DResult != null && ed.Measure3DResult.Active) { ed.Execute("measure3d clear"); }
+            else { ed.Execute("measure3d"); }
+            view.Invalidate(); Sync(); FocusCanvas();
+        }
+        else if (act == 244) { ed.Execute("glbout"); if (dock != null) { dock.Focus("console"); } FocusCanvas(); }
+        else if (act == 245) { ed.Execute("demo3d4"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 246) { Open3DParamModal("Polar Array 3D", "Count", "6", "array3d polar"); }
+        else if (act == 247) { ed.Execute("mirror3d"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 249) { OpenThreeView(); }
+        else if (act == 250) { BrowseImageMesh(34); }
+        else if (act == 251) { ed.Execute("imagecolors"); view.Invalidate(); Sync(); FocusCanvas(); }
+        else if (act == 248) { ed.Execute("demo3d6"); view.Invalidate(); Sync(); FocusCanvas(); }
+    }
+
+    void ZoomToPaper() {
+        PlotFrame pf = PlotFrame.Compute(doc, doc.CurrentSheet());
+        view.ZoomToBox(BBox.FromCorners(pf.MX(0.0), pf.MY(0.0), pf.MX(pf.PaperW), pf.MY(pf.PaperH)));
+    }
+
+    void Open3DParamModal(string titleKey, string promptKey, string defaultVal, string cmdPrefix) {
+        ClearDlgFields();
+        App app = ui.GetApp();
+        Column body = new Column().Gap(app.Scale(6));
+        body.Add(new Label(I18n.T(promptKey)).Small());
+        dlgInput1 = new Input(defaultVal);
+        dlgInput1.SetProp("class", "small");
+        body.Add(dlgInput1);
+        List<string> labels = new List<string>();
+        List<Action> acts = new List<Action>();
+        labels.Add(I18n.T("Apply"));
+        acts.Add(() => {
+            string val = dlgInput1 != null ? dlgInput1.GetText().Trim() : "";
+            string fullCmd = val != "" ? (cmdPrefix + " " + val) : cmdPrefix;
+            ed.Execute(fullCmd);
+            view.Invalidate();
+            Sync();
+            FocusCanvas();
+        });
+        labels.Add(I18n.T("Cancel"));
+        acts.Add(() => { FocusCanvas(); });
+        ShowFormDialog(I18n.T(titleKey), body, labels, acts, 1, dlgInput1);
+    }
+
+    // ---- 多文档页签（DocTabs / MDI）----
+
+    void SetupDocTabs() {
+        Tabs dt = Get<Tabs>("DocTabs");
+        if (dt == null) { return; }
+        dt.SetHostModel(true);
+        dt.ClosableAll = true;
+        dt.SetShowAdd(true);
+        if (!docTabsHooked) {
+            docTabsHooked = true;
+            dt.TabChanged.Add(() => { OnDocTabChanged(); });
+            dt.TabClosed.Add(() => { OnDocTabClosed(); });
+            dt.TabAdded.Add(() => { NewTab(true); });
+        }
+        SyncDocTabs();
+    }
+
+    string TabDisplayLabel(CadDocSlot s) {
+        string name = s.Doc.FilePath == "" ? I18n.T("Untitled") : ZanCAD.FileName(s.Doc.FilePath);
+        if (s.Doc.Dirty) { name = name + " *"; }
+        return name;
+    }
+
+    void SyncDocTabs() {
+        Tabs dt = Get<Tabs>("DocTabs");
+        if (dt == null || docSlots == null) { return; }
+        string opts = "";
+        for (int i = 0; i < docSlots.Count; i = i + 1) {
+            if (i > 0) { opts = opts + "|"; }
+            opts = opts + TabDisplayLabel(docSlots[i]);
+        }
+        string sig = Convert.ToString(activeDocIdx) + "|" + opts;
+        if (sig == docTabsSig) { return; }
+        docTabsSig = sig;
+        docTabsUpdating = true;
+        dt.SetOptionsText(opts);
+        if (dt.Active() != activeDocIdx && activeDocIdx >= 0 && activeDocIdx < docSlots.Count) {
+            dt.Select(activeDocIdx);
+        }
+        docTabsUpdating = false;
+    }
+
+    void OnDocTabChanged() {
+        if (docTabsUpdating) { return; }
+        Tabs dt = Get<Tabs>("DocTabs");
+        if (dt == null) { return; }
+        int idx = dt.Active();
+        if (idx >= 0 && idx < docSlots.Count && idx != activeDocIdx) {
+            SwitchToTab(idx);
+            FocusCanvas();
+        }
+    }
+
+    void OnDocTabClosed() {
+        Tabs dt = Get<Tabs>("DocTabs");
+        if (dt == null) { return; }
+        int idx = dt.ClosedIndex();
+        if (idx >= 0 && idx < docSlots.Count) {
+            CloseTabAt(idx);
+        }
+    }
+
+    void SaveSlotViewState() {
+        if (docSlots == null || activeDocIdx < 0 || activeDocIdx >= docSlots.Count || view == null) { return; }
+        CadDocSlot cur = docSlots[activeDocIdx];
+        cur.WorkingPath = currentWorkingPath;
+        cur.ViewScale = view.ViewScale;
+        cur.CenterX = view.CenterX;
+        cur.CenterY = view.CenterY;
+        CadView3D v3 = view.View3D();
+        if (v3 != null) {
+            cur.HasCam3D = true;
+            cur.Cam3DTargetX = v3.Target.X;
+            cur.Cam3DTargetY = v3.Target.Y;
+            cur.Cam3DTargetZ = v3.Target.Z;
+            cur.Cam3DDistance = v3.Distance;
+            cur.Cam3DOrthoHeight = v3.OrthoHeight;
+            cur.Cam3DOriginX = v3.Origin.X;
+            cur.Cam3DOriginY = v3.Origin.Y;
+            cur.Cam3DOriginZ = v3.Origin.Z;
+        }
+    }
+
+    void ApplySlotToForm(int idx) {
+        if (assistantOpen) { ResetAssistant(true,false); }
+        if (view != null) { view.DiscardInteraction(); }
+        activeDocIdx = idx;
+        CadDocSlot s = docSlots[idx];
+        doc = s.Doc;
+        ed = s.Ed;
+        currentWorkingPath = s.WorkingPath != "" ? s.WorkingPath : ZanCAD.DefaultPath();
+        if (view != null) {
+            view.Ed = ed;
+            view.ClearDyn();
+            view.ViewScale = s.ViewScale > 0.0 ? s.ViewScale : 4.0;
+            view.CenterX = s.CenterX;
+            view.CenterY = s.CenterY;
+            CadView3D v3 = view.View3D();
+            if (v3 != null) {
+                if (s.HasCam3D) {
+                    v3.Target = new P3(s.Cam3DTargetX, s.Cam3DTargetY, s.Cam3DTargetZ);
+                    v3.Distance = s.Cam3DDistance > 1.0 ? s.Cam3DDistance : 260.0;
+                    v3.OrthoHeight = s.Cam3DOrthoHeight > 1.0 ? s.Cam3DOrthoHeight : 160.0;
+                    v3.Origin = new P3(s.Cam3DOriginX, s.Cam3DOriginY, s.Cam3DOriginZ);
+                } else {
+                    ed.Fit3DPending = true;
+                }
+            }
+            if (s.FitPending) {
+                s.FitPending = false;
+                view.ZoomExtents();
+            }
+        }
+        syncedRevision = -1;
+        syncedLogCount = -1;
+        lastLayerSig = "";
+        sheetSig = "";
+        outlineSig = "";
+        plotSig = "";
+        propBindingKey = "";
+        docTabsSig = "";
+        SetupPlotSelects();
+        Sync();
+        if (view != null) { view.Invalidate(); }
+    }
+
+    void SwitchToTab(int idx) {
+        if (docSlots == null || idx < 0 || idx >= docSlots.Count || idx == activeDocIdx) { return; }
+        string clipJson = ed != null ? ed.LastClipboardJson : "";
+        SaveSlotViewState();
+        ApplySlotToForm(idx);
+        if (clipJson != "" && ed != null && ed.LastClipboardJson != clipJson) {
+            ed.ImportClipboardPayload(clipJson);
+        }
+    }
+
+    void NewTab(bool focus) {
+        SaveSlotViewState();
+        string clipJson = ed != null ? ed.LastClipboardJson : "";
+        Document nd = new Document();
+        Editor ne = new Editor(nd);
+        if (ed != null) {
+            ne.ShowGrid = ed.ShowGrid;
+            ne.GridSnap = ed.GridSnap;
+            ne.Ortho = ed.Ortho;
+            ne.ObjSnap = ed.ObjSnap;
+            ne.Polar = ed.Polar;
+            ne.PolarInc = ed.PolarInc;
+            ne.ShowLineWeight = ed.ShowLineWeight;
+        }
+        if (clipJson != "") { ne.ImportClipboardPayload(clipJson); }
+        ne.Say(I18n.T("Welcome to ZanCAD. Type a command (e.g. L, C, REC) or pick a tool."));
+        CadDocSlot ns = new CadDocSlot();
+        ns.RecoveryId = nextRecoveryId; nextRecoveryId = nextRecoveryId + 1;
+        ns.Doc = nd;
+        ns.Ed = ne;
+        ns.WorkingPath = ZanCAD.DefaultPath();
+        ns.FitPending = true;
+        docSlots.Add(ns);
+        ApplySlotToForm(docSlots.Count - 1);
+        if (focus) { FocusCanvas(); }
+    }
+
+    void CloseTabAt(int idx) {
+        if (docSlots == null || idx < 0 || idx >= docSlots.Count) { return; }
+        int target = idx;
+        ConfirmDiscardSlot(target, () => { ForceCloseTabAt(target); });
+    }
+
+    void ForceCloseTabAt(int idx) {
+        if (docSlots == null || idx < 0 || idx >= docSlots.Count) { return; }
+        if (recovery != null) { SafeFile.DeleteQuiet(recovery.AutosaveSlotPath(docSlots[idx].RecoveryId)); }
+        if (docSlots.Count == 1) {
+            docSlots[idx].RecoveryId = nextRecoveryId; nextRecoveryId = nextRecoveryId + 1;
+            doc.Reset();
+            SetPathText(ZanCAD.DefaultPath());
+            ed.Cancel();
+            ed.Say(I18n.T("New drawing"));
+            view.ZoomExtents();
+            ed.Touch();
+            docTabsSig = "";
+            SyncDocTabs();
+            return;
+        }
+        string clipJson = ed != null ? ed.LastClipboardJson : "";
+        if (idx == activeDocIdx) {
+            docSlots.RemoveAt(idx);
+            int nextIdx = idx < docSlots.Count ? idx : docSlots.Count - 1;
+            ApplySlotToForm(nextIdx);
+            if (clipJson != "" && ed != null && ed.LastClipboardJson != clipJson) {
+                ed.ImportClipboardPayload(clipJson);
+            }
+        } else {
+            docSlots.RemoveAt(idx);
+            if (idx < activeDocIdx) { activeDocIdx = activeDocIdx - 1; }
+            docTabsSig = "";
+            SyncDocTabs();
+        }
+    }
+
+    int FindOpenSlot(string p) {
+        string norm = p.Replace("\\", "/").ToLower();
+        for (int i = 0; i < docSlots.Count; i = i + 1) {
+            string sp = docSlots[i].Doc.FilePath;
+            if (sp != "" && sp.Replace("\\", "/").ToLower() == norm) { return i; }
+        }
+        return -1;
+    }
+
+    // ---- 图纸布局页签（SheetTabs）----
+
+    bool sheetTabsHooked = false;
+
+    void SetupSheetTabs() {
+        Tabs st = Get<Tabs>("SheetTabs");
+        if (st == null) { return; }
+        st.SetShowAdd(true);
+        if (!sheetTabsHooked) {
+            sheetTabsHooked = true;
+            st.TabChanged.Add(() => { OnSheetTabChanged(); });
+            st.TabAdded.Add(() => { ed.Execute("layout new"); });
+        }
+        SyncSheetTabs();
+    }
+
+    void OnSheetTabChanged() {
+        if (sheetUpdating || doc == null) { return; }
+        Tabs st = Get<Tabs>("SheetTabs");
+        if (st == null) { return; }
+        int idx = st.Active();
+        if (idx >= 0 && idx < doc.Sheets.Count && idx != doc.CurrentSheetIndex) {
+            ed.Execute("layout " + doc.Sheets[idx].Name);
+            SetupPlotSelects();
+        }
+    }
+
+    void SyncSheetTabs() {
+        Tabs st = Get<Tabs>("SheetTabs");
+        if (st == null || doc == null) { return; }
+        string opts = "";
+        for (int i = 0; i < doc.Sheets.Count; i = i + 1) {
+            if (i > 0) { opts = opts + "|"; }
+            opts = opts + doc.Sheets[i].Name;
+        }
+        string sig = Convert.ToString(doc.CurrentSheetIndex) + "|" + opts;
+        if (sig == sheetSig) { return; }
+        sheetSig = sig;
+        sheetUpdating = true;
+        st.SetOptionsText(opts);
+        st.Select(doc.CurrentSheetIndex);
+        sheetUpdating = false;
+    }
+
+    // ---- 大纲 TreeView（图纸 / 图层 / 块 / 对象）----
+
+    static string EntityIcon(string kind) {
+        if (kind == "line") { return "cad-line"; }
+        if (kind == "xline") { return "cad-xline"; }
+        if (kind == "ray") { return "cad-ray"; }
+        if (kind == "circle") { return "cad-circle"; }
+        if (kind == "arc") { return "cad-arc"; }
+        if (kind == "polyline") { return "cad-pline"; }
+        if (kind == "text" || kind == "mtext") { return "cad-text"; }
+        if (kind == "dimension") { return "cad-dim-ali"; }
+        if (kind == "radialdim") { return "cad-dim-rad"; }
+        if (kind == "angulardim") { return "cad-dim-ang"; }
+        if (kind == "ordinatedim") { return "cad-dim-ord"; }
+        if (kind == "arclendim") { return "cad-arc"; }
+        if (kind == "insert") { return "cad-block"; }
+        if (kind == "hatch") { return "cad-hatch"; }
+        if (kind == "ellipse") { return "cad-ellipse"; }
+        if (kind == "spline") { return "cad-spline"; }
+        if (kind == "leader") { return "cad-leader"; }
+        if (kind == "point") { return "cad-point"; }
+        if (kind == "tolerance") { return "cad-tolerance"; }
+        if (kind == "table") { return "cad-table"; }
+        if (kind == "wipeout") { return "cad-wipeout"; }
+        if (kind == "image") { return "cad-open"; }
+        return "cad-select";
+    }
+
+    void SyncOutline() {
+        if (outlineTree == null || doc == null) { return; }
+        string q = outlineFilter != null ? outlineFilter.GetText().Trim().ToLower() : "";
+        string sig = Convert.ToString(ed.Revision) + "|" + Convert.ToString(doc.CurrentSheetIndex) + "|"
+            + doc.CurrentLayer + "|" + q + "|" + I18n.Current();
+        if (sig == outlineSig) { return; }
+        outlineSig = sig;
+
+        outlineNodes.Clear();
+
+        // 0. 商业级 3D 装配体与参数化特征树（仅当文档含 3D 实体时自动置顶显示）
+        List<Solid3DEnt> solids3d = new List<Solid3DEnt>();
+        double totalMass3d = 0.0;
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            if (doc.Entities[i] is Solid3DEnt) {
+                Solid3DEnt s = (Solid3DEnt)doc.Entities[i];
+                solids3d.Add(s);
+                totalMass3d = totalMass3d + s.MassGrams();
+            }
+        }
+        if (solids3d.Count > 0) {
+            List<TreeNode> asmKids = new List<TreeNode>();
+            if (q == "" || "bom".Contains(q)) {
+                TreeNode bomAct = TreeNode.FileIcon(I18n.T("Insert 3D BOM Table") + " (" + Convert.ToString(solids3d.Count) + ")", 1, "cad-table");
+                bomAct.WithPayload("cmd:bom3d table");
+                asmKids.Add(bomAct);
+            }
+            int slim = solids3d.Count < 80 ? solids3d.Count : 80;
+            for (int i = 0; i < slim; i = i + 1) {
+                Solid3DEnt s = solids3d[i];
+                string pname = s.Label != "" ? s.Label : (s.SolidKind + " #" + Convert.ToString(s.Id));
+                string mat = s.MaterialName != "" ? s.MaterialName : "Default";
+                string lbl = (s.Selected ? "● " : "") + pname + " [" + mat + " · " + Geo.FmtPrec(s.MassGrams(), 1) + "g]";
+                bool partMatch = (q == "" || lbl.ToLower().Contains(q));
+                List<TreeNode> fKids = new List<TreeNode>();
+                for (int fi = 0; fi < s.Features.Count; fi = fi + 1) {
+                    string flbl = "#" + Convert.ToString(fi) + " " + s.Features[fi].Summary();
+                    if (q != "" && !partMatch && !flbl.ToLower().Contains(q)) { continue; }
+                    TreeNode fn = TreeNode.FileIcon(flbl, 2, "cad-props");
+                    fn.WithPayload("feat:" + Convert.ToString(s.Id) + ":" + Convert.ToString(fi));
+                    fKids.Add(fn);
+                }
+                if (!partMatch && fKids.Count == 0) { continue; }
+                if (s.Features.Count > 0) {
+                    TreeNode pn = TreeNode.Dir(lbl, 1, s.Selected || q != "");
+                    pn.icon = "cad-block";
+                    pn.WithPayload("ent:" + Convert.ToString(s.Id));
+                    asmKids.Add(pn);
+                    for (int fi = 0; fi < fKids.Count; fi = fi + 1) { asmKids.Add(fKids[fi]); }
+                } else {
+                    TreeNode pn = TreeNode.FileIcon(lbl, 1, "cad-block");
+                    pn.WithPayload("ent:" + Convert.ToString(s.Id));
+                    asmKids.Add(pn);
+                }
+            }
+            if (asmKids.Count > 0 || q == "") {
+                TreeNode dir3 = TreeNode.Dir(I18n.T("3D Assembly") + " (" + Convert.ToString(solids3d.Count)
+                    + " · " + Geo.FmtPrec(totalMass3d, 1) + "g)", 0, true);
+                dir3.icon = "cad-block";
+                outlineNodes.Add(dir3);
+                for (int i = 0; i < asmKids.Count; i = i + 1) { outlineNodes.Add(asmKids[i]); }
+            }
+            if (doc.Mates3D != null && doc.Mates3D.Count > 0) {
+                List<TreeNode> mateKids = new List<TreeNode>();
+                if (q == "" || "mate".Contains(q) || "solve".Contains(q)) {
+                    TreeNode solveAct = TreeNode.FileIcon(I18n.T("Solve 3D Mates"), 1, "cad-props");
+                    solveAct.WithPayload("cmd:matesolve");
+                    mateKids.Add(solveAct);
+                }
+                for (int mi = 0; mi < doc.Mates3D.Count; mi = mi + 1) {
+                    AssemblyMate3D m3 = doc.Mates3D[mi];
+                    string mlbl = "#" + Convert.ToString(m3.Id) + " " + m3.Summary(doc);
+                    if (q != "" && !mlbl.ToLower().Contains(q)) { continue; }
+                    TreeNode mn = TreeNode.FileIcon(mlbl, 1, "cad-compare");
+                    mn.WithPayload("mate:" + Convert.ToString(m3.Id));
+                    mateKids.Add(mn);
+                }
+                if (mateKids.Count > 0 || q == "") {
+                    TreeNode dirM = TreeNode.Dir(I18n.T("3D Mates") + " (" + Convert.ToString(doc.Mates3D.Count) + ")", 0, true);
+                    dirM.icon = "cad-compare";
+                    outlineNodes.Add(dirM);
+                    for (int mi = 0; mi < mateKids.Count; mi = mi + 1) { outlineNodes.Add(mateKids[mi]); }
+                }
+            }
+        }
+
+        // 1. 图纸
+        List<TreeNode> sheetKids = new List<TreeNode>();
+        for (int i = 0; i < doc.Sheets.Count; i = i + 1) {
+            PlotSettings sh = doc.Sheets[i];
+            string lbl = (i == doc.CurrentSheetIndex ? "● " : "") + sh.Name + " (" + sh.Paper + ")";
+            if (q != "" && !lbl.ToLower().Contains(q)) { continue; }
+            TreeNode sn = TreeNode.FileIcon(lbl, 1, "cad-zoom-paper");
+            sn.WithPayload("sheet:" + Convert.ToString(i));
+            sheetKids.Add(sn);
+        }
+        if (sheetKids.Count > 0 || q == "") {
+            TreeNode dirS = TreeNode.Dir(I18n.T("Sheets") + " (" + Convert.ToString(doc.Sheets.Count) + ")", 0, true);
+            dirS.icon = "cad-zoom-paper";
+            outlineNodes.Add(dirS);
+            for (int i = 0; i < sheetKids.Count; i = i + 1) { outlineNodes.Add(sheetKids[i]); }
+        }
+
+        // 2. 图层
+        Dictionary<string, int> layerCnts = doc.LayerEntityCounts();
+        List<TreeNode> layerKids = new List<TreeNode>();
+        for (int i = 0; i < doc.Layers.Count; i = i + 1) {
+            CadLayer l = doc.Layers[i];
+            int cnt = layerCnts.ContainsKey(l.Name) ? layerCnts[l.Name] : 0;
+            string lbl = (l.Name == doc.CurrentLayer ? "● " : "") + l.Name + " (" + Convert.ToString(cnt) + ")";
+            if (!l.Visible) { lbl = lbl + " · " + I18n.T("hidden"); }
+            if (l.Locked) { lbl = lbl + " · " + I18n.T("locked"); }
+            if (!l.Plottable) { lbl = lbl + " · " + I18n.T("no plot"); }
+            if (q != "" && !lbl.ToLower().Contains(q)) { continue; }
+            TreeNode ln = TreeNode.FileIcon(lbl, 1, "cad-layer");
+            ln.WithPayload("layer:" + l.Name);
+            layerKids.Add(ln);
+        }
+        if (layerKids.Count > 0 || q == "") {
+            TreeNode dirL = TreeNode.Dir(I18n.T("Layers") + " (" + Convert.ToString(doc.Layers.Count) + ")", 0, true);
+            dirL.icon = "cad-layer";
+            outlineNodes.Add(dirL);
+            for (int i = 0; i < layerKids.Count; i = i + 1) { outlineNodes.Add(layerKids[i]); }
+        }
+
+        // 3. 块定义
+        List<TreeNode> blockKids = new List<TreeNode>();
+        int blkCount = 0;
+        for (int i = 0; i < doc.Blocks.Count; i = i + 1) {
+            BlockDef b = doc.Blocks[i];
+            if (b.Anonymous) { continue; }
+            blkCount = blkCount + 1;
+            string lbl = b.Name + " (" + Convert.ToString(b.Ents.Count) + ")";
+            if (q != "" && !lbl.ToLower().Contains(q)) { continue; }
+            TreeNode bn = TreeNode.FileIcon(lbl, 1, "cad-block");
+            bn.WithPayload("block:" + b.Name);
+            blockKids.Add(bn);
+        }
+        if (blockKids.Count > 0 || (q == "" && blkCount > 0)) {
+            TreeNode dirB = TreeNode.Dir(I18n.T("Blocks") + " (" + Convert.ToString(blkCount) + ")", 0, true);
+            dirB.icon = "cad-block";
+            outlineNodes.Add(dirB);
+            for (int i = 0; i < blockKids.Count; i = i + 1) { outlineNodes.Add(blockKids[i]); }
+        }
+
+        // 4. 图元列表（3D 实体已在上方 3D 装配树展示，此处展示 2D 草图/图元，最多 120 个以保持轻量响应）
+        List<TreeNode> entKids = new List<TreeNode>();
+        int twoDCount = 0;
+        for (int i = 0; i < doc.Entities.Count; i = i + 1) {
+            Entity e = doc.Entities[i];
+            if (solids3d.Count > 0 && e is Solid3DEnt) { continue; }
+            twoDCount = twoDCount + 1;
+            if (entKids.Count >= 120) { continue; }
+            string lbl = (e.Selected ? "● " : "") + I18n.T(ZanCAD.KindName(e.Kind()))
+                + " #" + Convert.ToString(e.Id) + " [" + e.Layer + "]";
+            if (q != "" && !lbl.ToLower().Contains(q)) { continue; }
+            TreeNode en = TreeNode.FileIcon(lbl, 1, ZanCAD.EntityIcon(e.Kind()));
+            en.WithPayload("ent:" + Convert.ToString(e.Id));
+            entKids.Add(en);
+        }
+        if (entKids.Count > 0 || (q == "" && twoDCount > 0) || solids3d.Count == 0) {
+            TreeNode dirE = TreeNode.Dir(I18n.T("Objects") + " (" + Convert.ToString(twoDCount) + ")",
+                0, (twoDCount <= 40 && solids3d.Count == 0) || q != "");
+            dirE.icon = "cad-outline";
+            outlineNodes.Add(dirE);
+            for (int i = 0; i < entKids.Count; i = i + 1) { outlineNodes.Add(entKids[i]); }
+        }
+
+        outlineTree.Bind(outlineNodes);
+    }
+
+    void OnOutlineSelected() {
+        if (outlineTree == null || doc == null || !outlineTree.HasSelection()) { return; }
+        TreeNode n = outlineTree.Selected();
+        if (n == null || n.payload == "") { return; }
+        string p = n.payload;
+        if (p.StartsWith("sheet:")) {
+            int idx = 0;
+            if (int.TryParse(p.Substring(6), out idx) && idx >= 0 && idx < doc.Sheets.Count) {
+                ed.Execute("layout " + doc.Sheets[idx].Name);
+                SetupPlotSelects();
+            }
+        } else if (p.StartsWith("layer:")) {
+            string lname = p.Substring(6);
+            if (doc.FindLayer(lname) != null && doc.CurrentLayer != lname) {
+                doc.Checkpoint();
+                doc.CurrentLayer = lname;
+                ed.Say(I18n.F("Current layer: {0}", lname));
+                ed.Touch();
+            }
+        } else if (p.StartsWith("block:")) {
+            string bname = p.Substring(6);
+            ed.Execute("insert " + bname);
+            FocusCanvas();
+        } else if (p.StartsWith("ent:")) {
+            int eid = 0;
+            if (int.TryParse(p.Substring(4), out eid)) {
+                Entity target = doc.FindById(eid);
+                if (target != null) {
+                    doc.ClearSelection();
+                    target.Selected = true;
+                    ed.Touch();
+                    view.Invalidate();
+                    if (dock != null) { dock.Focus("properties"); }
+                }
+            }
+        } else if (p.StartsWith("feat:")) {
+            List<string> parts = p.Split(':');
+            int eid = 0; int fidx = 0;
+            if (parts.Count >= 3 && int.TryParse(parts[1], out eid) && int.TryParse(parts[2], out fidx)) {
+                Entity target = doc.FindById(eid);
+                if (target is Solid3DEnt) {
+                    Solid3DEnt s = (Solid3DEnt)target;
+                    doc.ClearSelection();
+                    s.Selected = true;
+                    if (fidx >= 0 && fidx < s.Features.Count) {
+                        FeatureOp3D f = s.Features[fidx];
+                        ed.Say("Feature #" + Convert.ToString(fidx) + " " + f.Summary()
+                            + " [" + f.PrimaryParamLabel() + "=" + Geo.FmtPrec(f.PrimaryParamValue(), 2)
+                            + "] — run FEATEDIT " + Convert.ToString(fidx) + " <val>");
+                    }
+                    ed.Touch();
+                    view.Invalidate();
+                    if (dock != null) { dock.Focus("properties"); }
+                }
+            }
+        } else if (p.StartsWith("mate:")) {
+            int mid = 0;
+            if (int.TryParse(p.Substring(5), out mid) && doc.Mates3D != null) {
+                for (int i = 0; i < doc.Mates3D.Count; i = i + 1) {
+                    if (doc.Mates3D[i].Id == mid) {
+                        AssemblyMate3D m3 = doc.Mates3D[i];
+                        doc.ClearSelection();
+                        Entity ea = doc.FindById(m3.PartAId);
+                        Entity eb = doc.FindById(m3.PartBId);
+                        if (ea != null) { ea.Selected = true; }
+                        if (eb != null) { eb.Selected = true; }
+                        ed.Say("3D Mate #" + Convert.ToString(mid) + ": " + m3.Summary(doc));
+                        ed.Touch();
+                        view.Invalidate();
+                        break;
+                    }
+                }
+            }
+        } else if (p.StartsWith("cmd:")) {
+            ed.Execute(p.Substring(4));
+            view.Invalidate();
+            Sync();
+            FocusCanvas();
+        }
+    }
+
+    // ---- 最近文件 ----
+
+    bool recentUpdating = false;
+    bool recentHooked = false;
+
+    void SetupRecentSelect() {
+        SelectBox sel = Get<SelectBox>("RecentSelect");
+        if (sel == null) { return; }
+        recentUpdating = true;
+        string opts = "";
+        for (int i = 0; i < settings.Recent.Count; i = i + 1) {
+            if (i > 0) { opts = opts + "|"; }
+            opts = opts + ZanCAD.FileName(settings.Recent[i]);
+        }
+        bool first = sel.OptionsText() == "" && !recentHooked;
+        sel.SetOptionsText(opts);
+        sel.SetProp("hint", I18n.T("Recent files"));
+        sel.ClearSelection();
+        if (first) { recentHooked = true; sel.Change.Add(() => { OnRecentPicked(); }); }
+        recentUpdating = false;
+    }
+
+    void OnRecentPicked() {
+        if (recentUpdating) { return; }
+        SelectBox sel = Get<SelectBox>("RecentSelect");
+        if (sel == null) { return; }
+        int i = sel.Selected();
+        if (i < 0 || i >= settings.Recent.Count) { return; }
+        string p = settings.Recent[i];
+        RunFileAction("open", p);
+        SetupRecentSelect();
+    }
+
+    void RememberFile(string p) {
+        settings.Touch(p);
+        settings.Save();
+        SetupRecentSelect();
+    }
+
+    // ---- 多语言 ----
+
+    void RegisterTexts() {
+        textIds = new List<string>();
+        textKeys = new List<string>();
+        tipIds = new List<string>();
+        tipKeys = new List<string>();
+        Map("AssistButton", "Design assistant");
+        Map("BatchLabelLayer","Layer");
+        Map("BatchLabelColor","Color");
+        Map("BatchLabelPattern","Linetype");
+        Map("BatchLabelWeight","Lineweight");
+        Map("BatchStart","Batch properties"); Map("BatchCenter","Center lines");
+        Map("RiskLabel","Minimum clearance"); Map("RiskLocate","Locate"); Map("RiskNext","Next risk");
+        Map("BatchReset","Reset"); Map("BatchByLayer","ByLayer");
+        Map("StepOnly","Only this step"); Map("StepAll","Include all");
+        Map("GapLabel", "Gap limit"); Map("InspectButton", "Inspect");
+        Map("EditSelection", "Edit selection");
+        Map("HealthCheck","Drawing health");
+        Map("MoveSuggest","Suggest moves");
+        Map("MoveAdopt","Edit group");
+        Map("MoveWhy","Review moves");
+        Map("RoundCheck","Hole spacing"); Map("RoundTitle","Hole spacing"); Map("RoundLabel","Minimum web");
+        Map("MovePrev","Previous option"); Map("MoveNext","Next option");
+        Map("MoveRemove","Remove move"); Map("MoveClear","Clear group");
+        Map("MoveConfirm","Confirm move"); Map("MoveBack","Back to finding");
+        Map("RoundRun","Recheck"); Map("RoundBack","Back to assistant");
+        Ctl("RoundCheck").SetProp("tip",I18n.T("Treat visible circles as holes on the active layer or in a single-layer selection. One optional closed outline."));
+        Map("WebLabel","Minimum web"); Map("WebInspect","Check web");
+        Ctl("WebLimit").SetProp("tip",I18n.T("Optional minimum for edge and hole clearances in drawing units. Press Enter to inspect."));
+        Map("ParamLabel_length","Slot length");
+        Map("ParamLabel_w","Width");
+        Map("ParamLabel_h","Height");
+        Map("ParamLabel_diameter","Hole Ø");
+        Map("ParamLabel_margin","Margin");
+        Map("ParamLabel_corner","Corner R");
+        Map("ParamLabel_rows","Rows");
+        Map("ParamLabel_columns","Columns");
+        Map("LocalPlan", "Local preview"); Map("ModelPlan", "AI preview");
+        Map("AssistClose", "Close"); Map("IssuePrev", "Locate previous"); Map("IssueNext", "Locate next");
+        Map("IssueListToggle", "Findings");
+        Map("ContactInspect", "Check contacts"); Map("IssueRemove", "Preview removal"); Map("ConfirmRemoval", "Confirm removal");
+        Map("IssueBridge", "Preview bridge"); Map("PlanApply", "Apply"); Map("PlanCancel", "Cancel");
+        Map("HistoryButton", "History");
+        Map("PropsButton", "Properties");
+        Map("FocusButton", "Focus");
+        Map("NewButton", "New");
+        Map("OpenButton", "Open");
+        Map("SaveButton", "Save");
+        MapTip("SaveAsButton", "Save As");
+        MapTip("DxfButton", "Export DXF");
+        MapTip("SvgButton", "Export SVG");
+        MapTip("UndoButton", "Undo");
+        MapTip("RedoButton", "Redo");
+        MapTip("ZoomButton", "Zoom extents");
+        MapTip("SkinToggleButton", "Switch theme");
+        MapTip("AboutButton", "About");
+        Map("BeditSaveBtn", "Save block");
+        Map("BeditCloseBtn", "Close block");
+        Map("CurrentLayerLabel", "Current layer");
+        Map("AddLayerButton", "New layer");
+        Map("ToLayerButton", "Assign");
+        Map("RenameLayerButton", "Rename");
+        Map("DeleteLayerButton", "Delete");
+        Map("PurgeButton", "Purge");
+        Map("LayerColorLabel", "Layer color");
+        Map("LayerColorPickButton", "Color...");
+        Map("LayerListHeading", "Layers");
+        Map("SheetLabel", "Sheet");
+        Map("PaperLabel", "Paper");
+        Map("ScaleStyleLabel", "Scale");
+        Map("PlotAreaLabel", "Plot area");
+        Map("PlotWinButton", "Pick window");
+        Map("PreviewButton", "Preview");
+        Map("PrintButton", "Print");
+        Map("PdfButton", "PDF");
+        Map("PdfAllButton", "PDF (all sheets)");
+        Map("HelpHeading", "Commands");
+        Map("HelpText", "L line · PL polyline (A/L/U/C) · REC rectangle (F/C/D) · POL polygon · XL xline · RAY · C circle (2P/3P/TTR) · A arc · T text · M move · CO copy · S stretch · RO rotate · SC scale · MI mirror · E erase · TR trim · EX extend · O offset · F fillet · CHA chamfer · BR break (@) · J join · LEN lengthen · PE pedit · X explode · AR array (Polar) · DR draworder · DLI/DAL/DRA/DDI/DAN/DCO/DBA/DOR dimensions · B block · I insert · BEDIT · XREF · UCS (W/P/O/3P/OB/Z) · CB/PASTEORIG/PASTEBLOCK · NEWTAB/CLOSETAB · COL color · LA layer · LAYISO/LAYON/LAYOFF/LAYLCK/LAYULK · LT/LW · OSNAP · POLAR. Points: x,y  @dx,dy  @dist<angle  *wcs_x,wcs_y.");
+        Map("GridToggle", "GRID");
+        Map("SnapToggle", "SNAP");
+        Map("OrthoToggle", "ORTHO");
+        Map("OsnapToggle", "OSNAP");
+        Map("PolarToggle", "POLAR");
+        Map("LwtToggle", "LWT");
+        Map("DynToggle", "DYN");
+    }
+
+    void Map(string id, string key) {
+        textIds.Add(id);
+        textKeys.Add(key);
+    }
+
+    void MapTip(string id, string key) {
+        tipIds.Add(id);
+        tipKeys.Add(key);
+    }
+
+    void ApplyLanguage() {
+        for (int i = 0; i < textIds.Count; i = i + 1) {
+            SetText(textIds[i], I18n.T(textKeys[i]));
+        }
+        for (int i = 0; i < tipIds.Count; i = i + 1) {
+            Control c = Ctl(tipIds[i]);
+            if (c != null) { c.SetProp("tip", I18n.T(tipKeys[i])); }
+        }
+        if (dock != null) {
+            dock.SetTitle("viewport", I18n.T("Drawing"));
+            dock.SetTitle("outline", I18n.T("Outline"));
+            dock.SetTitle("properties", I18n.T("Properties"));
+            dock.SetTitle("layers", I18n.T("Layers"));
+            dock.SetTitle("plot", I18n.T("Plot"));
+            dock.SetTitle("commands", I18n.T("Commands"));
+            dock.SetTitle("console", I18n.T("Command"));
+            dock.SetTip("outline", I18n.T("Outline"));
+            dock.SetTip("properties", I18n.T("Properties"));
+            dock.SetTip("layers", I18n.T("Layers"));
+            dock.SetTip("plot", I18n.T("Plot"));
+            dock.SetTip("commands", I18n.T("Commands"));
+            dock.SetTip("console", I18n.T("Command"));
+            dock.emptyMenuLabel = I18n.T("No closed panels");
+            dock.SetSwitchHints(I18n.T("Click to hide this panel"), I18n.T("Click to show this panel"));
+        }
+        SelectionHint();
+        if (outlineFilter != null) { outlineFilter.SetProp("hint", I18n.T("Filter outline...")); }
+        Input cmdSearch = Get<Input>("CmdSearchInput");
+        if (cmdSearch != null) { cmdSearch.SetProp("hint", I18n.T("Search commands...")); }
+        if (propGrid != null) { propGrid.Empty = I18n.T("No selection"); }
+        Input cmd = Get<Input>("CmdInput");
+        if (cmd != null) { cmd.SetProp("hint", I18n.T("Type a command or coordinates, then press Enter")); }
+        SetupRibbon();
+        SetupLayerColorSelect();
+        SetupPlotSelects();
+        syncedLang = I18n.Current();
+        syncedRevision = -1;
+        lastLayerSig = "";
+        sheetSig = "";
+        outlineSig = "";
+        cmdPaletteSig = "";
+        propBindingKey = "";
+        SyncCommandPalette();
+        Sync();
+    }
+
+    void SetupLanguageSelect() {
+        SelectBox sel = Get<SelectBox>("LangSelect");
+        if (sel == null) { return; }
+        List<string> codes = I18n.Codes();
+        string opts = "";
+        int current = 0;
+        for (int i = 0; i < codes.Count; i = i + 1) {
+            if (i > 0) { opts = opts + "|"; }
+            opts = opts + I18n.NativeName(codes[i]);
+            if (codes[i] == I18n.Current()) { current = i; }
+        }
+        sel.SetOptionsText(opts);
+        sel.SetIndex(current);
+        sel.Change.Add(() => { OnLanguageChanged(); });
+    }
+
+    void OnLanguageChanged() {
+        SelectBox sel = Get<SelectBox>("LangSelect");
+        if (sel == null) { return; }
+        int idx = sel.Selected();
+        List<string> codes = I18n.Codes();
+        if (idx < 0 || idx >= codes.Count) { return; }
+        SwitchLanguage(codes[idx]);
+    }
+
+    void SwitchLanguage(string code) {
+        if (!I18n.IsSupported(code)) {
+            ed.Say(I18n.F("Unknown language: {0}", code));
+            return;
+        }
+        I18n.Set(code);
+        settings.Language = code;
+        settings.Save();
+        SelectBox sel = Get<SelectBox>("LangSelect");
+        List<string> codes = I18n.Codes();
+        for (int i = 0; sel != null && i < codes.Count; i = i + 1) {
+            if (codes[i] == code && sel.Selected() != i) { sel.SetIndex(i); }
+        }
+        ApplyLanguage();
+        ed.Say(I18n.F("Language: {0}", I18n.NativeName(code)));
+        Message.Info(ui.GetApp(), I18n.F("Language: {0}", I18n.NativeName(code)));
+    }
+
+    // ---- 双向 PropertyGrid 绑定与几何/通用属性编辑 ----
+
+    Binding<string> StrBind(string key, string val) {
+        Binding<string> b = null;
+        if (!propStrBindings.TryGetValue(key, out b) || b == null) {
+            b = val;
+            propStrBindings.Add(key, b);
+        } else {
+            b.Set(val);
+        }
+        return b;
+    }
+
+    Binding<bool> BoolBind(string key, bool val) {
+        Binding<bool> b = null;
+        if (!propBoolBindings.TryGetValue(key, out b) || b == null) {
+            b = val;
+            propBoolBindings.Add(key, b);
+        } else {
+            b.Set(val);
+        }
+        return b;
+    }
+
+    PropSpec StrProp(string key, string label, string val) {
+        PropSpec p = PropSpec.Text(key, label);
+        p.str = StrBind(key, val);
+        return p;
+    }
+
+    PropSpec BoolProp(string key, string label, bool val) {
+        PropSpec p = PropSpec.Bool(key, label);
+        p.flag = BoolBind(key, val);
+        return p;
+    }
+
+    PropSpec EnumProp(string key, string label, List<string> opts, string val) {
+        PropSpec p = PropSpec.Enum(key, label, opts);
+        p.str = StrBind(key, val);
+        return p;
+    }
+
+    List<string> LayerOptions() {
+        List<string> opts = new List<string>();
+        for (int i = 0; i < doc.Layers.Count; i = i + 1) { opts.Add(doc.Layers[i].Name); }
+        return opts;
+    }
+
+    List<string> ColorOptions(int cur) {
+        List<string> opts = new List<string>();
+        opts.Add(I18n.T("ByLayer"));
+        for (int i = 0; i < Palette.Count(); i = i + 1) { opts.Add(I18n.T(Palette.NameAt(i))); }
+        if (cur != 0 && Palette.IndexOf(cur) < 0) { opts.Add(Palette.Hex(cur)); }
+        opts.Add(I18n.T("Custom..."));
+        return opts;
+    }
+
+    string ColorLabelOf(int c) {
+        if (c == 0) { return I18n.T("ByLayer"); }
+        int idx = Palette.IndexOf(c);
+        return idx >= 0 ? I18n.T(Palette.NameAt(idx)) : Palette.Hex(c);
+    }
+
+    List<string> LineTypeOptions() {
+        List<string> opts = new List<string>();
+        opts.Add(I18n.T("ByLayer"));
+        List<string> names = LineTypes.Names();
+        for (int i = 0; i < names.Count; i = i + 1) { opts.Add(I18n.LineTypeName(names[i])); }
+        return opts;
+    }
+
+    string LineTypeLabelOf(string lt) {
+        return lt == "" ? I18n.T("ByLayer") : I18n.LineTypeName(lt);
+    }
+
+    List<string> LineWeightOptions() {
+        List<string> opts = new List<string>();
+        opts.Add(I18n.T("ByLayer"));
+        List<int> ws = LineTypes.Weights();
+        for (int i = 0; i < ws.Count; i = i + 1) { opts.Add(LineTypes.WeightLabel(ws[i])); }
+        return opts;
+    }
+
+    string LineWeightLabelOf(int lw) {
+        return lw < 0 ? I18n.T("ByLayer") : LineTypes.WeightLabel(lw);
+    }
+
+    List<string> TextStyleOptions(string cur) {
+        List<string> opts = new List<string>();
+        bool found = false;
+        for (int i = 0; i < doc.TextStyles.Count; i = i + 1) {
+            string n = doc.TextStyles[i].Name;
+            opts.Add(n);
+            if (n == cur) { found = true; }
+        }
+        if (cur != "" && !found) { opts.Add(cur); }
+        return opts;
+    }
+
+    List<string> AttachOptions() {
+        List<string> opts = new List<string>();
+        string[] keys = new string[] {
+            "Top left", "Top center", "Top right",
+            "Middle left", "Middle center", "Middle right",
+            "Bottom left", "Bottom center", "Bottom right"
+        };
+        for (int i = 0; i < keys.Length; i = i + 1) { opts.Add(I18n.T(keys[i])); }
+        return opts;
+    }
+
+    string AttachLabel(int a) {
+        List<string> opts = AttachOptions();
+        int idx = a >= 1 && a <= 9 ? a - 1 : 0;
+        return opts[idx];
+    }
+
+    List<string> TolSymOptions() {
+        List<string> opts = new List<string>();
+        opts.Add("POS"); opts.Add("PERP"); opts.Add("PARA"); opts.Add("FLAT");
+        opts.Add("CIRC"); opts.Add("CYL"); opts.Add("CONC"); opts.Add("SYMM");
+        return opts;
+    }
+
+    string TolSymOptionOf(string sym) {
+        string k = ToleranceEnt.CanonicalSym(sym);
+        if (k == "perp") { return "PERP"; }
+        if (k == "par") { return "PARA"; }
+        if (k == "flat") { return "FLAT"; }
+        if (k == "circ") { return "CIRC"; }
+        if (k == "cyl") { return "CYL"; }
+        if (k == "conc") { return "CONC"; }
+        if (k == "sym") { return "SYMM"; }
+        return "POS";
+    }
+
+    List<string> TolMatOptions() {
+        List<string> opts = new List<string>();
+        opts.Add(I18n.T("None"));
+        opts.Add("M");
+        opts.Add("L");
+        opts.Add("S");
+        return opts;
+    }
+
+    string TolMatLabelOf(string mat) {
+        string u = mat == null ? "" : mat.Trim().ToUpper();
+        if (u == "M" || u == "L" || u == "S") { return u; }
+        return I18n.T("None");
+    }
+
+    int MatchOptionIndex(List<string> opts, string val) {
+        for (int i = 0; i < opts.Count; i = i + 1) {
+            if (opts[i] == val) { return i; }
+        }
+        return -1;
+    }
+
+    List<string> DimStyleNameOptions() {
+        List<string> opts = new List<string>();
+        for (int i = 0; i < doc.DimStyles.Count; i = i + 1) { opts.Add(doc.DimStyles[i].Name); }
+        if (opts.Count == 0) { opts.Add("ISO-25"); }
+        return opts;
+    }
+
+    List<string> DimArrowStyleOptions() {
+        List<string> opts = new List<string>();
+        opts.Add("closed"); opts.Add("open"); opts.Add("tick"); opts.Add("dot");
+        return opts;
+    }
+
+    void AddDimBaseProps(List<PropSpec> specs, DimBase db) {
+        string sn = db.StyleName == null || db.StyleName == "" ? "ISO-25" : db.StyleName;
+        specs.Add(EnumProp("dim_style", I18n.T("Dim style"), DimStyleNameOptions(), sn));
+        specs.Add(EnumProp("dim_arrow", I18n.T("Arrow style"), DimArrowStyleOptions(), DimStyle.ArrowStyleName(db.ArrowStyle)));
+        specs.Add(StrProp("dim_lfac", I18n.T("Linear factor"), Geo.Fmt(db.LinearFactor)));
+        specs.Add(StrProp("dim_override", I18n.T("Override text"), db.TextOverride));
+        specs.Add(StrProp("dim_prefix", I18n.T("Prefix"), db.Prefix));
+        specs.Add(StrProp("dim_suffix", I18n.T("Suffix"), db.Suffix));
+        specs.Add(StrProp("dim_dec", I18n.T("Decimals"), Convert.ToString(db.Dec)));
+        specs.Add(EnumProp("dim_tolmode", I18n.T("Tolerance mode"), DimTolModeOptions(), DimTolModeLabelOf(db.TolMode)));
+        specs.Add(StrProp("dim_tolup", I18n.T("Upper tolerance"), Geo.FmtPrec(db.TolUpper, db.TolDec)));
+        specs.Add(StrProp("dim_tollo", I18n.T("Lower tolerance"), Geo.FmtPrec(db.TolLower, db.TolDec)));
+    }
+
+    void SyncProperties() {
+        if (propGrid == null || doc == null || ed == null) { return; }
+        propGridUpdating = true;
+        List<Entity> sel = doc.Selection();
+        List<PropSpec> specs = new List<PropSpec>();
+        string nextKey = "";
+
+        if (sel.Count == 0) {
+            nextKey = "none|" + I18n.Current() + "|" + Convert.ToString(doc.Layers.Count)
+                + "|" + Convert.ToString(doc.PdMode) + "|" + Geo.Fmt(doc.PdSize);
+            specs.Add(PropSpec.Section(I18n.T("Drawing")));
+            specs.Add(StrProp("doc_objects", I18n.T("Objects"), Convert.ToString(doc.Entities.Count)));
+            specs.Add(StrProp("doc_layers", I18n.T("Layers"), Convert.ToString(doc.Layers.Count)));
+            BBox ext = doc.Extents();
+            specs.Add(StrProp("doc_width", I18n.T("Width"), ext.Empty ? "0" : Geo.Fmt(ext.Width())));
+            specs.Add(StrProp("doc_height", I18n.T("Height"), ext.Empty ? "0" : Geo.Fmt(ext.Height())));
+
+            specs.Add(PropSpec.Section(I18n.T("Defaults")));
+            specs.Add(EnumProp("gen_layer", I18n.T("Current layer"), LayerOptions(), doc.CurrentLayer));
+            specs.Add(EnumProp("gen_color", I18n.T("Color"), ColorOptions(ed.CurrentColor), ColorLabelOf(ed.CurrentColor)));
+            specs.Add(EnumProp("gen_lt", I18n.T("Linetype"), LineTypeOptions(), LineTypeLabelOf(ed.CurrentLineType)));
+            specs.Add(EnumProp("gen_lw", I18n.T("Lineweight"), LineWeightOptions(), LineWeightLabelOf(ed.CurrentLineWeight)));
+            specs.Add(StrProp("doc_pdmode", I18n.T("Point style"), Convert.ToString(doc.PdMode)));
+            specs.Add(StrProp("doc_pdsize", I18n.T("Point size"), Geo.Fmt(doc.PdSize)));
+        } else if (sel.Count == 1) {
+            Entity e = sel[0];
+            nextKey = "ent|" + Convert.ToString(e.Id) + "|" + e.Kind() + "|" + I18n.Current()
+                + "|" + Convert.ToString(doc.Layers.Count) + "|" + Convert.ToString(doc.TextStyles.Count);
+            specs.Add(PropSpec.Section(I18n.T("General") + " — " + I18n.T(ZanCAD.KindName(e.Kind()))));
+            specs.Add(EnumProp("gen_layer", I18n.T("Layer"), LayerOptions(), e.Layer));
+            specs.Add(EnumProp("gen_color", I18n.T("Color"), ColorOptions(e.Color), ColorLabelOf(e.Color)));
+            specs.Add(EnumProp("gen_lt", I18n.T("Linetype"), LineTypeOptions(), LineTypeLabelOf(e.LineType)));
+            specs.Add(EnumProp("gen_lw", I18n.T("Lineweight"), LineWeightOptions(), LineWeightLabelOf(e.LineWeight)));
+
+            specs.Add(PropSpec.Section(I18n.T("Geometry")));
+            if (e is LineEnt) {
+                LineEnt le = (LineEnt)e;
+                specs.Add(StrProp("line_ax", I18n.T("Start X"), Geo.Fmt(le.A.X)));
+                specs.Add(StrProp("line_ay", I18n.T("Start Y"), Geo.Fmt(le.A.Y)));
+                specs.Add(StrProp("line_bx", I18n.T("End X"), Geo.Fmt(le.B.X)));
+                specs.Add(StrProp("line_by", I18n.T("End Y"), Geo.Fmt(le.B.Y)));
+                specs.Add(StrProp("line_len", I18n.T("Length"), Geo.Fmt(le.Length())));
+                specs.Add(StrProp("line_ang", I18n.T("Angle"), Geo.FmtPrec(le.AngleDeg(), 2)));
+            } else if (e is XlineEnt) {
+                XlineEnt xe = (XlineEnt)e;
+                specs.Add(StrProp("xl_px", I18n.T("Base X"), Geo.Fmt(xe.P.X)));
+                specs.Add(StrProp("xl_py", I18n.T("Base Y"), Geo.Fmt(xe.P.Y)));
+                specs.Add(StrProp("xl_dx", I18n.T("Dir X"), Geo.FmtPrec(xe.Dir.X, 4)));
+                specs.Add(StrProp("xl_dy", I18n.T("Dir Y"), Geo.FmtPrec(xe.Dir.Y, 4)));
+            } else if (e is CircleEnt) {
+                CircleEnt ce = (CircleEnt)e;
+                specs.Add(StrProp("cir_cx", I18n.T("Center X"), Geo.Fmt(ce.C.X)));
+                specs.Add(StrProp("cir_cy", I18n.T("Center Y"), Geo.Fmt(ce.C.Y)));
+                specs.Add(StrProp("cir_r", I18n.T("Radius"), Geo.Fmt(ce.R)));
+                specs.Add(StrProp("cir_d", I18n.T("Diameter"), Geo.Fmt(ce.R * 2.0)));
+                specs.Add(StrProp("cir_area", I18n.T("Area"), Geo.Fmt(Math.PI * ce.R * ce.R)));
+            } else if (e is ArcEnt) {
+                ArcEnt ae = (ArcEnt)e;
+                specs.Add(StrProp("arc_cx", I18n.T("Center X"), Geo.Fmt(ae.C.X)));
+                specs.Add(StrProp("arc_cy", I18n.T("Center Y"), Geo.Fmt(ae.C.Y)));
+                specs.Add(StrProp("arc_r", I18n.T("Radius"), Geo.Fmt(ae.R)));
+                specs.Add(StrProp("arc_a0", I18n.T("Start angle"), Geo.FmtPrec(ae.A0, 2)));
+                specs.Add(StrProp("arc_a1", I18n.T("End angle"), Geo.FmtPrec(ae.A1, 2)));
+                specs.Add(StrProp("arc_len", I18n.T("Arc length"), Geo.Fmt(Geo.Rad(ae.Sweep()) * ae.R)));
+            } else if (e is PolyEnt) {
+                PolyEnt pe = (PolyEnt)e;
+                specs.Add(BoolProp("poly_closed", I18n.T("Closed"), pe.Closed));
+                specs.Add(StrProp("poly_width", I18n.T("Global width"), Geo.Fmt(pe.GlobalWidth)));
+                specs.Add(StrProp("poly_verts", I18n.T("Vertices"), Convert.ToString(pe.Pts.Count)));
+                specs.Add(StrProp("poly_len", I18n.T("Length"), Geo.Fmt(pe.Length())));
+                if (pe.Closed) { specs.Add(StrProp("poly_area", I18n.T("Area"), Geo.Fmt(pe.Area()))); }
+            } else if (e is TextEnt) {
+                TextEnt te = (TextEnt)e;
+                specs.Add(StrProp("txt_content", I18n.T("Content"), te.Text));
+                specs.Add(EnumProp("txt_style", I18n.T("Style"), TextStyleOptions(te.StyleName), te.StyleName));
+                specs.Add(StrProp("txt_px", I18n.T("Position X"), Geo.Fmt(te.P.X)));
+                specs.Add(StrProp("txt_py", I18n.T("Position Y"), Geo.Fmt(te.P.Y)));
+                specs.Add(StrProp("txt_h", I18n.T("Height"), Geo.Fmt(te.H)));
+                specs.Add(StrProp("txt_rot", I18n.T("Rotation"), Geo.FmtPrec(te.Rot, 2)));
+            } else if (e is MTextEnt) {
+                MTextEnt mt = (MTextEnt)e;
+                specs.Add(StrProp("mtxt_content", I18n.T("Content"), mt.Text));
+                specs.Add(EnumProp("mtxt_style", I18n.T("Style"), TextStyleOptions(mt.StyleName), mt.StyleName));
+                specs.Add(EnumProp("mtxt_attach", I18n.T("Attachment"), AttachOptions(), AttachLabel(mt.Attach)));
+                specs.Add(StrProp("mtxt_px", I18n.T("Position X"), Geo.Fmt(mt.P.X)));
+                specs.Add(StrProp("mtxt_py", I18n.T("Position Y"), Geo.Fmt(mt.P.Y)));
+                specs.Add(StrProp("mtxt_h", I18n.T("Height"), Geo.Fmt(mt.H)));
+                specs.Add(StrProp("mtxt_w", I18n.T("Width"), Geo.Fmt(mt.Width)));
+                specs.Add(StrProp("mtxt_rot", I18n.T("Rotation"), Geo.FmtPrec(mt.Rot, 2)));
+            } else if (e is DimEnt) {
+                DimEnt de = (DimEnt)e;
+                specs.Add(StrProp("dim_val", I18n.T("Measurement"), Geo.Fmt(de.Measure())));
+                specs.Add(StrProp("dim_h", I18n.T("Text height"), Geo.Fmt(de.H)));
+                AddDimBaseProps(specs, de);
+                specs.Add(StrProp("dim_ax", I18n.T("Start X"), Geo.Fmt(de.A.X)));
+                specs.Add(StrProp("dim_ay", I18n.T("Start Y"), Geo.Fmt(de.A.Y)));
+                specs.Add(StrProp("dim_bx", I18n.T("End X"), Geo.Fmt(de.B.X)));
+                specs.Add(StrProp("dim_by", I18n.T("End Y"), Geo.Fmt(de.B.Y)));
+            } else if (e is RadialDim) {
+                RadialDim rd = (RadialDim)e;
+                specs.Add(StrProp("rdim_val", I18n.T("Measurement"), Geo.Fmt(rd.Measure())));
+                specs.Add(StrProp("rdim_r", I18n.T("Radius"), Geo.Fmt(rd.R)));
+                specs.Add(StrProp("rdim_ang", I18n.T("Angle"), Geo.FmtPrec(rd.Ang, 2)));
+                specs.Add(StrProp("rdim_h", I18n.T("Text height"), Geo.Fmt(rd.H)));
+                AddDimBaseProps(specs, rd);
+            } else if (e is AngularDim) {
+                AngularDim ad = (AngularDim)e;
+                specs.Add(StrProp("adim_val", I18n.T("Measurement"), Geo.FmtPrec(ad.Measure(), 2)));
+                specs.Add(StrProp("adim_vx", I18n.T("Vertex X"), Geo.Fmt(ad.V.X)));
+                specs.Add(StrProp("adim_vy", I18n.T("Vertex Y"), Geo.Fmt(ad.V.Y)));
+                specs.Add(StrProp("adim_h", I18n.T("Text height"), Geo.Fmt(ad.H)));
+                AddDimBaseProps(specs, ad);
+            } else if (e is OrdinateDim) {
+                OrdinateDim od = (OrdinateDim)e;
+                List<string> axes = new List<string>();
+                axes.Add("X"); axes.Add("Y");
+                specs.Add(StrProp("odim_val", I18n.T("Measurement"), Geo.FmtPrec(od.Measure(), od.Dec)));
+                specs.Add(EnumProp("odim_axis", I18n.T("Axis"), axes, od.IsX ? "X" : "Y"));
+                specs.Add(StrProp("odim_px", I18n.T("Feature X"), Geo.Fmt(od.P.X)));
+                specs.Add(StrProp("odim_py", I18n.T("Feature Y"), Geo.Fmt(od.P.Y)));
+                specs.Add(StrProp("odim_h", I18n.T("Text height"), Geo.Fmt(od.H)));
+                AddDimBaseProps(specs, od);
+            } else if (e is ArcLenDim) {
+                ArcLenDim al = (ArcLenDim)e;
+                specs.Add(StrProp("aldim_val", I18n.T("Measurement"), Geo.FmtPrec(al.Measure(), al.Dec)));
+                specs.Add(StrProp("aldim_r", I18n.T("Radius"), Geo.Fmt(al.R)));
+                specs.Add(StrProp("aldim_sweep", I18n.T("Sweep"), Geo.FmtPrec(al.Sweep(), 2)));
+                specs.Add(StrProp("aldim_h", I18n.T("Text height"), Geo.Fmt(al.H)));
+                AddDimBaseProps(specs, al);
+            } else if (e is InsertEnt) {
+                InsertEnt ie = (InsertEnt)e;
+                ie.SyncAttribs();
+                specs.Add(StrProp("ins_block", I18n.T("Block"), ie.Def.Name));
+                specs.Add(StrProp("ins_px", I18n.T("Position X"), Geo.Fmt(ie.P.X)));
+                specs.Add(StrProp("ins_py", I18n.T("Position Y"), Geo.Fmt(ie.P.Y)));
+                specs.Add(StrProp("ins_scale", I18n.T("Scale"), Geo.Fmt(ie.ScaleFactor())));
+                specs.Add(StrProp("ins_rot", I18n.T("Rotation"), Geo.FmtPrec(ie.RotationDeg(), 2)));
+                for (int ai = 0; ai < ie.Attribs.Count; ai = ai + 1) {
+                    specs.Add(StrProp("ins_att_" + Convert.ToString(ai), ie.Attribs[ai].Tag, ie.Attribs[ai].Value));
+                }
+                if (ie.HasClip()) {
+                    specs.Add(BoolProp("ins_clip_on", I18n.T("XClip"), ie.ClipEnabled));
+                    specs.Add(BoolProp("ins_clip_inv", I18n.T("Invert clip"), ie.ClipInverted));
+                    specs.Add(BoolProp("ins_clip_frame", I18n.T("Clip frame"), ie.ClipShowFrame));
+                }
+                nextKey = nextKey + "|" + Convert.ToString(ie.Def.Version) + "|" + Convert.ToString(ie.Attribs.Count) + "|" + (ie.HasClip() ? "1" : "0");
+            } else if (e is AttDefEnt) {
+                AttDefEnt ad = (AttDefEnt)e;
+                specs.Add(StrProp("att_tag", I18n.T("Tag"), ad.Tag));
+                specs.Add(StrProp("att_prompt", I18n.T("Prompt"), ad.Prompt));
+                specs.Add(StrProp("att_def", I18n.T("Default"), ad.DefaultValue));
+                specs.Add(StrProp("att_h", I18n.T("Height"), Geo.Fmt(ad.H)));
+            } else if (e is HatchEnt) {
+                HatchEnt he = (HatchEnt)e;
+                specs.Add(EnumProp("hat_pat", I18n.T("Pattern"), HatchEnt.Patterns(), he.Pattern));
+                specs.Add(StrProp("hat_scale", I18n.T("Scale"), Geo.Fmt(he.Scale)));
+                specs.Add(StrProp("hat_ang", I18n.T("Angle"), Geo.FmtPrec(he.Angle, 2)));
+                specs.Add(StrProp("hat_area", I18n.T("Area"), Geo.Fmt(he.Area())));
+            } else if (e is EllipseEnt) {
+                EllipseEnt el = (EllipseEnt)e;
+                specs.Add(StrProp("el_cx", I18n.T("Center X"), Geo.Fmt(el.C.X)));
+                specs.Add(StrProp("el_cy", I18n.T("Center Y"), Geo.Fmt(el.C.Y)));
+                specs.Add(StrProp("el_maj", I18n.T("Major radius"), Geo.Fmt(el.MajorLen())));
+                specs.Add(StrProp("el_min", I18n.T("Minor radius"), Geo.Fmt(el.MinorLen())));
+                specs.Add(StrProp("el_ang", I18n.T("Angle"), Geo.FmtPrec(el.AngleDeg(), 2)));
+                specs.Add(StrProp("el_area", I18n.T("Area"), Geo.Fmt(el.Area())));
+            } else if (e is SplineEnt) {
+                SplineEnt sp = (SplineEnt)e;
+                specs.Add(BoolProp("spl_closed", I18n.T("Closed"), sp.Closed));
+                specs.Add(StrProp("spl_verts", I18n.T("Vertices"), Convert.ToString(sp.Pts.Count)));
+                specs.Add(StrProp("spl_len", I18n.T("Length"), Geo.Fmt(sp.ApproxLength())));
+            } else if (e is LeaderEnt) {
+                LeaderEnt ld = (LeaderEnt)e;
+                specs.Add(StrProp("ld_text", I18n.T("Content"), ld.Text));
+                specs.Add(StrProp("ld_h", I18n.T("Text height"), Geo.Fmt(ld.H)));
+                specs.Add(StrProp("ld_arr", I18n.T("Arrow size"), Geo.Fmt(ld.ArrowSize)));
+                specs.Add(StrProp("ld_landing", I18n.T("Landing"), Geo.Fmt(ld.LandingGap)));
+                List<string> callOpts = new List<string>();
+                callOpts.Add("None"); callOpts.Add("Circle"); callOpts.Add("Box"); callOpts.Add("Slot"); callOpts.Add("Hex");
+                specs.Add(EnumProp("ld_callout", I18n.T("Callout"), callOpts, LeaderEnt.CalloutName(ld.CalloutType)));
+                List<string> arrOpts = new List<string>();
+                arrOpts.Add("Closed"); arrOpts.Add("Open"); arrOpts.Add("Tick"); arrOpts.Add("Dot");
+                specs.Add(EnumProp("ld_arrow", I18n.T("Arrow style"), arrOpts, DimStyle.ArrowStyleName(ld.ArrowStyle)));
+                specs.Add(StrProp("ld_branches", I18n.T("Branches"), Convert.ToString(ld.ExtraBranches.Count + 1)));
+                specs.Add(StrProp("ld_verts", I18n.T("Vertices"), Convert.ToString(ld.Pts.Count)));
+            } else if (e is PointEnt) {
+                PointEnt pt = (PointEnt)e;
+                specs.Add(StrProp("pt_x", I18n.T("Position X"), Geo.Fmt(pt.P.X)));
+                specs.Add(StrProp("pt_y", I18n.T("Position Y"), Geo.Fmt(pt.P.Y)));
+            } else if (e is ToleranceEnt) {
+                ToleranceEnt te = (ToleranceEnt)e;
+                specs.Add(StrProp("tol_px", I18n.T("Position X"), Geo.Fmt(te.P.X)));
+                specs.Add(StrProp("tol_py", I18n.T("Position Y"), Geo.Fmt(te.P.Y)));
+                specs.Add(StrProp("tol_h", I18n.T("Text height"), Geo.Fmt(te.H)));
+                specs.Add(StrProp("tol_rot", I18n.T("Rotation"), Geo.FmtPrec(te.Rot, 2)));
+                if (te.Rows.Count > 0) {
+                    TolRow r0 = te.Rows[0];
+                    specs.Add(EnumProp("tol_sym", I18n.T("Symbol"), TolSymOptions(), TolSymOptionOf(r0.Sym)));
+                    specs.Add(BoolProp("tol_dia", I18n.T("Diameter"), r0.Dia1));
+                    specs.Add(StrProp("tol_val", I18n.T("Tolerance"), r0.Val1));
+                    specs.Add(EnumProp("tol_mat", I18n.T("Material"), TolMatOptions(), TolMatLabelOf(r0.Mat1)));
+                    specs.Add(StrProp("tol_dat1", I18n.T("Datum") + " 1", r0.Dat1));
+                    specs.Add(StrProp("tol_dat2", I18n.T("Datum") + " 2", r0.Dat2));
+                }
+            } else if (e is TableEnt) {
+                TableEnt tb = (TableEnt)e;
+                specs.Add(StrProp("tbl_px", I18n.T("Position X"), Geo.Fmt(tb.P.X)));
+                specs.Add(StrProp("tbl_py", I18n.T("Position Y"), Geo.Fmt(tb.P.Y)));
+                specs.Add(StrProp("tbl_rows", I18n.T("Rows"), Convert.ToString(tb.Rows)));
+                specs.Add(StrProp("tbl_cols", I18n.T("Columns"), Convert.ToString(tb.Cols)));
+                specs.Add(StrProp("tbl_h", I18n.T("Text height"), Geo.Fmt(tb.TextH)));
+                specs.Add(StrProp("tbl_rot", I18n.T("Rotation"), Geo.FmtPrec(tb.Rot, 2)));
+            } else if (e is WipeoutEnt) {
+                WipeoutEnt wo = (WipeoutEnt)e;
+                specs.Add(BoolProp("wo_frame", I18n.T("Frame"), wo.ShowFrame));
+                specs.Add(StrProp("wo_verts", I18n.T("Vertices"), Convert.ToString(wo.Pts.Count)));
+            } else if (e is ImageEnt) {
+                ImageEnt im = (ImageEnt)e;
+                specs.Add(StrProp("img_file", I18n.T("File"), im.FilePath == "" ? "-" : ZanCAD.FileName(im.FilePath)));
+                specs.Add(StrProp("img_px", I18n.T("Position X"), Geo.Fmt(im.P.X)));
+                specs.Add(StrProp("img_py", I18n.T("Position Y"), Geo.Fmt(im.P.Y)));
+                specs.Add(StrProp("img_w", I18n.T("Width"), Geo.Fmt(im.W)));
+                specs.Add(StrProp("img_h", I18n.T("Height"), Geo.Fmt(im.H)));
+                specs.Add(StrProp("img_rot", I18n.T("Rotation"), Geo.FmtPrec(im.Rot, 2)));
+                specs.Add(StrProp("img_fade", I18n.T("Fade"), Convert.ToString(im.Fade)));
+                specs.Add(BoolProp("img_frame", I18n.T("Frame"), im.ShowFrame));
+            } else if (e is Solid3DEnt) {
+                Solid3DEnt s3 = (Solid3DEnt)e;
+                BBox3 b3 = s3.Bounds3();
+                int tris = s3.Mesh != null ? s3.Mesh.TriCount() : 0;
+                int edges = s3.Mesh != null ? s3.Mesh.EdgeCount() : 0;
+                specs.Add(StrProp("s3_label", I18n.T("Label"), s3.Label));
+                specs.Add(EnumProp("s3_mat", I18n.T("Material"), Material3D.Names(), s3.MaterialName));
+                specs.Add(StrProp("s3_kind", I18n.T("Solid Type"), s3.SolidKind));
+                specs.Add(StrProp("s3_size", I18n.T("Size (X×Y×Z)"),
+                    Geo.FmtPrec(b3.SizeX(), 1) + " × " + Geo.FmtPrec(b3.SizeY(), 1) + " × " + Geo.FmtPrec(b3.SizeZ(), 1)));
+                specs.Add(StrProp("s3_vol", I18n.T("Volume"), Geo.FmtPrec(s3.Volume(), 1) + " mm³"));
+                specs.Add(StrProp("s3_mass", I18n.T("Mass (g)"), Geo.FmtPrec(s3.MassGrams(), 2) + " g"));
+                specs.Add(StrProp("s3_mesh", I18n.T("Mesh"), Convert.ToString(tris) + " tris / " + Convert.ToString(edges) + " edges"));
+                specs.Add(StrProp("s3_feats", I18n.T("Feature Tree"), s3.FeatureChainText()));
+                if (s3.CanRebuildParametric() && s3.Features.Count > 0) {
+                    int maxShow = Math.Min(s3.Features.Count, 8);
+                    for (int fi = 0; fi < maxShow; fi = fi + 1) {
+                        FeatureOp3D fp = s3.Features[fi];
+                        string flab = "#" + Convert.ToString(fi + 1) + " " + I18n.T(fp.PrimaryParamLabel());
+                        specs.Add(StrProp("s3_fp_" + Convert.ToString(fi), flab, Geo.FmtPrec(fp.PrimaryParamValue(), 2)));
+                    }
+                }
+                specs.Add(StrProp("s3_dz", I18n.T("Move Z"), "0"));
+                specs.Add(StrProp("s3_scale", I18n.T("Scale 3D"), "1"));
+            }
+        } else {
+            // 多选时检测共有属性：不一致时按 AutoCAD 惯例显示 "*VARIES*"，避免误把首对象属性当成全部对象
+            bool sameLayer = true;
+            bool sameColor = true;
+            bool sameLt = true;
+            bool sameLw = true;
+            for (int i = 1; i < sel.Count; i = i + 1) {
+                if (sel[i].Layer != sel[0].Layer) { sameLayer = false; }
+                if (sel[i].Color != sel[0].Color) { sameColor = false; }
+                if (sel[i].LineType != sel[0].LineType) { sameLt = false; }
+                if (sel[i].LineWeight != sel[0].LineWeight) { sameLw = false; }
+            }
+            nextKey = "multi|" + Convert.ToString(sel.Count) + "|" + I18n.Current()
+                + "|" + Convert.ToString(doc.Layers.Count)
+                + "|" + (sameLayer ? "1" : "0") + (sameColor ? "1" : "0") + (sameLt ? "1" : "0") + (sameLw ? "1" : "0");
+            specs.Add(PropSpec.Section(I18n.T("Selection")));
+            specs.Add(StrProp("sel_count", I18n.T("Count"), Convert.ToString(sel.Count)));
+            BBox b = new BBox();
+            for (int i = 0; i < sel.Count; i = i + 1) { b.AddBox(sel[i].Bounds()); }
+            specs.Add(StrProp("sel_width", I18n.T("Width"), b.Empty ? "0" : Geo.Fmt(b.Width())));
+            specs.Add(StrProp("sel_height", I18n.T("Height"), b.Empty ? "0" : Geo.Fmt(b.Height())));
+
+            specs.Add(PropSpec.Section(I18n.T("General")));
+            List<string> lOpts = LayerOptions();
+            if (!sameLayer) { lOpts.Insert(0, "*VARIES*"); }
+            specs.Add(EnumProp("gen_layer", I18n.T("Layer"), lOpts, sameLayer ? sel[0].Layer : "*VARIES*"));
+
+            List<string> cOpts = ColorOptions(sameColor ? sel[0].Color : 0);
+            if (!sameColor) { cOpts.Insert(0, "*VARIES*"); }
+            specs.Add(EnumProp("gen_color", I18n.T("Color"), cOpts, sameColor ? ColorLabelOf(sel[0].Color) : "*VARIES*"));
+
+            List<string> ltOpts = LineTypeOptions();
+            if (!sameLt) { ltOpts.Insert(0, "*VARIES*"); }
+            specs.Add(EnumProp("gen_lt", I18n.T("Linetype"), ltOpts, sameLt ? LineTypeLabelOf(sel[0].LineType) : "*VARIES*"));
+
+            List<string> lwOpts = LineWeightOptions();
+            if (!sameLw) { lwOpts.Insert(0, "*VARIES*"); }
+            specs.Add(EnumProp("gen_lw", I18n.T("Lineweight"), lwOpts, sameLw ? LineWeightLabelOf(sel[0].LineWeight) : "*VARIES*"));
+        }
+
+        propBindingKey = nextKey;
+        propGrid.Bind(nextKey, specs);
+        propGridUpdating = false;
+    }
+}

@@ -1,0 +1,2559 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+
+// 编辑器：工具状态机 + 命令行解释。与界面无关，可以无窗口单独测试。
+// 视图只负责把鼠标位置换算成世界坐标后调用 Point / Enter / Cancel，
+// 命令行文本交给 Execute。提示语存英文原文键，界面层翻译后显示。
+public partial class Editor {
+
+    public string PageSetupText() {
+        PlotSettings sh = Doc.CurrentSheet();
+        string sty = sh.CtbName != "" ? sh.CtbName : I18n.T(sh.Style == "mono" ? "Monochrome" : (sh.Style == "gray" ? "Grayscale" : "Color"));
+        string vps = sh.Viewports.Count > 0 ? " · " + Convert.ToString(sh.Viewports.Count) + " VP" : "";
+        return sh.Name + " · " + sh.Paper + " " + I18n.T(sh.Landscape ? "Landscape" : "Portrait") + " · " + (sh.Fit ? I18n.T("Fit") : sh.ScaleText())
+            + " · " + I18n.T(sh.UseWindow ? "Window" : "Extents") + " · " + sty + vps;
+    }
+
+    // LAYOUT new <名称> | <名称> | list | delete <名称>
+    bool LayoutCmd(string arg) {
+        int sp = arg.IndexOf(" ");
+        string a0 = (sp > 0 ? arg.Substring(0, sp) : arg).ToLower();
+        string a1 = sp > 0 ? arg.Substring(sp + 1).Trim() : "";
+        if (a0 == "" || a0 == "list") {
+            string names = "";
+            for (int i = 0; i < Doc.Sheets.Count; i = i + 1) {
+                if (names != "") { names = names + ", "; }
+                names = names + (i == Doc.CurrentSheetIndex ? "*" : "") + Doc.Sheets[i].Name;
+            }
+            Say(I18n.F("Sheets: {0}", names));
+            return true;
+        }
+        if (a0 == "new") {
+            if (a1 == "" || Doc.FindSheet(a1) >= 0) { Say(I18n.F("Sheet name is empty or already exists: {0}", a1)); return false; }
+            PlotSettings c = Doc.CurrentSheet().Copy();
+            c.Name = a1;
+            Doc.Sheets.Add(c);
+            Doc.CurrentSheetIndex = Doc.Sheets.Count - 1;
+            Doc.Dirty = true;
+            Say(I18n.F("Current sheet: {0}", a1));
+            Touch();
+            return true;
+        }
+        if (a0 == "delete" || a0 == "del") {
+            int di = Doc.FindSheet(a1);
+            if (di < 0 || Doc.Sheets.Count <= 1) { Say(I18n.T("Invalid input")); return false; }
+            Doc.Sheets.RemoveAt(di);
+            if (Doc.CurrentSheetIndex >= Doc.Sheets.Count) { Doc.CurrentSheetIndex = Doc.Sheets.Count - 1; }
+            Doc.Dirty = true;
+            Touch();
+            return true;
+        }
+        if (a0 == "rename" || a0 == "ren") {
+            int ti = Doc.CurrentSheetIndex;
+            string nn = a1;
+            int sp2 = a1.IndexOf(" ");
+            if (sp2 > 0) {
+                int maybe = Doc.FindSheet(a1.Substring(0, sp2));
+                if (maybe >= 0) {
+                    ti = maybe;
+                    nn = a1.Substring(sp2 + 1).Trim();
+                }
+            }
+            if (!Doc.RenameSheet(ti, nn)) { Say(I18n.F("Sheet name is empty or already exists: {0}", nn)); return false; }
+            Say(I18n.F("Current sheet: {0}", Doc.CurrentSheet().Name));
+            Touch();
+            return true;
+        }
+        string name = sp > 0 ? arg.Trim() : arg;
+        int idx = Doc.FindSheet(name);
+        if (idx < 0) { Say(I18n.F("Sheet not found: {0}", name)); return false; }
+        Doc.CurrentSheetIndex = idx;
+        Say(I18n.F("Current sheet: {0}", Doc.Sheets[idx].Name));
+        Touch();
+        return true;
+    }
+
+    // CTB list | use <name|none> | load <path> [name] | save <name> <path> | set <name> <aci> <color> [lw] [screening]
+    bool CtbCmd(string arg) {
+        List<string> toks = SplitSpaces(arg);
+        string sub = toks.Count > 0 ? toks[0].ToLower() : "list";
+        PlotSettings sh = Doc.CurrentSheet();
+        if (sub == "" || sub == "list") {
+            string names = "";
+            for (int i = 0; i < Doc.CtbTables.Count; i = i + 1) {
+                if (names != "") { names = names + ", "; }
+                string nm = Doc.CtbTables[i].Name;
+                names = names + (sh.CtbName.ToLower() == nm.ToLower() ? "*" : "") + nm;
+            }
+            Say(I18n.F("CTB tables: {0}", names));
+            return true;
+        }
+        if (sub == "use") {
+            string target = toks.Count > 1 ? toks[1].Trim() : "";
+            if (target == "" || target.ToLower() == "none" || target.ToLower() == "off") {
+                sh.CtbName = "";
+                Doc.Dirty = true;
+                Say(I18n.F("Page setup: {0}", PageSetupText()));
+                Touch();
+                return true;
+            }
+            CtbTable t = Doc.FindCtb(target);
+            if (t == null) { Say(I18n.F("CTB not found: {0}", target)); return false; }
+            sh.CtbName = t.Name;
+            Doc.Dirty = true;
+            Say(I18n.F("CTB active: {0}", t.Name));
+            Touch();
+            return true;
+        }
+        if (sub == "load" && toks.Count >= 2) {
+            string path = toks[1];
+            if (!File.Exists(path)) { Say(I18n.T("File not found")); return false; }
+            string nm = toks.Count >= 3 ? toks[2] : System.IO.Path.GetFileName(path);
+            CtbTable t = CtbTable.ParseBytes(nm, File.ReadAllBytes(path));
+            Doc.SetCtb(t);
+            sh.CtbName = t.Name;
+            Say(I18n.F("Loaded CTB: {0}", t.Name));
+            Touch();
+            return true;
+        }
+        if (sub == "save" && toks.Count >= 3) {
+            CtbTable t = Doc.FindCtb(toks[1]);
+            if (t == null) { Say(I18n.F("CTB not found: {0}", toks[1])); return false; }
+            File.WriteAllText(toks[2], t.ToText());
+            Say(I18n.F("Saved CTB: {0}", toks[2]));
+            return true;
+        }
+        if (sub == "set" && toks.Count >= 4) {
+            string nm = toks[1];
+            CtbTable t = Doc.FindCtb(nm);
+            if (t == null) { t = new CtbTable(nm); Doc.SetCtb(t); }
+            int aci = 0;
+            if (!int.TryParse(toks[2], out aci) || aci < 1 || aci > 255) { Say(I18n.T("Invalid input")); return false; }
+            bool useObj = toks[3].ToLower() == "object";
+            int col = 0;
+            if (!useObj && !Palette.TryParseColor(toks[3], out col)) { Say(I18n.T("Invalid input")); return false; }
+            double lw = -1.0;
+            if (toks.Count >= 5 && toks[4].ToLower() != "object") {
+                if (!double.TryParse(toks[4], out lw)) { lw = -1.0; }
+            }
+            int scr = 100;
+            if (toks.Count >= 6) {
+                if (!int.TryParse(toks[5], out scr)) { scr = 100; }
+            }
+            t.Set(aci, useObj, col, lw, scr);
+            Doc.Dirty = true;
+            Say(I18n.F2("CTB updated: {0} ACI {1}", t.Name, Convert.ToString(aci)));
+            Touch();
+            return true;
+        }
+        Say(I18n.T("Usage: CTB list | use <name|none> | load <path> | save <name> <path> | set <name> <aci> <color> [lw] [screen]"));
+        return false;
+    }
+
+    // VP / MVIEW list | add <x> <y> <w> <h> [cx,cy] [scale] | scale <idx> <s|fit> | freeze <idx> <layer> | thaw <idx> <layer> | lock <idx> [on|off] | del <idx> | clear
+    bool ViewportCmd(string arg) {
+        List<string> toks = SplitSpaces(arg);
+        string sub = toks.Count > 0 ? toks[0].ToLower() : "list";
+        PlotSettings sh = Doc.CurrentSheet();
+        if (sub == "" || sub == "list") {
+            if (sh.Viewports.Count == 0) {
+                Say(I18n.T("No viewports (using single fit/scale area)"));
+                return true;
+            }
+            string s = "";
+            for (int i = 0; i < sh.Viewports.Count; i = i + 1) {
+                PlotViewport v = sh.Viewports[i];
+                if (s != "") { s = s + "; "; }
+                s = s + "#" + Convert.ToString(i) + " [" + Geo.FmtPrec(v.X, 1) + "," + Geo.FmtPrec(v.Y, 1) + " " + Geo.FmtPrec(v.W, 1) + "x" + Geo.FmtPrec(v.H, 1) + " " + v.ScaleLabel() + "]";
+            }
+            Say(I18n.F("Viewports: {0}", s));
+            return true;
+        }
+        if (sub == "add" && toks.Count >= 5) {
+            double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
+            if (!double.TryParse(toks[1], out vx) || !double.TryParse(toks[2], out vy) || !double.TryParse(toks[3], out vw) || !double.TryParse(toks[4], out vh)) {
+                Say(I18n.T("Invalid input")); return false;
+            }
+            BBox ext = Doc.Extents();
+            P2 ctr = ext.Empty ? new P2(0.0, 0.0) : new P2((ext.MinX + ext.MaxX) / 2.0, (ext.MinY + ext.MaxY) / 2.0);
+            if (toks.Count >= 6) {
+                P2 pc = ParsePoint(toks[5]);
+                if (pc != null) { ctr = pc; }
+            }
+            double sc = 0.0;
+            if (toks.Count >= 7) { sc = ParseVpScale(toks[6]); }
+            PlotViewport vp = new PlotViewport(vx, vy, vw, vh, ctr, sc);
+            sh.Viewports.Add(vp);
+            Doc.Dirty = true;
+            Say(I18n.F("Added viewport #{0}", Convert.ToString(sh.Viewports.Count - 1)));
+            Touch();
+            return true;
+        }
+        if (sub == "clear") {
+            sh.Viewports.Clear();
+            Doc.Dirty = true;
+            Say(I18n.T("Cleared viewports"));
+            Touch();
+            return true;
+        }
+        int idx = toks.Count >= 2 ? ParseIntOr(toks[1], -1) : -1;
+        if (idx < 0 || idx >= sh.Viewports.Count) { Say(I18n.T("Invalid viewport index")); return false; }
+        PlotViewport target = sh.Viewports[idx];
+        if (sub == "del" || sub == "delete") {
+            sh.Viewports.RemoveAt(idx);
+            Doc.Dirty = true;
+            Say(I18n.F("Removed viewport #{0}", Convert.ToString(idx)));
+            Touch();
+            return true;
+        }
+        if (sub == "scale" && toks.Count >= 3) {
+            target.Scale = ParseVpScale(toks[2]);
+            Doc.Dirty = true;
+            Say(I18n.F2("Viewport #{0} scale: {1}", Convert.ToString(idx), target.ScaleLabel()));
+            Touch();
+            return true;
+        }
+        if (sub == "freeze" && toks.Count >= 3) {
+            target.FreezeLayer(toks[2]);
+            Doc.Dirty = true;
+            Say(I18n.F2("Viewport #{0} froze layer: {1}", Convert.ToString(idx), toks[2]));
+            Touch();
+            return true;
+        }
+        if (sub == "thaw" && toks.Count >= 3) {
+            target.ThawLayer(toks[2]);
+            Doc.Dirty = true;
+            Say(I18n.F2("Viewport #{0} thawed layer: {1}", Convert.ToString(idx), toks[2]));
+            Touch();
+            return true;
+        }
+        if (sub == "lock") {
+            target.Locked = toks.Count >= 3 ? Editor.Toggle(toks[2], target.Locked) : !target.Locked;
+            Doc.Dirty = true;
+            Say(I18n.F2("Viewport #{0} lock: {1}", Convert.ToString(idx), Editor.OnOff(target.Locked)));
+            Touch();
+            return true;
+        }
+        Say(I18n.T("Usage: MVIEW list | add <x> <y> <w> <h> [cx,cy] [scale] | scale <idx> <s|fit> | freeze <idx> <layer> | thaw <idx> <layer> | del <idx> | clear"));
+        return false;
+    }
+
+    static double ParseVpScale(string s) {
+        string low = s.Trim().ToLower();
+        if (low == "" || low == "fit") { return 0.0; }
+        int colon = low.IndexOf(":");
+        if (colon > 0) {
+            double a = 0.0; double b = 0.0;
+            if (double.TryParse(low.Substring(0, colon), out a) && double.TryParse(low.Substring(colon + 1), out b) && b > 0.0) {
+                return a / b;
+            }
+        }
+        double v = 0.0;
+        if (double.TryParse(low, out v) && v > 0.0) { return v; }
+        return 0.0;
+    }
+
+    static int ParseIntOr(string s, int defVal) {
+        int v = defVal;
+        if (int.TryParse(s.Trim(), out v)) { return v; }
+        return defVal;
+    }
+
+    static List<string> SplitSpaces(string s) {
+        List<string> raw = s.Trim().Split(" ");
+        List<string> outp = new List<string>();
+        for (int i = 0; i < raw.Count; i = i + 1) {
+            string t = raw[i].Trim();
+            if (t != "") { outp.Add(t); }
+        }
+        return outp;
+    }
+
+    // "end,mid,int" 之类的模式列表。
+    void SetSnapModes(string list) {
+        SnapEnd = list.Contains("end");
+        SnapMid = list.Contains("mid");
+        SnapCen = list.Contains("cen");
+        SnapQuad = list.Contains("qua");
+        SnapIns = list.Contains("ins");
+        SnapInt = list.Contains("int");
+        SnapPer = list.Contains("per");
+        SnapTan = list.Contains("tan");
+        SnapNea = list.Contains("nea");
+        SnapNod = list.Contains("nod");
+        ObjSnap = true;
+    }
+
+    public string SnapModeText() {
+        string s = "";
+        if (SnapEnd) { s = s + "END "; }
+        if (SnapMid) { s = s + "MID "; }
+        if (SnapCen) { s = s + "CEN "; }
+        if (SnapQuad) { s = s + "QUA "; }
+        if (SnapIns) { s = s + "INS "; }
+        if (SnapInt) { s = s + "INT "; }
+        if (SnapPer) { s = s + "PER "; }
+        if (SnapTan) { s = s + "TAN "; }
+        if (SnapNea) { s = s + "NEA "; }
+        if (SnapNod) { s = s + "NOD "; }
+        return s.Trim();
+    }
+
+    public static string ToolFromAlias(string cmd) {
+        if (cmd == "po" || cmd == "point") { return "point"; }
+        if (cmd == "rc" || cmd == "revcloud") { return "revcloud"; }
+        if (cmd == "cm" || cmd == "centermark") { return "centermark"; }
+        if (cmd == "cl" || cmd == "centerline") { return "centerline"; }
+        if (cmd == "div" || cmd == "divide") { return "divide"; }
+        if (cmd == "me" || cmd == "measure") { return "measure"; }
+        if (cmd == "l" || cmd == "line") { return "line"; }
+        if (cmd == "pl" || cmd == "pline" || cmd == "polyline") { return "pline"; }
+        if (cmd == "rec" || cmd == "rect" || cmd == "rectangle") { return "rect"; }
+        if (cmd == "pol" || cmd == "polygon") { return "polygon"; }
+        if (cmd == "xl" || cmd == "xline") { return "xline"; }
+        if (cmd == "ray") { return "ray"; }
+        if (cmd == "c" || cmd == "circle") { return "circle"; }
+        if (cmd == "do" || cmd == "donut") { return "donut"; }
+        if (cmd == "a" || cmd == "arc") { return "arc"; }
+        if (cmd == "el" || cmd == "ellipse") { return "ellipse"; }
+        if (cmd == "spl" || cmd == "spline") { return "spline"; }
+        if (cmd == "le" || cmd == "leader" || cmd == "qleader") { return "leader"; }
+        if (cmd == "mld" || cmd == "mleader") { return "mleader"; }
+        if (cmd == "xc" || cmd == "xclip") { return "xclip"; }
+        if (cmd == "wo" || cmd == "wipeout") { return "wipeout"; }
+        if (cmd == "t" || cmd == "text" || cmd == "dt") { return "text"; }
+        if (cmd == "mt" || cmd == "mtext") { return "mtext"; }
+        if (cmd == "h" || cmd == "hatch" || cmd == "bh" || cmd == "bhatch") { return "hatch"; }
+        if (cmd == "bo" || cmd == "boundary") { return "boundary"; }
+        if (cmd == "dim" || cmd == "dal" || cmd == "dimaligned") { return "dim"; }
+        if (cmd == "dli" || cmd == "dimlinear") { return "dimlin"; }
+        if (cmd == "dra" || cmd == "dimradius") { return "dimrad"; }
+        if (cmd == "ddi" || cmd == "dimdiameter") { return "dimdia"; }
+        if (cmd == "dan" || cmd == "dimangular") { return "dimang"; }
+        if (cmd == "dar" || cmd == "dimarc") { return "dimarc"; }
+        if (cmd == "dor" || cmd == "dimordinate") { return "dimordinate"; }
+        if (cmd == "dco" || cmd == "dimcontinue") { return "dimcontinue"; }
+        if (cmd == "dba" || cmd == "dimbaseline") { return "dimbaseline"; }
+        if (cmd == "m" || cmd == "move") { return "move"; }
+        if (cmd == "co" || cmd == "cp" || cmd == "copy") { return "copy"; }
+        if (cmd == "ro" || cmd == "rotate") { return "rotate"; }
+        if (cmd == "sc" || cmd == "scale") { return "scale"; }
+        if (cmd == "mi" || cmd == "mirror") { return "mirror"; }
+        if (cmd == "al" || cmd == "align") { return "align"; }
+        if (cmd == "mocoro") { return "mocoro"; }
+        if (cmd == "reverse" || cmd == "rev") { return "reverse"; }
+        if (cmd == "s" || cmd == "stretch") { return "stretch"; }
+        if (cmd == "e" || cmd == "erase" || cmd == "del" || cmd == "delete") { return "erase"; }
+        if (cmd == "p" || cmd == "pan") { return "pan"; }
+        if (cmd == "select") { return "select"; }
+        if (cmd == "tr" || cmd == "trim") { return "trim"; }
+        if (cmd == "ex" || cmd == "extend") { return "extend"; }
+        if (cmd == "o" || cmd == "offset") { return "offset"; }
+        if (cmd == "f" || cmd == "fillet") { return "fillet"; }
+        if (cmd == "cha" || cmd == "chamfer") { return "chamfer"; }
+        if (cmd == "br" || cmd == "break") { return "break"; }
+        if (cmd == "brp" || cmd == "breakatpoint") { return "breakatpoint"; }
+        if (cmd == "ncopy") { return "ncopy"; }
+        if (cmd == "j" || cmd == "join") { return "join"; }
+        if (cmd == "len" || cmd == "lengthen") { return "lengthen"; }
+        if (cmd == "pe" || cmd == "pedit") { return "pedit"; }
+        if (cmd == "x" || cmd == "explode") { return "explode"; }
+        if (cmd == "ar" || cmd == "array") { return "array"; }
+        if (cmd == "dr" || cmd == "draworder") { return "draworder"; }
+        if (cmd == "ma" || cmd == "matchprop") { return "matchprop"; }
+        if (cmd == "layiso") { return "layiso"; }
+        if (cmd == "layoff") { return "layoff"; }
+        if (cmd == "laylck") { return "laylck"; }
+        if (cmd == "layulk") { return "layulk"; }
+        if (cmd == "laymcur") { return "laymcur"; }
+        if (cmd == "laycur") { return "laycur"; }
+        if (cmd == "di" || cmd == "dist" || cmd == "distance") { return "dist"; }
+        if (cmd == "aa" || cmd == "area") { return "area"; }
+        if (cmd == "id") { return "id"; }
+        return "";
+    }
+
+    List<Entity> ActiveScopeOrSelection() {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count > 0) { return sel; }
+        List<Entity> all = new List<Entity>();
+        for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+            Entity e = Doc.Entities[i];
+            if (Doc.IsEditable(e)) { all.Add(e); }
+        }
+        return all;
+    }
+
+    bool RunOverkill(string arg) {
+        double tol = 1e-4;
+        if (arg != "") {
+            double v = 0.0;
+            if (!double.TryParse(arg, out v) || v <= 0.0) { Say(I18n.T("Invalid input")); return false; }
+            tol = v;
+        }
+        List<Entity> scope = ActiveScopeOrSelection();
+        if (scope.Count == 0) { Say(I18n.T("No objects")); return false; }
+        Doc.Checkpoint();
+        int n = Manufacturing.Overkill(Doc, scope, tol);
+        Doc.Commit();
+        Say(I18n.F("OVERKILL: {0} redundant object(s) removed", Convert.ToString(n)));
+        Touch();
+        return true;
+    }
+
+    bool RunGapHeal(string arg) {
+        double tol = 0.5;
+        if (arg != "") {
+            double v = 0.0;
+            if (!double.TryParse(arg, out v) || v <= 0.0) { Say(I18n.T("Invalid input")); return false; }
+            tol = v;
+        }
+        List<Entity> scope = ActiveScopeOrSelection();
+        if (scope.Count == 0) { Say(I18n.T("No objects")); return false; }
+        Doc.Checkpoint();
+        int n = Manufacturing.DetectOrHealGaps(Doc, scope, tol, true);
+        Doc.Commit();
+        Say(I18n.F("HEAL: {0} micro-gap(s) closed", Convert.ToString(n)));
+        Touch();
+        return true;
+    }
+
+    bool RunBoolean(int op) {
+        List<Entity> sel = Doc.Selection();
+        List<Entity> contours = new List<Entity>();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (Manufacturing.IsClosedContour(sel[i])) { contours.Add(sel[i]); }
+        }
+        if (contours.Count < 2) {
+            Say(I18n.T("Select at least 2 closed contours"));
+            return false;
+        }
+        List<PolyEnt> acc = new List<PolyEnt>();
+        if (op == Manufacturing.BoolUnion) {
+            // 逐个合并所有选中轮廓：新轮廓与 acc 中相交者不断合并，其余保留
+            for (int i = 0; i < contours.Count; i = i + 1) {
+                Entity cur = contours[i];
+                List<Entity> seeds = new List<Entity>();
+                seeds.Add(cur);
+                while (seeds.Count > 0) {
+                    Entity item = seeds[0];
+                    seeds.RemoveAt(0);
+                    bool merged = false;
+                    for (int ai = 0; ai < acc.Count; ai = ai + 1) {
+                        if (!acc[ai].Bounds().Inflate(1e-5).Overlaps(item.Bounds())) { continue; }
+                        List<PolyEnt> u = Manufacturing.Boolean(acc[ai], item, Manufacturing.BoolUnion);
+                        if (u.Count == 1) {
+                            acc.RemoveAt(ai);
+                            seeds.Add(u[0]);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        if (item is PolyEnt) {
+                            acc.Add((PolyEnt)item);
+                        } else {
+                            List<PolyEnt> selfU = Manufacturing.Boolean(item, item, Manufacturing.BoolUnion);
+                            for (int si = 0; si < selfU.Count; si = si + 1) { acc.Add(selfU[si]); }
+                        }
+                    }
+                }
+            }
+        } else if (op == Manufacturing.BoolSubtract) {
+            List<PolyEnt> init = Manufacturing.Boolean(contours[0], contours[1], Manufacturing.BoolSubtract);
+            for (int i = 0; i < init.Count; i = i + 1) { acc.Add(init[i]); }
+            for (int ci = 2; ci < contours.Count; ci = ci + 1) {
+                List<PolyEnt> nextAcc = new List<PolyEnt>();
+                for (int ai = 0; ai < acc.Count; ai = ai + 1) {
+                    List<PolyEnt> sub = Manufacturing.Boolean(acc[ai], contours[ci], Manufacturing.BoolSubtract);
+                    for (int si = 0; si < sub.Count; si = si + 1) { nextAcc.Add(sub[si]); }
+                }
+                acc = nextAcc;
+            }
+        } else {
+            List<PolyEnt> init = Manufacturing.Boolean(contours[0], contours[1], Manufacturing.BoolIntersect);
+            for (int i = 0; i < init.Count; i = i + 1) { acc.Add(init[i]); }
+            for (int ci = 2; ci < contours.Count; ci = ci + 1) {
+                List<PolyEnt> nextAcc = new List<PolyEnt>();
+                for (int ai = 0; ai < acc.Count; ai = ai + 1) {
+                    List<PolyEnt> inter = Manufacturing.Boolean(acc[ai], contours[ci], Manufacturing.BoolIntersect);
+                    for (int si = 0; si < inter.Count; si = si + 1) { nextAcc.Add(inter[si]); }
+                }
+                acc = nextAcc;
+            }
+        }
+        Doc.Checkpoint();
+        for (int i = 0; i < contours.Count; i = i + 1) { Doc.Remove(contours[i]); }
+        for (int i = 0; i < acc.Count; i = i + 1) {
+            contours[0].CopyStyleTo(acc[i]);
+            acc[i].Selected = true;
+            Doc.Add(acc[i]);
+        }
+        Doc.Commit();
+        Say(I18n.F("Boolean produced {0} contour(s)", Convert.ToString(acc.Count)));
+        Touch();
+        return true;
+    }
+
+    bool RunFabStats(string arg) {
+        double gapTol = 0.5;
+        if (arg != "") {
+            double v = 0.0;
+            if (double.TryParse(arg, out v) && v > 0.0) { gapTol = v; }
+        }
+        List<Entity> scope = Doc.Selection();
+        if (scope.Count == 0) {
+            for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+                if (Doc.IsVisible(Doc.Entities[i])) { scope.Add(Doc.Entities[i]); }
+            }
+        }
+        FabStats st = Manufacturing.ComputeFabStats(Doc, scope, gapTol);
+        Say("Fab: " + Convert.ToString(st.ClosedContours) + " closed (" + Convert.ToString(st.Circles)
+            + " circles), " + Convert.ToString(st.OpenContours) + " open, Cut=" + Geo.Fmt(st.CutLength)
+            + ", Area=" + Geo.Fmt(st.NetArea) + ", Size=" + Geo.Fmt(st.Width) + "x" + Geo.Fmt(st.Height)
+            + ", Gaps=" + Convert.ToString(st.GapCount));
+        return true;
+    }
+
+    bool RunDimTol(string arg) {
+        List<DimBase> dims = new List<DimBase>();
+        List<Entity> sel = Doc.Selection();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is DimBase) { dims.Add((DimBase)sel[i]); }
+        }
+        if (arg == "") {
+            int m = dims.Count > 0 ? dims[0].TolMode : Doc.Dim.TolMode;
+            double up = dims.Count > 0 ? dims[0].TolUpper : Doc.Dim.TolUpper;
+            double lo = dims.Count > 0 ? dims[0].TolLower : Doc.Dim.TolLower;
+            int td = dims.Count > 0 ? dims[0].TolDec : Doc.Dim.TolDec;
+            Say("DIMTOL: mode=" + Convert.ToString(m) + " +" + Geo.FmtPrec(up, td) + " / " + Geo.FmtPrec(lo, td));
+            return true;
+        }
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0) { Say(I18n.T("Invalid input")); return false; }
+        string kind = parts[0].ToLower();
+        int mode = Doc.Dim.TolMode;
+        double tup = Doc.Dim.TolUpper;
+        double tlo = Doc.Dim.TolLower;
+        int tdec = dims.Count > 0 ? dims[0].TolDec : Doc.Dim.TolDec;
+        int idx = 1;
+        if (kind == "none" || kind == "off") {
+            mode = DimBase.TolNone;
+        } else if (kind == "basic") {
+            mode = DimBase.TolBasic;
+        } else if (kind == "sym") {
+            if (parts.Count < 2 || !double.TryParse(parts[1], out tup)) { Say(I18n.T("Usage: DIMTOL sym <val> | dev <up> <low> | limits <up> <low> | basic | none")); return false; }
+            tup = Math.Abs(tup);
+            tlo = -tup;
+            mode = DimBase.TolSym;
+            idx = 2;
+        } else if (kind == "dev" || kind == "limits") {
+            if (parts.Count < 3 || !double.TryParse(parts[1], out tup) || !double.TryParse(parts[2], out tlo)) {
+                Say(I18n.T("Usage: DIMTOL sym <val> | dev <up> <low> | limits <up> <low> | basic | none"));
+                return false;
+            }
+            mode = kind == "dev" ? DimBase.TolDev : DimBase.TolLimits;
+            idx = 3;
+        } else {
+            Say(I18n.T("Usage: DIMTOL sym <val> | dev <up> <low> | limits <up> <low> | basic | none"));
+            return false;
+        }
+        if (idx + 1 < parts.Count && parts[idx].ToLower() == "tdec") {
+            int td = 2;
+            if (!int.TryParse(parts[idx + 1], out td) || td < 0 || td > 8) { Say(I18n.T("Invalid input")); return false; }
+            tdec = td;
+        }
+        Doc.Checkpoint();
+        if (dims.Count > 0) {
+            for (int i = 0; i < dims.Count; i = i + 1) {
+                Doc.NoteModify(dims[i]);
+                dims[i].TolMode = mode;
+                dims[i].TolUpper = tup;
+                dims[i].TolLower = tlo;
+                dims[i].TolDec = tdec;
+                dims[i].GeometryChanged();
+            }
+            Say(I18n.F("Updated tolerance on {0} dimension(s)", Convert.ToString(dims.Count)));
+        } else {
+            Doc.Dim.TolMode = mode;
+            Doc.Dim.TolUpper = tup;
+            Doc.Dim.TolLower = tlo;
+            Doc.Dim.TolDec = tdec;
+            Say(I18n.T("Updated default dimension tolerance style"));
+        }
+        Doc.Commit();
+        Touch();
+        return true;
+    }
+
+    bool RunDimText(string arg) {
+        List<DimBase> dims = new List<DimBase>();
+        List<Entity> sel = Doc.Selection();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is DimBase) { dims.Add((DimBase)sel[i]); }
+        }
+        if (dims.Count == 0) { Say(I18n.T("Select dimension(s) first")); return false; }
+        string val = arg.Trim();
+        if (val.ToLower() == "clear" || val == "\"\"") { val = ""; }
+        Doc.Checkpoint();
+        for (int i = 0; i < dims.Count; i = i + 1) {
+            Doc.NoteModify(dims[i]);
+            dims[i].TextOverride = val;
+            dims[i].GeometryChanged();
+        }
+        Doc.Commit();
+        Say(I18n.F("Updated text on {0} dimension(s)", Convert.ToString(dims.Count)));
+        Touch();
+        return true;
+    }
+
+    bool RunEditCmd(string arg) {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count == 0) {
+            Say(I18n.T("Select an object to edit"));
+            return false;
+        }
+        string raw = arg.Trim();
+        if (raw != "") {
+            bool hasDim = false;
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is DimBase) { hasDim = true; break; }
+            }
+            if (hasDim) { return RunDimText(raw); }
+            int updated = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                Entity e = sel[i];
+                if (!Doc.IsEditable(e)) { continue; }
+                if (e is TextEnt) {
+                    Doc.NoteModify(e);
+                    ((TextEnt)e).Text = raw;
+                    e.GeometryChanged();
+                    updated = updated + 1;
+                } else if (e is MTextEnt) {
+                    Doc.NoteModify(e);
+                    ((MTextEnt)e).Text = raw;
+                    e.GeometryChanged();
+                    updated = updated + 1;
+                } else if (e is LeaderEnt) {
+                    Doc.NoteModify(e);
+                    ((LeaderEnt)e).Text = raw;
+                    e.GeometryChanged();
+                    updated = updated + 1;
+                }
+            }
+            if (updated > 0) {
+                Doc.Commit();
+                Say(I18n.F("Updated text on {0} object(s)", Convert.ToString(updated)));
+                Touch();
+                return true;
+            }
+            Say(I18n.T("Selected object does not support inline text editing"));
+            return false;
+        }
+        Entity target = sel[0];
+        if (target is TextEnt || target is MTextEnt || target is LeaderEnt) {
+            RequestAction("edittext", Convert.ToString(target.Id));
+        } else if (target is DimBase) {
+            RequestAction("editdim", Convert.ToString(target.Id));
+        } else if (target is HatchEnt) {
+            RequestAction("edithatch", Convert.ToString(target.Id));
+        } else if (target is TableEnt) {
+            RequestAction("edittable", Convert.ToString(target.Id));
+        } else if (target is ToleranceEnt) {
+            RequestAction("edittol", Convert.ToString(target.Id));
+        } else if (target is InsertEnt) {
+            InsertEnt ins = (InsertEnt)target;
+            ins.SyncAttribs();
+            RequestAction(ins.Attribs.Count > 0 ? "attedit" : "focusprops", "");
+        } else {
+            RequestAction("focusprops", "");
+        }
+        return true;
+    }
+
+    bool RunDraftSettingsCmd(string arg) {
+        string raw = arg.Trim();
+        if (raw == "") {
+            Say("DSETTINGS: OSNAP=" + Editor.OnOff(ObjSnap) + " [" + SnapModeText()
+                + "] POLAR=" + Editor.OnOff(Polar) + " (" + Geo.Fmt(PolarInc)
+                + "°) GRID=" + Editor.OnOff(ShowGrid) + " (" + Geo.Fmt(GridStep) + ")");
+            RequestAction("dsettings", "");
+            return true;
+        }
+        List<string> dp = SplitSpaces(raw);
+        if (dp.Count < 2 || (dp.Count % 2) != 0) {
+            Say(I18n.T("Invalid input"));
+            return false;
+        }
+        for (int i = 0; i + 1 < dp.Count; i = i + 2) {
+            string key = dp[i].ToLower();
+            string val = dp[i + 1];
+            if (key == "grid" || key == "gridstep") {
+                double g = 0.0;
+                if (!double.TryParse(val, out g) || g <= 0.0) { Say(I18n.T("Invalid input")); return false; }
+                GridStep = g;
+            } else if (key == "polar" || key == "polarang") {
+                double p = 0.0;
+                if (!double.TryParse(val, out p) || p <= 0.0 || p > 90.0) { Say(I18n.T("Invalid input")); return false; }
+                PolarInc = p;
+                Polar = true;
+                Ortho = false;
+            } else if (key == "osnap" || key == "snap") {
+                string vl = val.ToLower();
+                if (vl == "on" || vl == "1") { ObjSnap = true; }
+                else if (vl == "off" || vl == "0") { ObjSnap = false; }
+                else { SetSnapModes(vl); }
+            } else if (key == "gridsnap") {
+                GridSnap = Editor.Toggle(val, GridSnap);
+            } else if (key == "ortho") {
+                Ortho = Editor.Toggle(val, Ortho);
+                if (Ortho) { Polar = false; }
+            } else {
+                Say(I18n.T("Invalid input"));
+                return false;
+            }
+        }
+        Say("DSETTINGS: OSNAP=" + Editor.OnOff(ObjSnap) + " [" + SnapModeText()
+            + "] POLAR=" + Editor.OnOff(Polar) + " (" + Geo.Fmt(PolarInc)
+            + "°) GRID=" + Editor.OnOff(ShowGrid) + " (" + Geo.Fmt(GridStep) + ")");
+        Touch();
+        return true;
+    }
+
+    bool RunDimReassoc() {
+        List<DimBase> dims = new List<DimBase>();
+        List<Entity> sel = Doc.Selection();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is DimBase) { dims.Add((DimBase)sel[i]); }
+        }
+        if (dims.Count == 0) {
+            for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+                if (Doc.Entities[i] is DimBase) { dims.Add((DimBase)Doc.Entities[i]); }
+            }
+        }
+        if (dims.Count == 0) { Say(I18n.T("No dimensions found")); return false; }
+        int bound = 0;
+        double tol = Math.Max(PickTol, 1.0);
+        Doc.Checkpoint();
+        for (int i = 0; i < dims.Count; i = i + 1) {
+            DimBase d = dims[i];
+            Doc.NoteModify(d);
+            if (d is DimEnt) {
+                DimEnt de = (DimEnt)d;
+                int r1 = -1; int rp1 = 0;
+                if (DimBase.BindPoint(Doc, de.A, tol, out r1, out rp1)) { de.RefId1 = r1; de.RefParam1 = rp1; bound = bound + 1; }
+                int r2 = -1; int rp2 = 0;
+                if (DimBase.BindPoint(Doc, de.B, tol, out r2, out rp2)) { de.RefId2 = r2; de.RefParam2 = rp2; bound = bound + 1; }
+                de.UpdateFromRefs(Doc);
+            } else if (d is OrdinateDim) {
+                OrdinateDim od = (OrdinateDim)d;
+                int r1 = -1; int rp1 = 0;
+                if (DimBase.BindPoint(Doc, od.P, tol, out r1, out rp1)) { od.RefId1 = r1; od.RefParam1 = rp1; bound = bound + 1; }
+                od.UpdateFromRefs(Doc);
+            } else if (d is RadialDim) {
+                RadialDim rd = (RadialDim)d;
+                double best = tol;
+                int bid = -1;
+                for (int k = 0; k < Doc.Entities.Count; k = k + 1) {
+                    Entity ce = Doc.Entities[k];
+                    if (!Doc.IsVisible(ce)) { continue; }
+                    if (ce is CircleEnt) {
+                        double dc = ((CircleEnt)ce).C.DistTo(rd.C);
+                        if (dc <= best) { best = dc; bid = ce.Id; }
+                    } else if (ce is ArcEnt) {
+                        double da = ((ArcEnt)ce).C.DistTo(rd.C);
+                        if (da <= best) { best = da; bid = ce.Id; }
+                    }
+                }
+                if (bid >= 0) { rd.RefId1 = bid; rd.RefParam1 = 0; bound = bound + 1; rd.UpdateFromRefs(Doc); }
+            }
+        }
+        Doc.Commit();
+        Say(I18n.F("Reassociated {0} dimension reference(s)", Convert.ToString(bound)));
+        Touch();
+        return true;
+    }
+
+    bool RunTolerance(string arg) {
+        if (arg == "") {
+            Say("Usage: TOL <x,y> <sym> [d]<val> [M|L|S] [dat1] [dat2] [dat3]");
+            return true;
+        }
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count < 3) {
+            Say("Usage: TOL <x,y> <sym> [d]<val> [M|L|S] [dat1] [dat2] [dat3]");
+            return false;
+        }
+        P2 p = ParsePoint(parts[0]);
+        if (p == null) { Say(I18n.T("Invalid point")); return false; }
+        string sym = ToleranceEnt.CanonicalSym(parts[1]);
+        string vraw = parts[2];
+        bool dia = false;
+        if (vraw.StartsWith("d") || vraw.StartsWith("D") || vraw.StartsWith("%%c")) {
+            dia = true;
+            vraw = vraw.StartsWith("%%c") ? vraw.Substring(3) : vraw.Substring(1);
+        }
+        string mat = "";
+        int idx = 3;
+        if (idx < parts.Count) {
+            string up = parts[idx].ToUpper();
+            if (up == "M" || up == "L" || up == "S") { mat = up; idx = idx + 1; }
+        }
+        string d1 = idx < parts.Count ? parts[idx] : "";
+        string d2 = idx + 1 < parts.Count ? parts[idx + 1] : "";
+        string d3 = idx + 2 < parts.Count ? parts[idx + 2] : "";
+        double th = Doc.Dim.TextH * Doc.Dim.Scale;
+        ToleranceEnt te = ToleranceEnt.Simple(p, th > 0.5 ? th : 3.5, sym, dia, vraw, mat, d1, d2, d3);
+        Doc.Checkpoint();
+        Decorate(te);
+        Doc.Add(te);
+        Doc.Commit();
+        Say("Added GD&T feature control frame (" + sym + ")");
+        Touch();
+        return true;
+    }
+
+    bool RunTable(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0) {
+            Say("Usage: TABLE <x,y> <rows> <cols> | TABLE bom <x,y> | TABLE csv <x,y> <path>");
+            return true;
+        }
+        string sub = parts[0].ToLower();
+        double th = TextHeight > 0.5 ? TextHeight : 3.0;
+        if (sub == "bom") {
+            P2 p = parts.Count >= 2 ? ParsePoint(parts[1]) : new P2(0.0, 0.0);
+            if (p == null) { Say(I18n.T("Invalid point")); return false; }
+            TableEnt tb = TableEnt.BuildBom(Doc, p, th);
+            Doc.Checkpoint();
+            Decorate(tb);
+            Doc.Add(tb);
+            Doc.Commit();
+            Say("Created BOM table (" + Convert.ToString(tb.Rows) + "x" + Convert.ToString(tb.Cols) + ")");
+            Touch();
+            return true;
+        }
+        if (sub == "csv") {
+            if (parts.Count < 3) { Say("Usage: TABLE csv <x,y> <path>"); return false; }
+            P2 p = ParsePoint(parts[1]);
+            if (p == null) { Say(I18n.T("Invalid point")); return false; }
+            string path = arg.Substring(arg.IndexOf(parts[1]) + parts[1].Length).Trim();
+            if (!File.Exists(path)) { Say(I18n.T("File not found")); return false; }
+            TableEnt tb = TableEnt.FromCsv(File.ReadAllText(path), p, th * 8.0, th * 2.2, th);
+            Doc.Checkpoint();
+            Decorate(tb);
+            Doc.Add(tb);
+            Doc.Commit();
+            Say("Imported CSV table (" + Convert.ToString(tb.Rows) + "x" + Convert.ToString(tb.Cols) + ")");
+            Touch();
+            return true;
+        }
+        if (parts.Count < 3) { Say("Usage: TABLE <x,y> <rows> <cols>"); return false; }
+        P2 org = ParsePoint(parts[0]);
+        int rows = 0; int cols = 0;
+        if (org == null || !int.TryParse(parts[1], out rows) || !int.TryParse(parts[2], out cols) || rows < 1 || cols < 1) {
+            Say(I18n.T("Invalid input"));
+            return false;
+        }
+        TableEnt nt = new TableEnt(org, rows, cols, th * 8.0, th * 2.2, th);
+        Doc.Checkpoint();
+        Decorate(nt);
+        Doc.Add(nt);
+        Doc.Commit();
+        Say("Created table (" + Convert.ToString(rows) + "x" + Convert.ToString(cols) + ")");
+        Touch();
+        return true;
+    }
+
+    TableEnt SelectedTable() {
+        List<Entity> sel = Doc.Selection();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is TableEnt) { return (TableEnt)sel[i]; }
+        }
+        return null;
+    }
+
+    bool RunTableEdit(string arg) {
+        TableEnt tb = SelectedTable();
+        if (tb == null) { Say("Select a table first"); return false; }
+        List<string> parts = SplitSpaces(arg);
+        int r = 0; int c = 0;
+        if (parts.Count < 2 || !int.TryParse(parts[0], out r) || !int.TryParse(parts[1], out c)) {
+            Say("Usage: TE <row> <col> <text>");
+            return false;
+        }
+        if (r < 0 || r >= tb.Rows || c < 0 || c >= tb.Cols) { Say("Cell out of range"); return false; }
+        string txt = "";
+        if (parts.Count >= 3) {
+            int p0 = arg.IndexOf(parts[0]);
+            int p1 = arg.IndexOf(parts[1], p0 + parts[0].Length);
+            txt = arg.Substring(p1 + parts[1].Length).Trim();
+        }
+        Doc.Checkpoint();
+        Doc.NoteModify(tb);
+        tb.SetCell(r, c, txt);
+        tb.AutoFitWidths();
+        Doc.Commit();
+        Say("Updated table cell (" + Convert.ToString(r) + "," + Convert.ToString(c) + ")");
+        Touch();
+        return true;
+    }
+
+    bool RunTableMerge(string arg) {
+        TableEnt tb = SelectedTable();
+        if (tb == null) { Say("Select a table first"); return false; }
+        List<string> parts = SplitSpaces(arg);
+        int r0 = 0; int c0 = 0; int r1 = 0; int c1 = 0;
+        if (parts.Count < 4 || !int.TryParse(parts[0], out r0) || !int.TryParse(parts[1], out c0)
+            || !int.TryParse(parts[2], out r1) || !int.TryParse(parts[3], out c1)) {
+            Say("Usage: TM <r0> <c0> <r1> <c1>");
+            return false;
+        }
+        Doc.Checkpoint();
+        Doc.NoteModify(tb);
+        if (!tb.Merge(r0, c0, r1, c1)) { Say(I18n.T("Invalid input")); return false; }
+        Doc.Commit();
+        Say("Merged table cells");
+        Touch();
+        return true;
+    }
+
+    bool RunTableExport(string arg) {
+        TableEnt tb = SelectedTable();
+        if (tb == null) { Say("Select a table first"); return false; }
+        string path = arg.Trim();
+        if (path == "") { Say("Usage: TABLEEXPORT <path>"); return false; }
+        Document.EnsureParentDir(path);
+        File.WriteAllText(path, tb.ToCsv());
+        Say("Exported table CSV: " + path);
+        return true;
+    }
+
+    bool RunWipeoutCmd(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count >= 2 && parts[0].ToLower() == "frame") {
+            bool on = parts[1].ToLower() == "on" || parts[1] == "1";
+            List<Entity> sel = Doc.Selection();
+            int n = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is WipeoutEnt) {
+                    Doc.NoteModify(sel[i]);
+                    ((WipeoutEnt)sel[i]).ShowFrame = on;
+                    sel[i].GeometryChanged();
+                    n = n + 1;
+                }
+            }
+            if (n == 0) {
+                for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+                    if (Doc.Entities[i] is WipeoutEnt) {
+                        Doc.NoteModify(Doc.Entities[i]);
+                        ((WipeoutEnt)Doc.Entities[i]).ShowFrame = on;
+                        Doc.Entities[i].GeometryChanged();
+                        n = n + 1;
+                    }
+                }
+            }
+            Doc.Commit();
+            Say("Wipeout frame " + (on ? "ON" : "OFF") + " (" + Convert.ToString(n) + ")");
+            Touch();
+            return true;
+        }
+        StartTool("wipeout");
+        return true;
+    }
+
+    bool RunImageCmd(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0) {
+            Say("Usage: IMAGE <x,y> <width> <path> | IMAGE frame on|off | IMAGE fade <0..90>");
+            return true;
+        }
+        string sub = parts[0].ToLower();
+        if (sub == "frame" && parts.Count >= 2) {
+            bool on = parts[1].ToLower() == "on" || parts[1] == "1";
+            List<Entity> sel = Doc.Selection();
+            int n = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is ImageEnt) {
+                    Doc.NoteModify(sel[i]);
+                    ((ImageEnt)sel[i]).ShowFrame = on;
+                    sel[i].GeometryChanged();
+                    n = n + 1;
+                }
+            }
+            if (n == 0) {
+                for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+                    if (Doc.Entities[i] is ImageEnt) {
+                        Doc.NoteModify(Doc.Entities[i]);
+                        ((ImageEnt)Doc.Entities[i]).ShowFrame = on;
+                        Doc.Entities[i].GeometryChanged();
+                        n = n + 1;
+                    }
+                }
+            }
+            Doc.Commit();
+            Say("Image frame " + (on ? "ON" : "OFF") + " (" + Convert.ToString(n) + ")");
+            Touch();
+            return true;
+        }
+        if (sub == "fade" && parts.Count >= 2) {
+            int fv = 0;
+            if (!int.TryParse(parts[1], out fv)) { Say(I18n.T("Invalid input")); return false; }
+            fv = Math.Max(0, Math.Min(90, fv));
+            List<Entity> sel = Doc.Selection();
+            int n = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is ImageEnt) {
+                    Doc.NoteModify(sel[i]);
+                    ((ImageEnt)sel[i]).Fade = fv;
+                    sel[i].GeometryChanged();
+                    n = n + 1;
+                }
+            }
+            if (n == 0) {
+                for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+                    if (Doc.Entities[i] is ImageEnt) {
+                        Doc.NoteModify(Doc.Entities[i]);
+                        ((ImageEnt)Doc.Entities[i]).Fade = fv;
+                        Doc.Entities[i].GeometryChanged();
+                        n = n + 1;
+                    }
+                }
+            }
+            Doc.Commit();
+            Say("Image fade: " + Convert.ToString(fv) + "%");
+            Touch();
+            return true;
+        }
+        if (parts.Count < 3) {
+            Say("Usage: IMAGE <x,y> <width> <path>");
+            return false;
+        }
+        P2 org = ParsePoint(parts[0]);
+        double w = 0.0;
+        string path = "";
+        if (org != null && double.TryParse(parts[1], out w) && w > 0.0) {
+            int p0 = arg.IndexOf(parts[0]);
+            int p1 = arg.IndexOf(parts[1], p0 + parts[0].Length);
+            path = arg.Substring(p1 + parts[1].Length).Trim();
+        } else {
+            // Also accept: IMAGE <path> <x,y> <width>
+            P2 orgAlt = ParsePoint(parts[parts.Count - 2]);
+            double wAlt = 0.0;
+            if (orgAlt != null && double.TryParse(parts[parts.Count - 1], out wAlt) && wAlt > 0.0) {
+                org = orgAlt;
+                w = wAlt;
+                int pOrg = arg.LastIndexOf(parts[parts.Count - 2]);
+                path = arg.Substring(0, pOrg).Trim();
+            }
+        }
+        if (org == null || w <= 0.0 || path == "") {
+            Say(I18n.T("Invalid input"));
+            return false;
+        }
+        if (path.StartsWith("\"") && path.EndsWith("\"") && path.Length >= 2) {
+            path = path.Substring(1, path.Length - 2);
+        }
+        ImageEnt im = new ImageEnt(org, w, 0.0, path);
+        Doc.Checkpoint();
+        Decorate(im);
+        Doc.Add(im);
+        Doc.Commit();
+        Say("Attached image: " + Path.GetFileName(path));
+        Touch();
+        return true;
+    }
+
+    static string ReplaceText(string src, string oldVal, string newVal, bool matchCase, out int hits) {
+        hits = 0;
+        if (src == null || oldVal == null || oldVal == "") { return src == null ? "" : src; }
+        string rep = newVal == null ? "" : newVal;
+        string hay = matchCase ? src : src.ToLower();
+        string needle = matchCase ? oldVal : oldVal.ToLower();
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int nLen = needle.Length;
+        while (i <= src.Length - nLen) {
+            int idx = hay.IndexOf(needle, i);
+            if (idx < 0) { break; }
+            sb.Append(src.Substring(i, idx - i));
+            sb.Append(rep);
+            hits = hits + 1;
+            i = idx + nLen;
+        }
+        sb.Append(src.Substring(i));
+        return sb.ToString();
+    }
+
+    public int FindAndReplace(string query, string repl, bool doReplace, bool matchCase) {
+        if (query == null || query == "") { return 0; }
+        int totalHits = 0;
+        List<Entity> matched = new List<Entity>();
+        bool checkpointed = false;
+        for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+            Entity e = Doc.Entities[i];
+            if (doReplace && !Doc.IsEditable(e)) { continue; }
+            int entHits = 0;
+            if (e is TextEnt) {
+                TextEnt te = (TextEnt)e;
+                int h = 0;
+                string next = Editor.ReplaceText(te.Text, query, repl, matchCase, out h);
+                if (h > 0) {
+                    entHits = h;
+                    if (doReplace) {
+                        if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                        Doc.NoteModify(e);
+                        te.Text = next;
+                        e.GeometryChanged();
+                    }
+                }
+            } else if (e is MTextEnt) {
+                MTextEnt mt = (MTextEnt)e;
+                int h = 0;
+                string next = Editor.ReplaceText(mt.Text, query, repl, matchCase, out h);
+                if (h > 0) {
+                    entHits = h;
+                    if (doReplace) {
+                        if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                        Doc.NoteModify(e);
+                        mt.Text = next;
+                        e.GeometryChanged();
+                    }
+                }
+            } else if (e is LeaderEnt) {
+                LeaderEnt ld = (LeaderEnt)e;
+                int h = 0;
+                string next = Editor.ReplaceText(ld.Text, query, repl, matchCase, out h);
+                if (h > 0) {
+                    entHits = h;
+                    if (doReplace) {
+                        if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                        Doc.NoteModify(e);
+                        ld.Text = next;
+                        e.GeometryChanged();
+                    }
+                }
+            } else if (e is DimBase) {
+                DimBase db = (DimBase)e;
+                int h = 0;
+                string next = Editor.ReplaceText(db.TextOverride, query, repl, matchCase, out h);
+                if (h > 0) {
+                    entHits = h;
+                    if (doReplace) {
+                        if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                        Doc.NoteModify(e);
+                        db.TextOverride = next;
+                        e.GeometryChanged();
+                    }
+                }
+            } else if (e is AttDefEnt) {
+                AttDefEnt ad = (AttDefEnt)e;
+                int h = 0;
+                string next = Editor.ReplaceText(ad.DefaultValue, query, repl, matchCase, out h);
+                if (h > 0) {
+                    entHits = h;
+                    if (doReplace) {
+                        if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                        Doc.NoteModify(e);
+                        ad.DefaultValue = next;
+                        e.GeometryChanged();
+                    }
+                }
+            } else if (e is InsertEnt) {
+                InsertEnt ins = (InsertEnt)e;
+                bool noted = false;
+                for (int ai = 0; ai < ins.Attribs.Count; ai = ai + 1) {
+                    int h = 0;
+                    string next = Editor.ReplaceText(ins.Attribs[ai].Value, query, repl, matchCase, out h);
+                    if (h > 0) {
+                        entHits = entHits + h;
+                        if (doReplace) {
+                            if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                            if (!noted) { Doc.NoteModify(e); noted = true; }
+                            ins.SetAttrib(ins.Attribs[ai].Tag, next);
+                        }
+                    }
+                }
+            } else if (e is TableEnt) {
+                TableEnt tb = (TableEnt)e;
+                bool noted = false;
+                for (int r = 0; r < tb.Rows; r = r + 1) {
+                    for (int c = 0; c < tb.Cols; c = c + 1) {
+                        TableCell cell = tb.CellAt(r, c);
+                        if (cell == null || cell.IsMergedChild()) { continue; }
+                        int h = 0;
+                        string next = Editor.ReplaceText(cell.Text, query, repl, matchCase, out h);
+                        if (h > 0) {
+                            entHits = entHits + h;
+                            if (doReplace) {
+                                if (!checkpointed) { Doc.Checkpoint(); checkpointed = true; }
+                                if (!noted) { Doc.NoteModify(e); noted = true; }
+                                tb.SetCell(r, c, next);
+                            }
+                        }
+                    }
+                }
+                if (doReplace && noted) { tb.AutoFitWidths(); }
+            }
+            if (entHits > 0) {
+                totalHits = totalHits + entHits;
+                matched.Add(e);
+            }
+        }
+        if (checkpointed) { Doc.Commit(); }
+        if (matched.Count > 0) {
+            Doc.ClearSelection();
+            for (int i = 0; i < matched.Count; i = i + 1) { matched[i].Selected = true; }
+        }
+        Touch();
+        return totalHits;
+    }
+
+    bool RunFindCmd(string arg) {
+        string raw = arg.Trim();
+        if (raw == "") {
+            RequestAction("find", "");
+            return true;
+        }
+        int sep = raw.IndexOf("->");
+        if (sep >= 0) {
+            string oldQ = raw.Substring(0, sep).Trim();
+            string newR = raw.Substring(sep + 2).Trim();
+            if (oldQ == "") { Say(I18n.T("Invalid input")); return false; }
+            int hits = FindAndReplace(oldQ, newR, true, false);
+            Say(I18n.F("{0} occurrence(s) replaced", Convert.ToString(hits)));
+            return true;
+        }
+        int found = FindAndReplace(raw, "", false, false);
+        Say(I18n.F("{0} match(es) found", Convert.ToString(found)));
+        return true;
+    }
+
+    // ---- 二维几何约束与参数化命令（GC / DC / PARAM） ----
+
+    static string CanonicalGeomConstraint(string s) {
+        string k = s.Trim().ToLower();
+        if (k == "c" || k == "coin" || k == "coincident") { return Constraint2D.Coincident; }
+        if (k == "h" || k == "horiz" || k == "horizontal") { return Constraint2D.Horizontal; }
+        if (k == "v" || k == "vert" || k == "vertical") { return Constraint2D.Vertical; }
+        if (k == "p" || k == "par" || k == "parallel") { return Constraint2D.Parallel; }
+        if (k == "t" || k == "perp" || k == "perpendicular") { return Constraint2D.Perpendicular; }
+        if (k == "e" || k == "eq" || k == "equal") { return Constraint2D.Equal; }
+        if (k == "con" || k == "concentric") { return Constraint2D.Concentric; }
+        if (k == "tan" || k == "tangent") { return Constraint2D.Tangent; }
+        if (k == "fix") { return Constraint2D.Fix; }
+        if (k == "col" || k == "collinear") { return Constraint2D.Collinear; }
+        if (k == "sym" || k == "symmetric") { return Constraint2D.Symmetric; }
+        return "";
+    }
+
+    ParamRef ParseConstraintRef(string tok) {
+        string t = tok.Trim();
+        int colon = t.IndexOf(":");
+        if (colon > 0) {
+            int eid = -1; int pidx = -1;
+            if (int.TryParse(t.Substring(0, colon), out eid) && int.TryParse(t.Substring(colon + 1), out pidx)) {
+                if (Doc.FindById(eid) != null) { return new ParamRef(eid, pidx); }
+            }
+            return null;
+        }
+        int id = -1;
+        if (int.TryParse(t, out id) && Doc.FindById(id) != null) {
+            return new ParamRef(id, -1);
+        }
+        return null;
+    }
+
+    static void CollectAnchorPoints(Entity e, List<int> idxs, List<P2> pts) {
+        idxs.Clear();
+        pts.Clear();
+        if (e is LineEnt) {
+            LineEnt l = (LineEnt)e;
+            idxs.Add(0); pts.Add(l.A);
+            idxs.Add(1); pts.Add(l.B);
+        } else if (e is CircleEnt) {
+            idxs.Add(0); pts.Add(((CircleEnt)e).C);
+        } else if (e is ArcEnt) {
+            ArcEnt a = (ArcEnt)e;
+            idxs.Add(0); pts.Add(a.C);
+            idxs.Add(1); pts.Add(a.StartPoint());
+            idxs.Add(2); pts.Add(a.EndPoint());
+        } else if (e is PolyEnt) {
+            PolyEnt pl = (PolyEnt)e;
+            for (int i = 0; i < pl.Pts.Count; i = i + 1) { idxs.Add(i); pts.Add(pl.Pts[i]); }
+        } else if (e is TextEnt) {
+            idxs.Add(0); pts.Add(((TextEnt)e).P);
+        } else if (e is MTextEnt) {
+            idxs.Add(0); pts.Add(((MTextEnt)e).P);
+        } else if (e is InsertEnt) {
+            idxs.Add(0); pts.Add(((InsertEnt)e).P);
+        }
+    }
+
+    static bool FindClosestAnchorPair(Entity e1, Entity e2, out int p1, out int p2) {
+        p1 = 0; p2 = 0;
+        List<int> i1 = new List<int>(); List<P2> pts1 = new List<P2>();
+        List<int> i2 = new List<int>(); List<P2> pts2 = new List<P2>();
+        Editor.CollectAnchorPoints(e1, i1, pts1);
+        Editor.CollectAnchorPoints(e2, i2, pts2);
+        if (pts1.Count == 0 || pts2.Count == 0) { return false; }
+        double best = 1e300;
+        for (int a = 0; a < pts1.Count; a = a + 1) {
+            for (int b = 0; b < pts2.Count; b = b + 1) {
+                double d = pts1[a].DistTo(pts2[b]);
+                if (d < best) { best = d; p1 = i1[a]; p2 = i2[b]; }
+            }
+        }
+        return true;
+    }
+
+    bool RunGeomConstraint(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0 || parts[0].ToLower() == "list") {
+            if (Doc.Constraints.Count == 0) {
+                Say("Constraints: none");
+            } else {
+                for (int i = 0; i < Doc.Constraints.Count; i = i + 1) {
+                    Constraint2D c = Doc.Constraints[i];
+                    string rs = "";
+                    for (int k = 0; k < c.Refs.Count; k = k + 1) {
+                        if (k > 0) { rs = rs + ","; }
+                        rs = rs + Convert.ToString(c.Refs[k].EntId) + (c.Refs[k].ParamIdx >= 0 ? ":" + Convert.ToString(c.Refs[k].ParamIdx) : "");
+                    }
+                    Say("  #" + Convert.ToString(c.Id) + " " + c.Kind + " [" + rs + "]"
+                        + (c.Expr != "" ? " =" + c.Expr : (c.IsDimensional() ? " =" + Geo.FmtPrec(c.Value, 4) : "")));
+                }
+                Say("Solver: " + Doc.LastSolve.Summary());
+            }
+            return true;
+        }
+        string sub = parts[0].ToLower();
+        if (sub == "solve") {
+            if (Doc.Constraints.Count == 0) { Say("Constraints: none"); return true; }
+            Doc.Checkpoint();
+            SolveResult r = Doc.SolveConstraints();
+            Doc.Commit();
+            Say("Constraints solved: " + r.Summary());
+            Touch();
+            return true;
+        }
+        if (sub == "clear") {
+            Doc.Checkpoint();
+            Doc.ClearConstraints();
+            Doc.Commit();
+            Say("All constraints cleared");
+            Touch();
+            return true;
+        }
+        if ((sub == "del" || sub == "remove") && parts.Count >= 2) {
+            int cid = 0;
+            if (!int.TryParse(parts[1], out cid)) { Say(I18n.T("Invalid input")); return false; }
+            Doc.Checkpoint();
+            bool ok = Doc.RemoveConstraint(cid);
+            if (ok && Doc.Constraints.Count > 0) { Doc.SolveConstraints(); }
+            Doc.Commit();
+            Say(ok ? "Removed constraint #" + Convert.ToString(cid) : "Constraint not found");
+            Touch();
+            return ok;
+        }
+        string kind = Editor.CanonicalGeomConstraint(sub);
+        if (kind == "") {
+            Say("Usage: GC h|v|p|t|eq|con|tan|fix|col|sym|coin [id[:p] ...] | GC solve|list|clear|del <id>");
+            return false;
+        }
+        List<ParamRef> refs = new List<ParamRef>();
+        for (int i = 1; i < parts.Count; i = i + 1) {
+            ParamRef pr = ParseConstraintRef(parts[i]);
+            if (pr == null) { Say(I18n.T("Invalid input")); return false; }
+            refs.Add(pr);
+        }
+        if (refs.Count == 0) {
+            List<Entity> sel = Doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) { refs.Add(new ParamRef(sel[i].Id, -1)); }
+        }
+        if (kind == Constraint2D.Fix || kind == Constraint2D.Horizontal || kind == Constraint2D.Vertical) {
+            if (refs.Count == 0) { Say(I18n.T("Select objects first")); return false; }
+            Doc.Checkpoint();
+            if ((kind == Constraint2D.Horizontal || kind == Constraint2D.Vertical) && refs.Count == 2 && refs[0].ParamIdx >= 0 && refs[1].ParamIdx >= 0) {
+                Constraint2D c = new Constraint2D(kind);
+                c.Refs.Add(refs[0]);
+                c.Refs.Add(refs[1]);
+                Doc.AddConstraint(c);
+            } else {
+                for (int i = 0; i < refs.Count; i = i + 1) {
+                    Constraint2D c = new Constraint2D(kind);
+                    c.Refs.Add(refs[i]);
+                    Doc.AddConstraint(c);
+                }
+            }
+            Doc.Commit();
+            Say("Constraint " + kind + " (" + Doc.LastSolve.Summary() + ")");
+            Touch();
+            return true;
+        }
+        if (kind == Constraint2D.Symmetric) {
+            if (refs.Count < 3) { Say("Usage: GC sym <id1[:p1]> <id2[:p2]> <lineId>"); return false; }
+            Entity ml = Doc.FindById(refs[2].EntId);
+            if (!(ml is LineEnt)) { Say("Third reference must be a mirror line"); return false; }
+            if (refs[0].ParamIdx < 0) { refs[0].ParamIdx = 0; }
+            if (refs[1].ParamIdx < 0) { refs[1].ParamIdx = 0; }
+            Doc.Checkpoint();
+            Constraint2D c = new Constraint2D(kind);
+            c.Refs.Add(refs[0]); c.Refs.Add(refs[1]); c.Refs.Add(refs[2]);
+            Doc.AddConstraint(c);
+            Doc.Commit();
+            Say("Constraint sym (" + Doc.LastSolve.Summary() + ")");
+            Touch();
+            return true;
+        }
+        if (refs.Count < 2) { Say("Select at least 2 objects"); return false; }
+        if (kind == Constraint2D.Coincident && (refs[0].ParamIdx < 0 || refs[1].ParamIdx < 0)) {
+            Entity e1 = Doc.FindById(refs[0].EntId);
+            Entity e2 = Doc.FindById(refs[1].EntId);
+            int p1 = 0; int p2 = 0;
+            if (Editor.FindClosestAnchorPair(e1, e2, out p1, out p2)) {
+                if (refs[0].ParamIdx < 0) { refs[0].ParamIdx = p1; }
+                if (refs[1].ParamIdx < 0) { refs[1].ParamIdx = p2; }
+            }
+        }
+        Doc.Checkpoint();
+        Constraint2D c2 = new Constraint2D(kind);
+        c2.Refs.Add(refs[0]);
+        c2.Refs.Add(refs[1]);
+        Doc.AddConstraint(c2);
+        Doc.Commit();
+        Say("Constraint " + kind + " (" + Doc.LastSolve.Summary() + ")");
+        Touch();
+        return true;
+    }
+
+    bool RunDimConstraint(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0 || parts[0].ToLower() == "list") {
+            return RunGeomConstraint("list");
+        }
+        string sub = parts[0].ToLower();
+        if (sub == "edit" && parts.Count >= 3) {
+            int cid = 0;
+            if (!int.TryParse(parts[1], out cid)) { Say(I18n.T("Invalid input")); return false; }
+            Constraint2D target = null;
+            for (int i = 0; i < Doc.Constraints.Count; i = i + 1) {
+                if (Doc.Constraints[i].Id == cid) { target = Doc.Constraints[i]; break; }
+            }
+            if (target == null || !target.IsDimensional()) { Say("Dimensional constraint not found"); return false; }
+            string expr = arg.Substring(arg.IndexOf(parts[1]) + parts[1].Length).Trim();
+            double val = 0.0;
+            if (!ExprEval.TryEval(expr, Doc.Parameters, out val)) { Say(I18n.T("Invalid input")); return false; }
+            Doc.Checkpoint();
+            target.Expr = expr;
+            target.Value = val;
+            if (target.DimId >= 0) {
+                Entity de = Doc.FindById(target.DimId);
+                if (de is DimBase) { Doc.NoteModify(de); ((DimBase)de).Expr = expr; }
+            }
+            Doc.Commit();
+            Say("Updated constraint #" + Convert.ToString(cid) + " = " + Geo.FmtPrec(val, 4) + " (" + Doc.LastSolve.Summary() + ")");
+            Touch();
+            return true;
+        }
+        string kind = "";
+        if (sub == "d" || sub == "dist" || sub == "distance" || sub == "aligned") { kind = Constraint2D.Distance; }
+        else if (sub == "dx" || sub == "distx" || sub == "horiz" || sub == "horizontal") { kind = Constraint2D.DistX; }
+        else if (sub == "dy" || sub == "disty" || sub == "vert" || sub == "vertical") { kind = Constraint2D.DistY; }
+        else if (sub == "a" || sub == "ang" || sub == "angle") { kind = Constraint2D.Angle; }
+        else if (sub == "r" || sub == "rad" || sub == "radius") { kind = Constraint2D.Radius; }
+        else if (sub == "dia" || sub == "diameter") { kind = Constraint2D.Diameter; }
+        if (kind == "") {
+            // 如果选中了一个已有标注，允许直接 `dc <expr>` 将其转化为驱动尺寸约束
+            List<Entity> sel = Doc.Selection();
+            if (sel.Count == 1 && sel[0] is DimBase) {
+                DimBase db = (DimBase)sel[0];
+                double dv = 0.0;
+                if (!ExprEval.TryEval(arg, Doc.Parameters, out dv) || dv <= 0.0) { Say(I18n.T("Invalid input")); return false; }
+                Constraint2D dc = null;
+                if (db is DimEnt && db.RefId1 >= 0 && db.RefId2 >= 0) {
+                    DimEnt de = (DimEnt)db;
+                    string dk = de.Aligned ? Constraint2D.Distance
+                        : (Math.Abs(Math.Sin(Geo.Rad(de.Angle))) < 0.1 ? Constraint2D.DistX : Constraint2D.DistY);
+                    dc = new Constraint2D(dk);
+                    dc.Refs.Add(new ParamRef(de.RefId1, de.RefParam1));
+                    dc.Refs.Add(new ParamRef(de.RefId2, de.RefParam2));
+                } else if (db is RadialDim && db.RefId1 >= 0) {
+                    RadialDim rd = (RadialDim)db;
+                    dc = new Constraint2D(rd.Diameter ? Constraint2D.Diameter : Constraint2D.Radius);
+                    dc.Refs.Add(new ParamRef(rd.RefId1, -1));
+                } else if (db is AngularDim && db.RefId1 >= 0 && db.RefId2 >= 0) {
+                    dc = new Constraint2D(Constraint2D.Angle);
+                    dc.Refs.Add(new ParamRef(db.RefId1, -1));
+                    dc.Refs.Add(new ParamRef(db.RefId2, -1));
+                }
+                if (dc != null) {
+                    dc.Value = dv;
+                    dc.Expr = arg.Trim();
+                    dc.DimId = db.Id;
+                    Doc.Checkpoint();
+                    Doc.NoteModify(db);
+                    db.IsDriving = true;
+                    db.Expr = dc.Expr;
+                    Doc.AddConstraint(dc);
+                    Doc.Commit();
+                    Say("Converted dimension to driving constraint (" + Doc.LastSolve.Summary() + ")");
+                    Touch();
+                    return true;
+                }
+            }
+            Say("Usage: DC dist|dx|dy|ang|rad|dia [id[:p] ...] <val|expr> | DC edit <cid> <val|expr>");
+            return false;
+        }
+        if (parts.Count < 2) { Say("Missing dimension value/expression"); return false; }
+        // 最后一个参数或末尾公式作为表达式；前面最多 2 个参数是实体/点引用
+        List<ParamRef> refs = new List<ParamRef>();
+        int exprIdx = 1;
+        while (exprIdx < parts.Count - 1 && refs.Count < 2) {
+            ParamRef pr = ParseConstraintRef(parts[exprIdx]);
+            if (pr == null) { break; }
+            refs.Add(pr);
+            exprIdx = exprIdx + 1;
+        }
+        string exprStr = parts[exprIdx];
+        for (int k = exprIdx + 1; k < parts.Count; k = k + 1) { exprStr = exprStr + " " + parts[k]; }
+        double val2 = 0.0;
+        if (!ExprEval.TryEval(exprStr, Doc.Parameters, out val2)) { Say(I18n.T("Invalid input")); return false; }
+        if ((kind == Constraint2D.Distance || kind == Constraint2D.DistX || kind == Constraint2D.DistY
+            || kind == Constraint2D.Radius || kind == Constraint2D.Diameter) && val2 <= 0.0) {
+            Say(I18n.T("Invalid input"));
+            return false;
+        }
+        if (refs.Count == 0) {
+            List<Entity> sel = Doc.Selection();
+            for (int i = 0; i < sel.Count && refs.Count < 2; i = i + 1) { refs.Add(new ParamRef(sel[i].Id, -1)); }
+        }
+        if (refs.Count == 0) { Say(I18n.T("Select objects first")); return false; }
+        if (kind == Constraint2D.Angle && refs.Count < 2) { Say("Select 2 lines for angle constraint"); return false; }
+        Doc.Checkpoint();
+        Constraint2D nc = new Constraint2D(kind);
+        for (int i = 0; i < refs.Count; i = i + 1) { nc.Refs.Add(refs[i]); }
+        nc.Value = val2;
+        nc.Expr = exprStr.Trim();
+        Doc.AddConstraint(nc);
+        Doc.Commit();
+        Say("DimConstraint " + kind + " = " + Geo.FmtPrec(val2, 4) + " (" + Doc.LastSolve.Summary() + ")");
+        Touch();
+        return true;
+    }
+
+    bool RunParamCmd(string arg) {
+        string raw = arg.Trim();
+        if (raw == "" || raw.ToLower() == "list") {
+            if (Doc.Parameters.Count == 0) { Say("Parameters: none"); return true; }
+            for (int i = 0; i < Doc.Parameters.Count; i = i + 1) {
+                ParamVar pv = Doc.Parameters[i];
+                Say("  " + pv.Name + " = " + pv.Expr + " (" + Geo.FmtPrec(pv.Value, 6) + ")");
+            }
+            return true;
+        }
+        List<string> parts = SplitSpaces(raw);
+        if ((parts[0].ToLower() == "del" || parts[0].ToLower() == "remove") && parts.Count >= 2) {
+            Doc.Checkpoint();
+            bool ok = Doc.RemoveParam(parts[1]);
+            if (ok && Doc.Constraints.Count > 0) { Doc.SolveConstraints(); }
+            Doc.Commit();
+            Say(ok ? "Deleted parameter: " + parts[1] : "Parameter not found");
+            Touch();
+            return ok;
+        }
+        string name = "";
+        string expr = "";
+        int eq = raw.IndexOf("=");
+        if (eq > 0) {
+            name = raw.Substring(0, eq).Trim();
+            expr = raw.Substring(eq + 1).Trim();
+            if (name.ToLower().StartsWith("set ")) { name = name.Substring(4).Trim(); }
+        } else if (parts[0].ToLower() == "set" && parts.Count >= 3) {
+            name = parts[1];
+            expr = raw.Substring(raw.IndexOf(parts[1]) + parts[1].Length).Trim();
+        } else if (parts.Count >= 2) {
+            name = parts[0];
+            expr = raw.Substring(raw.IndexOf(parts[0]) + parts[0].Length).Trim();
+        }
+        if (name == "" || expr == "") {
+            Say("Usage: PARAM <name> = <expr> | PARAM list | PARAM del <name>");
+            return false;
+        }
+        double testVal = 0.0;
+        if (!ExprEval.TryEval(expr, Doc.Parameters, out testVal)) { Say("Invalid parameter expression"); return false; }
+        Doc.Checkpoint();
+        Doc.SetParam(name, expr);
+        if (Doc.Constraints.Count > 0) { Doc.SolveConstraints(); }
+        Doc.Commit();
+        ParamVar pv2 = Doc.FindParam(name);
+        Say("Param " + name + " = " + Geo.FmtPrec(pv2 != null ? pv2.Value : testVal, 6)
+            + (Doc.Constraints.Count > 0 ? " (" + Doc.LastSolve.Summary() + ")" : ""));
+        Touch();
+        return true;
+    }
+
+    // ---- 动态块（DB）、图纸对比（COMPARE）、视口冻结（VPFREEZE / VPTHAW） ----
+
+    bool RunDynBlockCmd(string arg) {
+        List<string> parts = SplitSpaces(arg);
+        string sub = parts.Count > 0 ? parts[0].ToLower() : "list";
+        if (sub == "list") {
+            string bn = parts.Count > 1 ? parts[1] : "";
+            for (int i = 0; i < Doc.Blocks.Count; i = i + 1) {
+                BlockDef bd = Doc.Blocks[i];
+                if (bn != "" && bd.Name.ToLower() != bn.ToLower()) { continue; }
+                if (!bd.IsDynamic() && bn == "") { continue; }
+                string visNames = "";
+                for (int vi = 0; vi < bd.VisStates.Count; vi = vi + 1) {
+                    if (visNames != "") { visNames = visNames + ","; }
+                    visNames = visNames + bd.VisStates[vi].Name;
+                }
+                string pNames = "";
+                for (int pi = 0; pi < bd.DynParams.Count; pi = pi + 1) {
+                    if (pNames != "") { pNames = pNames + ","; }
+                    pNames = pNames + bd.DynParams[pi].Name + "(" + bd.DynParams[pi].Kind + ")";
+                }
+                Say("DynBlock " + bd.Name + ": params=[" + pNames + "] vis=[" + visNames + "]");
+            }
+            return true;
+        }
+        if (sub == "addvis" && parts.Count >= 3) {
+            BlockDef bd = Doc.FindBlock(parts[1]);
+            if (bd == null) { Say(I18n.F("Block not found: {0}", parts[1])); return false; }
+            DynVisibilityState vs = bd.FindVisState(parts[2]);
+            if (vs == null) {
+                vs = new DynVisibilityState(parts[2]);
+                bd.VisStates.Add(vs);
+            } else {
+                vs.HiddenIndices.Clear();
+            }
+            if (parts.Count >= 4) {
+                List<string> idxs = parts[3].Split(",");
+                for (int i = 0; i < idxs.Count; i = i + 1) {
+                    int iv = 0;
+                    if (int.TryParse(idxs[i].Trim(), out iv) && iv >= 0) { vs.HiddenIndices.Add(iv); }
+                }
+            }
+            bd.Touch();
+            Doc.SceneVersion = Doc.SceneVersion + 1;
+            Doc.Dirty = true;
+            Say("Added visibility state '" + vs.Name + "' to " + bd.Name);
+            Touch();
+            return true;
+        }
+        if (sub == "addparam" && parts.Count >= 6) {
+            BlockDef bd = Doc.FindBlock(parts[1]);
+            if (bd == null) { Say(I18n.F("Block not found: {0}", parts[1])); return false; }
+            string kind = parts[2].ToLower();
+            string pname = parts[3];
+            P2 p0 = ParsePoint(parts[4]);
+            P2 p1 = ParsePoint(parts[5]);
+            if (p0 == null || p1 == null || (kind != DynParam.KindLinear && kind != DynParam.KindFlip)) {
+                Say(I18n.T("Invalid input")); return false;
+            }
+            DynParam dp = new DynParam(pname, kind, p0, p1);
+            if (parts.Count >= 8) {
+                double mn = 0.0; double mx = 0.0;
+                if (double.TryParse(parts[6], out mn) && double.TryParse(parts[7], out mx)) {
+                    dp.MinVal = mn;
+                    dp.MaxVal = mx;
+                }
+            }
+            bd.DynParams.Add(dp);
+            bd.Touch();
+            Doc.SceneVersion = Doc.SceneVersion + 1;
+            Doc.Dirty = true;
+            Say("Added " + kind + " param '" + pname + "' to " + bd.Name);
+            Touch();
+            return true;
+        }
+        if (sub == "addlookup" && parts.Count >= 4) {
+            BlockDef bd = Doc.FindBlock(parts[1]);
+            if (bd == null) { Say(I18n.F("Block not found: {0}", parts[1])); return false; }
+            string pname = parts[2];
+            DynParam lp = bd.FindDynParam(pname);
+            if (lp == null) {
+                lp = new DynParam(pname, DynParam.KindLookup, new P2(0.0, 0.0), new P2(1.0, 0.0));
+                bd.DynParams.Add(lp);
+            }
+            for (int ti = 3; ti < parts.Count; ti = ti + 1) {
+                string spec = parts[ti];
+                int col = spec.IndexOf(":");
+                if (col <= 0) { continue; }
+                DynLookupRow row = new DynLookupRow(spec.Substring(0, col).Trim());
+                List<string> kvs = spec.Substring(col + 1).Split(",");
+                for (int ki = 0; ki < kvs.Count; ki = ki + 1) {
+                    int eq = kvs[ki].IndexOf("=");
+                    if (eq <= 0) { continue; }
+                    double dv = 0.0;
+                    if (double.TryParse(kvs[ki].Substring(eq + 1).Trim(), out dv)) {
+                        row.Names.Add(kvs[ki].Substring(0, eq).Trim());
+                        row.Values.Add(dv);
+                    }
+                }
+                lp.LookupRows.Add(row);
+            }
+            bd.Touch();
+            Doc.Dirty = true;
+            Say("Added lookup table '" + pname + "' to " + bd.Name);
+            Touch();
+            return true;
+        }
+        List<InsertEnt> targets = new List<InsertEnt>();
+        List<Entity> sel = Doc.Selection();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] is InsertEnt) { targets.Add((InsertEnt)sel[i]); }
+        }
+        if (targets.Count == 0) {
+            Say(I18n.T("Select objects first"));
+            return false;
+        }
+        if (sub == "vis" && parts.Count >= 2) {
+            int changed = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                Doc.NoteModify(targets[i]);
+                if (targets[i].SetVisState(parts[1])) { changed = changed + 1; }
+            }
+            Doc.Commit();
+            Say("Set visibility '" + parts[1] + "' on " + Convert.ToString(changed) + " block(s)");
+            Touch();
+            return changed > 0;
+        }
+        if (sub == "set" && parts.Count >= 3) {
+            double val = 0.0;
+            if (!double.TryParse(parts[2], out val)) { Say(I18n.T("Invalid input")); return false; }
+            Doc.Checkpoint();
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                Doc.NoteModify(targets[i]);
+                targets[i].SetDynVal(parts[1], val);
+            }
+            Doc.Commit();
+            Say("Set dynamic param " + parts[1] + "=" + Geo.Fmt(val));
+            Touch();
+            return true;
+        }
+        if (sub == "flip" && parts.Count >= 2) {
+            Doc.Checkpoint();
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                Doc.NoteModify(targets[i]);
+                double cur = targets[i].GetDynVal(parts[1], 0.0);
+                targets[i].SetDynVal(parts[1], cur >= 0.5 ? 0.0 : 1.0);
+            }
+            Doc.Commit();
+            Say("Toggled flip param " + parts[1]);
+            Touch();
+            return true;
+        }
+        if (sub == "lookup" && parts.Count >= 3) {
+            int changed = 0;
+            Doc.Checkpoint();
+            for (int i = 0; i < targets.Count; i = i + 1) {
+                Doc.NoteModify(targets[i]);
+                if (targets[i].ApplyLookup(parts[1], parts[2])) { changed = changed + 1; }
+            }
+            Doc.Commit();
+            Say("Applied lookup " + parts[2] + " (" + Convert.ToString(changed) + ")");
+            Touch();
+            return changed > 0;
+        }
+        Say("Usage: DB list | addvis <blk> <state> [idxs] | addparam <blk> linear|flip <name> <p0> <p1> | vis <state> | set <p> <v> | flip <p> | lookup <p> <key>");
+        return false;
+    }
+
+    bool RunCompareCmd(string arg) {
+        string raw = arg.Trim();
+        if (raw == "" || raw.ToLower() == "status") {
+            Say(CompareOverlay != null ? CompareOverlay.Summary() : "No active drawing comparison");
+            return true;
+        }
+        string low = raw.ToLower();
+        if (low == "clear" || low == "off" || low == "close") {
+            CompareOverlay = null;
+            Say("Cleared drawing comparison overlay");
+            Touch();
+            return true;
+        }
+        List<string> parts = SplitSpaces(raw);
+        if (parts[0].ToLower() == "export" && parts.Count >= 2) {
+            string outPath = parts[1];
+            if (CompareOverlay == null && parts.Count >= 3) {
+                CompareOverlay = DrawingCompare.RunFiles(Doc, parts[2], 1e-3, "");
+            }
+            if (CompareOverlay == null || CompareOverlay.Error != "") {
+                Say(CompareOverlay != null ? CompareOverlay.Error : "Run COMPARE <path> first");
+                return false;
+            }
+            Document diffDoc = DrawingCompare.BuildDiffDocument(CompareOverlay);
+            string err = "";
+            string outLow = outPath.ToLower();
+            if (outLow.EndsWith(".zcad")) { err = diffDoc.Save(outPath); }
+            else if (outLow.EndsWith(".pdf")) {
+                List<PlotSettings> sh = new List<PlotSettings>();
+                sh.Add(new PlotSettings());
+                err = Plotter.ExportPdf(diffDoc, sh, outPath, "", Path.GetFileName(outPath));
+            } else {
+                err = DxfIO.ExportToR2010(diffDoc, outPath);
+            }
+            if (err != "") { Say("Export compare failed: " + err); return false; }
+            Say("Exported compare diff: " + outPath);
+            return true;
+        }
+        string basePath = parts[0];
+        double tol = 1e-3;
+        if (parts.Count >= 2) {
+            double tv = 0.0;
+            if (double.TryParse(parts[1], out tv) && tv > 0.0) { tol = tv; }
+        }
+        CompareReport rep = DrawingCompare.RunFiles(Doc, basePath, tol, "");
+        if (rep.Error != "") {
+            Say(rep.Summary());
+            return false;
+        }
+        CompareOverlay = rep;
+        Say(rep.Summary());
+        Touch();
+        return true;
+    }
+
+    bool RunVpFreezeCmd(string arg, bool freeze) {
+        List<string> parts = SplitSpaces(arg);
+        if (parts.Count == 0) {
+            Say(freeze ? "Usage: VPFREEZE <layer> [vpIdx|all]" : "Usage: VPTHAW <layer> [vpIdx|all]");
+            return false;
+        }
+        string layerName = parts[0];
+        PlotSettings sh = Doc.CurrentSheet();
+        if (sh.Viewports.Count == 0) {
+            Say("No viewports on current sheet");
+            return false;
+        }
+        bool applyAll = parts.Count >= 2 && parts[1].ToLower() == "all";
+        int vpIdx = parts.Count >= 2 && !applyAll ? ParseIntOr(parts[1], 0) : 0;
+        if (!applyAll && (vpIdx < 0 || vpIdx >= sh.Viewports.Count)) {
+            Say(I18n.T("Invalid viewport index"));
+            return false;
+        }
+        for (int i = 0; i < sh.Viewports.Count; i = i + 1) {
+            if (!applyAll && i != vpIdx) { continue; }
+            if (freeze) { sh.Viewports[i].FreezeLayer(layerName); }
+            else { sh.Viewports[i].ThawLayer(layerName); }
+        }
+        Doc.Dirty = true;
+        Doc.SceneVersion = Doc.SceneVersion + 1;
+        Say((freeze ? "VPFreeze " : "VPThaw ") + layerName + (applyAll ? " (all viewports)" : " (VP #" + Convert.ToString(vpIdx) + ")"));
+        Touch();
+        return true;
+    }
+
+    void SnapshotClipDeps(List<Entity> ents) {
+        clipBlocks.Clear();
+        clipStyles.Clear();
+        Dictionary<string, bool> seenBlk = new Dictionary<string, bool>();
+        Dictionary<string, bool> seenSty = new Dictionary<string, bool>();
+        for (int i = 0; i < ents.Count; i = i + 1) {
+            CollectClipDepsEnt(ents[i], seenBlk, seenSty, 0);
+        }
+    }
+
+    void CollectClipDepsEnt(Entity e, Dictionary<string, bool> seenBlk, Dictionary<string, bool> seenSty, int depth) {
+        if (depth > 16 || e == null) { return; }
+        string st = "";
+        if (e is TextEnt) { st = ((TextEnt)e).StyleName; }
+        else if (e is MTextEnt) { st = ((MTextEnt)e).StyleName; }
+        else if (e is AttDefEnt) { st = ((AttDefEnt)e).StyleName; }
+        if (st != "" && !seenSty.ContainsKey(st)) {
+            TextStyle ts = Doc.FindTextStyle(st);
+            if (ts != null) { seenSty.Add(st, true); clipStyles.Add(ts.Copy()); }
+        }
+        if (e is InsertEnt) {
+            InsertEnt ie = (InsertEnt)e;
+            if (ie.Def != null && !seenBlk.ContainsKey(ie.Def.Name)) {
+                seenBlk.Add(ie.Def.Name, true);
+                BlockDef copyDef = new BlockDef(ie.Def.Name, ie.Def.Base);
+                copyDef.Anonymous = ie.Def.Anonymous;
+                for (int k = 0; k < ie.Def.Ents.Count; k = k + 1) {
+                    Entity sub = ie.Def.Ents[k].Clone();
+                    copyDef.Ents.Add(sub);
+                    CollectClipDepsEnt(sub, seenBlk, seenSty, depth + 1);
+                }
+                clipBlocks.Add(copyDef);
+            }
+        }
+    }
+
+    public string ExportClipboardPayload() {
+        if (clip.Count == 0) { return ""; }
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("zancad_clip", 1);
+        root.Put("base", Entity.PointJson(clipBase));
+        JsonValue styArr = JsonValue.NewArray();
+        for (int i = 0; i < clipStyles.Count; i = i + 1) {
+            JsonValue so = JsonValue.NewObject();
+            clipStyles[i].Write(so);
+            styArr.Append(so);
+        }
+        root.Put("styles", styArr);
+        JsonValue blkArr = JsonValue.NewArray();
+        for (int i = 0; i < clipBlocks.Count; i = i + 1) {
+            BlockDef bd = clipBlocks[i];
+            JsonValue bo = JsonValue.NewObject();
+            bo.PutStr("name", bd.Name);
+            bo.Put("base", Entity.PointJson(bd.Base));
+            bo.PutBool("anon", bd.Anonymous);
+            JsonValue ents = JsonValue.NewArray();
+            for (int k = 0; k < bd.Ents.Count; k = k + 1) {
+                JsonValue eo = JsonValue.NewObject();
+                bd.Ents[k].WriteJson(eo);
+                ents.Append(eo);
+            }
+            bo.Put("ents", ents);
+            blkArr.Append(bo);
+        }
+        root.Put("blocks", blkArr);
+        JsonValue entArr = JsonValue.NewArray();
+        for (int i = 0; i < clip.Count; i = i + 1) {
+            JsonValue eo = JsonValue.NewObject();
+            clip[i].WriteJson(eo);
+            entArr.Append(eo);
+        }
+        root.Put("entities", entArr);
+        LastClipboardJson = root.ToJson();
+        ClipboardRev = ClipboardRev + 1;
+        return LastClipboardJson;
+    }
+
+    public bool ImportClipboardPayload(string text) {
+        if (text == null || text == "") { return false; }
+        string trimmed = text.Trim();
+        if (!trimmed.StartsWith("{") || !trimmed.Contains("\"zancad_clip\"")) { return false; }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(trimmed); }
+        catch (Exception) { root = null; }
+        if (root == null || !root.IsObject() || root.Int("zancad_clip", 0) != 1) { return false; }
+        Document tmp = new Document();
+        JsonValue styArr = root.Get("styles");
+        List<TextStyle> nextStyles = new List<TextStyle>();
+        if (styArr != null && styArr.IsArray()) {
+            for (int i = 0; i < styArr.Count(); i = i + 1) {
+                JsonValue so = styArr.At(i);
+                if (so == null || !so.IsObject()) { continue; }
+                TextStyle ts = TextStyle.Read(so);
+                tmp.TextStyles.Add(ts);
+                nextStyles.Add(ts);
+            }
+        }
+        JsonValue blkArr = root.Get("blocks");
+        List<BlockDef> nextBlocks = new List<BlockDef>();
+        if (blkArr != null && blkArr.IsArray()) {
+            for (int i = 0; i < blkArr.Count(); i = i + 1) {
+                JsonValue bo = blkArr.At(i);
+                if (bo == null || !bo.IsObject()) { continue; }
+                BlockDef bd = new BlockDef(bo.Str("name", "CLIP_" + Convert.ToString(i)), Entity.ReadPoint(bo, "base"));
+                bd.Anonymous = bo.Bool("anon", false);
+                tmp.Blocks.Add(bd);
+                nextBlocks.Add(bd);
+            }
+            for (int i = 0; i < blkArr.Count() && i < nextBlocks.Count; i = i + 1) {
+                JsonValue bo = blkArr.At(i);
+                if (bo == null) { continue; }
+                JsonValue be = bo.Get("ents");
+                if (be == null || !be.IsArray()) { continue; }
+                for (int k = 0; k < be.Count(); k = k + 1) {
+                    JsonValue eo = be.At(k);
+                    if (eo == null || !eo.IsObject()) { continue; }
+                    Entity se = EntityIO.FromJson(eo, tmp);
+                    if (se != null) { nextBlocks[i].Ents.Add(se); }
+                }
+            }
+        }
+        JsonValue entArr = root.Get("entities");
+        if (entArr == null || !entArr.IsArray() || entArr.Count() == 0) { return false; }
+        List<Entity> nextEnts = new List<Entity>();
+        for (int i = 0; i < entArr.Count(); i = i + 1) {
+            JsonValue eo = entArr.At(i);
+            if (eo == null || !eo.IsObject()) { continue; }
+            Entity e = EntityIO.FromJson(eo, tmp);
+            if (e != null) { nextEnts.Add(e); }
+        }
+        if (nextEnts.Count == 0) { return false; }
+        clip = nextEnts;
+        clipBlocks = nextBlocks;
+        clipStyles = nextStyles;
+        JsonValue bPt = root.Get("base");
+        clipBase = (bPt != null && bPt.IsArray() && bPt.Count() >= 2) ? Entity.ReadPoint(root, "base") : new P2(0.0, 0.0);
+        LastClipboardJson = trimmed;
+        return true;
+    }
+
+    public int CopyBase(P2 basePt) {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count == 0) {
+            Say(I18n.T("Select objects first"));
+            return 0;
+        }
+        clip.Clear();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            clip.Add(sel[i].Clone());
+        }
+        clipBase = basePt != null ? basePt.Copy() : new P2(0.0, 0.0);
+        SnapshotClipDeps(clip);
+        ExportClipboardPayload();
+        Say(I18n.F("{0} object(s) copied to clipboard", Convert.ToString(clip.Count)));
+        Touch();
+        return clip.Count;
+    }
+
+    public int CopyClip() {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count == 0) {
+            Say(I18n.T("Select objects first"));
+            return 0;
+        }
+        clip.Clear();
+        BBox box = sel[0].Bounds();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            clip.Add(sel[i].Clone());
+            box.AddBox(sel[i].Bounds());
+        }
+        clipBase = new P2(box.MinX, box.MinY);
+        SnapshotClipDeps(clip);
+        ExportClipboardPayload();
+        Say(I18n.F("{0} object(s) copied to clipboard", Convert.ToString(clip.Count)));
+        Touch();
+        return clip.Count;
+    }
+
+    public int CutClip() {
+        int n = CopyClip();
+        if (n <= 0) { return 0; }
+        Doc.Checkpoint();
+        Doc.DeleteSelected();
+        Doc.Commit();
+        Say(I18n.F("{0} object(s) cut to clipboard", Convert.ToString(n)));
+        Touch();
+        return n;
+    }
+
+    void EnsureClipDepsInDoc() {
+        for (int i = 0; i < clipStyles.Count; i = i + 1) {
+            TextStyle ts = clipStyles[i];
+            if (Doc.FindTextStyle(ts.Name) == null) {
+                Doc.EnsureTextStyle(ts.Name, ts.Font, ts.Height, ts.WidthFactor, ts.Oblique);
+            }
+        }
+        List<BlockDef> added = new List<BlockDef>();
+        for (int i = 0; i < clipBlocks.Count; i = i + 1) {
+            BlockDef src = clipBlocks[i];
+            if (Doc.FindBlock(src.Name) == null) {
+                BlockDef bd = new BlockDef(src.Name, src.Base);
+                bd.Anonymous = src.Anonymous;
+                Doc.Blocks.Add(bd);
+                added.Add(bd);
+            }
+        }
+        for (int i = 0; i < clipBlocks.Count; i = i + 1) {
+            BlockDef src = clipBlocks[i];
+            BlockDef dst = Doc.FindBlock(src.Name);
+            if (dst == null || dst.Ents.Count > 0) { continue; }
+            for (int k = 0; k < src.Ents.Count; k = k + 1) {
+                Entity sub = src.Ents[k].Clone();
+                if (sub is InsertEnt && ((InsertEnt)sub).Def != null) {
+                    BlockDef rd = Doc.FindBlock(((InsertEnt)sub).Def.Name);
+                    if (rd != null) { ((InsertEnt)sub).Def = rd; }
+                }
+                dst.Ents.Add(sub);
+            }
+        }
+    }
+
+    public int PasteOrig() {
+        return PasteAt(clipBase.Copy());
+    }
+
+    public int PasteAt(P2 target) {
+        if (clip.Count == 0 && LastClipboardJson != "") {
+            ImportClipboardPayload(LastClipboardJson);
+        }
+        if (clip.Count == 0) {
+            Say(I18n.T("Clipboard is empty"));
+            return 0;
+        }
+        EnsureClipDepsInDoc();
+        Doc.ClearSelection();
+        Doc.Checkpoint();
+        if (pasteAsBlock) {
+            string bname = "*U" + Convert.ToString(Doc.NextId) + "_" + Convert.ToString(Doc.Blocks.Count + 1);
+            while (Doc.FindBlock(bname) != null) { bname = bname + "_"; }
+            BlockDef bd = new BlockDef(bname, clipBase.Copy());
+            bd.Anonymous = true;
+            for (int i = 0; i < clip.Count; i = i + 1) {
+                Entity c = clip[i].Clone();
+                if (Doc.FindLayer(c.Layer) == null) { c.Layer = Doc.CurrentLayer; }
+                if (c is InsertEnt && ((InsertEnt)c).Def != null) {
+                    BlockDef rd = Doc.FindBlock(((InsertEnt)c).Def.Name);
+                    if (rd != null) { ((InsertEnt)c).Def = rd; }
+                }
+                bd.Ents.Add(c);
+            }
+            Doc.Blocks.Add(bd);
+            InsertEnt ins = new InsertEnt(bd, target, 1.0, 0.0, false);
+            Decorate(ins);
+            ins.Selected = true;
+            Doc.Add(ins);
+            Doc.Commit();
+            pasteAsBlock = false;
+            Say(I18n.F("{0} object(s) pasted", "1"));
+            Touch();
+            return 1;
+        }
+        Xform x = Xform.Translate(target.X - clipBase.X, target.Y - clipBase.Y);
+        for (int i = 0; i < clip.Count; i = i + 1) {
+            Entity c = clip[i].Clone();
+            c.Transform(x);
+            if (Doc.FindLayer(c.Layer) == null) { c.Layer = Doc.CurrentLayer; }
+            if (c is InsertEnt && ((InsertEnt)c).Def != null) {
+                BlockDef rd = Doc.FindBlock(((InsertEnt)c).Def.Name);
+                if (rd != null) { ((InsertEnt)c).Def = rd; }
+            }
+            c.Selected = true;
+            Doc.Add(c);
+        }
+        Doc.Commit();
+        Say(I18n.F("{0} object(s) pasted", Convert.ToString(clip.Count)));
+        Touch();
+        return clip.Count;
+    }
+
+    bool TryAreaFromSelection() {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count == 0) { return false; }
+        double totalArea = 0.0;
+        double totalPerim = 0.0;
+        int closedCount = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            if (e is CircleEnt) {
+                CircleEnt ce = (CircleEnt)e;
+                totalArea = totalArea + Math.PI * ce.R * ce.R;
+                totalPerim = totalPerim + 2.0 * Math.PI * ce.R;
+                closedCount = closedCount + 1;
+            } else if (e is PolyEnt && ((PolyEnt)e).Closed) {
+                PolyEnt pe = (PolyEnt)e;
+                totalArea = totalArea + pe.Area();
+                totalPerim = totalPerim + pe.Length();
+                closedCount = closedCount + 1;
+            } else if (e is HatchEnt) {
+                HatchEnt he = (HatchEnt)e;
+                double perim = 0.0;
+                for (int li = 0; li < he.Loops.Count; li = li + 1) {
+                    List<P2> lp = he.Loops[li];
+                    for (int pi = 0; pi < lp.Count; pi = pi + 1) {
+                        perim = perim + lp[pi].DistTo(lp[(pi + 1) % lp.Count]);
+                    }
+                }
+                totalArea = totalArea + he.Area();
+                totalPerim = totalPerim + perim;
+                closedCount = closedCount + 1;
+            } else if (e is EllipseEnt && ((EllipseEnt)e).IsFull()) {
+                EllipseEnt el = (EllipseEnt)e;
+                double a = el.MajorLen();
+                double b = el.MinorLen();
+                double h = (a - b) * (a - b) / Math.Max(1e-12, (a + b) * (a + b));
+                double perim = Math.PI * (a + b) * (1.0 + 3.0 * h / (10.0 + Math.Sqrt(Math.Max(0.0, 4.0 - 3.0 * h))));
+                totalArea = totalArea + el.Area();
+                totalPerim = totalPerim + perim;
+                closedCount = closedCount + 1;
+            } else {
+                List<P2> loop = HatchEnt.LoopOf(e);
+                if (loop != null && loop.Count >= 3) {
+                    double perim = 0.0;
+                    for (int pi = 0; pi < loop.Count; pi = pi + 1) {
+                        perim = perim + loop[pi].DistTo(loop[(pi + 1) % loop.Count]);
+                    }
+                    totalArea = totalArea + Geo.PolygonArea(loop);
+                    totalPerim = totalPerim + perim;
+                    closedCount = closedCount + 1;
+                }
+            }
+        }
+        if (closedCount == 0) { return false; }
+        Say(I18n.T("Area") + " = " + Geo.Fmt(totalArea) + "   " + I18n.T("Perimeter") + " = " + Geo.Fmt(totalPerim));
+        return true;
+    }
+
+    void ReportPolygonArea(List<P2> pts) {
+        double area = Geo.PolygonArea(pts);
+        double perim = 0.0;
+        for (int i = 0; i < pts.Count; i = i + 1) {
+            perim = perim + pts[i].DistTo(pts[(i + 1) % pts.Count]);
+        }
+        Say(I18n.T("Area") + " = " + Geo.Fmt(area) + "   " + I18n.T("Perimeter") + " = " + Geo.Fmt(perim));
+    }
+
+    public void ListSelection() {
+        List<Entity> sel = Doc.Selection();
+        if (sel.Count == 0) {
+            Say(I18n.T("Select objects first"));
+            return;
+        }
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            Entity e = sel[i];
+            List<string> props = new List<string>();
+            e.Describe(props);
+            string summary = I18n.T(EntityTypeTitle(e)) + " [" + e.Layer + "]";
+            for (int k = 0; k < props.Count; k = k + 1) {
+                int bar = props[k].IndexOf("|");
+                if (bar > 0) {
+                    string lbl = props[k].Substring(0, bar);
+                    string val = props[k].Substring(bar + 1);
+                    summary = summary + " · " + I18n.T(lbl) + ": " + val;
+                }
+            }
+            Say(summary);
+        }
+    }
+
+    static string CanonicalSelectKind(string k) {
+        if (k == "dim" || k == "dims" || k == "d") { return "dimension"; }
+        if (k == "rad" || k == "rdim" || k == "dimrad") { return "radialdim"; }
+        if (k == "ang" || k == "adim" || k == "dimang") { return "angulardim"; }
+        if (k == "ord" || k == "odim" || k == "dimord") { return "ordinatedim"; }
+        if (k == "arclen" || k == "arcdim" || k == "dimarc") { return "arclendim"; }
+        if (k == "pline" || k == "poly" || k == "pl" || k == "rect") { return "polyline"; }
+        if (k == "blk" || k == "block" || k == "ins") { return "insert"; }
+        if (k == "txt" || k == "dt") { return "text"; }
+        if (k == "mt") { return "mtext"; }
+        if (k == "circ" || k == "c") { return "circle"; }
+        if (k == "el") { return "ellipse"; }
+        if (k == "spl") { return "spline"; }
+        if (k == "pt" || k == "po") { return "point"; }
+        if (k == "xl") { return "xline"; }
+        if (k == "l") { return "line"; }
+        if (k == "a") { return "arc"; }
+        if (k == "h") { return "hatch"; }
+        return k;
+    }
+
+    public int QuickSelect(string kind, string layer, int colorFilter, bool addToSel) {
+        string k = kind == null ? "" : kind.Trim().ToLower();
+        if (k == "all" || k == "*") { k = ""; }
+        else if (k != "") { k = Editor.CanonicalSelectKind(k); }
+        string ly = layer == null ? "" : layer.Trim().ToLower();
+        if (ly == "all" || ly == "*") { ly = ""; }
+        if (!addToSel) { Doc.ClearSelection(); }
+        int cnt = 0;
+        for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+            Entity e = Doc.Entities[i];
+            if (!Doc.IsEditable(e)) { continue; }
+            if (k != "" && e.Kind().ToLower() != k) { continue; }
+            if (ly != "" && e.Layer.ToLower() != ly) { continue; }
+            if (colorFilter > 0 && Doc.ColorOf(e) != colorFilter) { continue; }
+            e.Selected = true;
+            cnt = cnt + 1;
+        }
+        Say(I18n.F("{0} object(s) selected", Convert.ToString(cnt)));
+        Touch();
+        return cnt;
+    }
+
+    bool QSelectCmd(string arg) {
+        string a = arg == null ? "" : arg.Trim();
+        if (a == "") {
+            RequestAction("qselect", "");
+            return true;
+        }
+        string kind = "";
+        string layer = "";
+        int color = 0;
+        bool add = false;
+        List<string> parts = SplitSpaces(a);
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            string p = parts[i];
+            string pl = p.ToLower();
+            if (pl == "+") { add = true; continue; }
+            int eq = p.IndexOf("=");
+            if (eq > 0) {
+                string key = p.Substring(0, eq).Trim().ToLower();
+                string val = p.Substring(eq + 1).Trim();
+                if (key == "type" || key == "kind" || key == "t") { kind = val; }
+                else if (key == "layer" || key == "la" || key == "l") { layer = val; }
+                else if (key == "color" || key == "c") {
+                    int aci = 0;
+                    if (int.TryParse(val, out aci) && aci >= 1 && aci <= 255) { color = Palette.FromAci(aci); }
+                }
+            } else if (kind == "") {
+                kind = p;
+            } else if (layer == "") {
+                layer = p;
+            }
+        }
+        QuickSelect(kind, layer, color, add);
+        return true;
+    }
+
+    static string EntityTypeTitle(Entity e) {
+        if (e is LineEnt) { return "Line"; }
+        if (e is PointEnt) { return "Point"; }
+        if (e is XlineEnt) { return ((XlineEnt)e).IsRay ? "Ray" : "Construction line"; }
+        if (e is PolyEnt) { return "Polyline"; }
+        if (e is CircleEnt) { return "Circle"; }
+        if (e is ArcEnt) { return "Arc"; }
+        if (e is EllipseEnt) { return "Ellipse"; }
+        if (e is SplineEnt) { return "Spline"; }
+        if (e is LeaderEnt) { return "Leader"; }
+        if (e is ToleranceEnt) { return "GD&T Tolerance"; }
+        if (e is TableEnt) { return "Table"; }
+        if (e is WipeoutEnt) { return "Wipeout"; }
+        if (e is ImageEnt) { return "Image"; }
+        if (e is TextEnt) { return "Text"; }
+        if (e is MTextEnt) { return "Multiline text"; }
+        if (e is AttDefEnt) { return "Attribute definition"; }
+        if (e is InsertEnt) { return "Block"; }
+        if (e is HatchEnt) { return "Hatch"; }
+        if (e is RadialDim) { return "Radius dimension"; }
+        if (e is AngularDim) { return "Angular dimension"; }
+        if (e is OrdinateDim) { return "Ordinate dimension"; }
+        if (e is DimEnt) { return "Dimension"; }
+        return "Object";
+    }
+
+    string AttribSummary(InsertEnt ins) {
+        ins.SyncAttribs();
+        if (ins.Attribs.Count == 0) { return I18n.T("No editable attributes on block"); }
+        string s = "";
+        for (int i = 0; i < ins.Attribs.Count; i = i + 1) {
+            if (i > 0) { s = s + ", "; }
+            s = s + ins.Attribs[i].Tag + "=" + ins.Attribs[i].Value;
+        }
+        return I18n.F("Attributes: {0}", s);
+    }
+
+    bool AtteditCmd(string arg) {
+        if (arg == "") {
+            List<Entity> sel = Doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is InsertEnt) {
+                    StartTool("attedit");
+                    pickId = sel[i].Id;
+                    sel[i].Selected = true;
+                    stage = 1;
+                    Say(AttribSummary((InsertEnt)sel[i]));
+                    UpdatePrompt();
+                    Touch();
+                    return true;
+                }
+            }
+            StartTool("attedit");
+            return true;
+        }
+        string tag = ""; string val = "";
+        int eq = arg.IndexOf("=");
+        if (eq > 0) {
+            tag = arg.Substring(0, eq).Trim();
+            val = arg.Substring(eq + 1).Trim();
+        } else {
+            int sp = arg.IndexOf(" ");
+            if (sp > 0) {
+                tag = arg.Substring(0, sp).Trim();
+                val = arg.Substring(sp + 1).Trim();
+            }
+        }
+        if (tag == "") { Say(I18n.T("Usage: ATTEDIT <tag> <value>")); return false; }
+        List<Entity> sel2 = Doc.Selection();
+        int updated = 0;
+        Doc.Checkpoint();
+        for (int i = 0; i < sel2.Count; i = i + 1) {
+            if (sel2[i] is InsertEnt) {
+                InsertEnt ins = (InsertEnt)sel2[i];
+                Doc.NoteModify(ins);
+                ins.SetAttrib(tag, val);
+                updated = updated + 1;
+            }
+        }
+        Doc.Commit();
+        if (updated == 0) { Say(I18n.T("Select a block insert")); return false; }
+        Say(I18n.F2("Attribute {0} = {1}", tag, val));
+        Touch();
+        return true;
+    }
+
+    bool BeditCmd(string arg) {
+        if (IsEditingBlock()) {
+            Say(I18n.F("Already editing block: {0}", EditingBlock));
+            return false;
+        }
+        string bname = arg.Trim();
+        if (bname == "") {
+            List<Entity> sel = Doc.Selection();
+            for (int i = 0; i < sel.Count; i = i + 1) {
+                if (sel[i] is InsertEnt && ((InsertEnt)sel[i]).Def != null) {
+                    bname = ((InsertEnt)sel[i]).Def.Name;
+                    break;
+                }
+            }
+        }
+        if (bname == "") { Say(I18n.T("Usage: BEDIT <name>")); return false; }
+        BlockDef def = Doc.FindBlock(bname);
+        if (def == null) { Say(I18n.F("Block not found: {0}", bname)); return false; }
+        if (def.IsXref) { Say(I18n.T("Cannot edit external reference block")); return false; }
+        Cancel();
+        List<Entity> editEnts = new List<Entity>();
+        for (int i = 0; i < def.Ents.Count; i = i + 1) {
+            editEnts.Add(def.Ents[i].Clone());
+        }
+        beditSavedEntities = Doc.SwapEntitiesForBlockEdit(editEnts);
+        EditingBlock = def.Name;
+        Say(I18n.F("Editing block: {0}", def.Name));
+        Touch();
+        return true;
+    }
+
+    bool BsaveCmd() {
+        if (!IsEditingBlock()) { Say(I18n.T("Not in block editor")); return false; }
+        BlockDef def = Doc.FindBlock(EditingBlock);
+        if (def == null) { return false; }
+        def.Ents.Clear();
+        for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+            def.Ents.Add(Doc.Entities[i].Clone());
+        }
+        def.Touch();
+        Doc.Dirty = true;
+        Say(I18n.F("Saved block: {0}", def.Name));
+        Touch();
+        return true;
+    }
+
+    bool BcloseCmd(string arg) {
+        if (!IsEditingBlock()) { Say(I18n.T("Not in block editor")); return false; }
+        string mode = arg.Trim().ToLower();
+        bool save = mode != "discard" && mode != "n" && mode != "no";
+        BlockDef def = Doc.FindBlock(EditingBlock);
+        if (save && def != null) { BsaveCmd(); }
+        Cancel();
+        if (beditSavedEntities != null) {
+            Doc.SwapEntitiesForBlockEdit(beditSavedEntities);
+            beditSavedEntities = null;
+        }
+        EditingBlock = "";
+        if (def != null) { Doc.RefreshInserts(def); }
+        Say(I18n.T("Closed block editor"));
+        Touch();
+        return true;
+    }
+
+    public List<Entity> ModelSpaceEntities() {
+        return InPaperSpace && pspaceSavedModelEntities != null ? pspaceSavedModelEntities : Doc.Entities;
+    }
+
+    public void SyncPaperSpaceToSheet() {
+        if (!InPaperSpace) { return; }
+        PlotSettings sh = Doc.CurrentSheet();
+        sh.PaperEntities.Clear();
+        for (int i = 0; i < Doc.Entities.Count; i = i + 1) {
+            sh.PaperEntities.Add(Doc.Entities[i].Clone());
+        }
+        Doc.Dirty = true;
+    }
+
+    public bool EnterPaperSpace() {
+        if (InPaperSpace) { Say("Already in Paper Space"); return true; }
+        if (IsEditingBlock()) { Say("Close block editor first"); return false; }
+        Cancel();
+        Mode3D = false;
+        PlotSettings sh = Doc.CurrentSheet();
+        List<Entity> paperEnts = new List<Entity>();
+        for (int i = 0; i < sh.PaperEntities.Count; i = i + 1) {
+            paperEnts.Add(sh.PaperEntities[i].Clone());
+        }
+        pspaceSavedModelEntities = Doc.SwapEntitiesForBlockEdit(paperEnts);
+        InPaperSpace = true;
+        Say("Paper Space active (" + sh.Name + ", " + sh.Paper + " " + Geo.Fmt(sh.PaperW()) + "x" + Geo.Fmt(sh.PaperH()) + " mm)");
+        Touch();
+        return true;
+    }
+
+    public bool ExitPaperSpace() {
+        if (!InPaperSpace) { Say("Already in Model Space"); return true; }
+        SyncPaperSpaceToSheet();
+        Cancel();
+        if (pspaceSavedModelEntities != null) {
+            Doc.SwapEntitiesForBlockEdit(pspaceSavedModelEntities);
+            pspaceSavedModelEntities = null;
+        }
+        InPaperSpace = false;
+        Say("Model Space active");
+        Touch();
+        return true;
+    }
+
+    bool VpTwistCmd(string arg) {
+        List<string> toks = SplitSpaces(arg);
+        PlotSettings sh = Doc.CurrentSheet();
+        if (sh.Viewports.Count == 0) { Say("No viewports on current sheet"); return false; }
+        int idx = 0;
+        double deg = 0.0;
+        if (toks.Count == 1) {
+            if (!double.TryParse(toks[0], out deg)) { Say("Usage: VPTWIST [vpIdx] <angleDeg>"); return false; }
+        } else if (toks.Count >= 2) {
+            if (!int.TryParse(toks[0], out idx) || !double.TryParse(toks[1], out deg)) { Say("Usage: VPTWIST [vpIdx] <angleDeg>"); return false; }
+            idx = idx - 1;
+        } else {
+            Say("Usage: VPTWIST [vpIdx] <angleDeg>"); return false;
+        }
+        if (idx < 0 || idx >= sh.Viewports.Count) { Say("Viewport index out of range"); return false; }
+        sh.Viewports[idx].TwistDeg = Geo.NormDeg(deg);
+        Doc.Dirty = true;
+        Say("Viewport " + Convert.ToString(idx + 1) + " twist = " + Geo.FmtPrec(sh.Viewports[idx].TwistDeg, 2) + "°");
+        Touch();
+        return true;
+    }
+
+    bool VpClipCmd(string arg) {
+        List<string> toks = SplitSpaces(arg);
+        PlotSettings sh = Doc.CurrentSheet();
+        if (sh.Viewports.Count == 0) { Say("No viewports on current sheet"); return false; }
+        int idx = 0;
+        if (toks.Count >= 2 && toks[0].ToLower() == "clear") {
+            if (int.TryParse(toks[1], out idx)) { idx = idx - 1; }
+            if (idx < 0 || idx >= sh.Viewports.Count) { return false; }
+            sh.Viewports[idx].ClipPoly.Clear();
+            Doc.Dirty = true;
+            Say("Viewport clip cleared");
+            Touch();
+            return true;
+        }
+        if (toks.Count >= 4 && toks[0].ToLower() == "circle") {
+            double cx = 0.0; double cy = 0.0; double r = 0.0;
+            if (!double.TryParse(toks[1], out cx) || !double.TryParse(toks[2], out cy) || !double.TryParse(toks[3], out r) || r <= 0.5) {
+                Say("Usage: VPCLIP circle <cx> <cy> <r> [vpIdx]"); return false;
+            }
+            if (toks.Count >= 5 && int.TryParse(toks[4], out idx)) { idx = idx - 1; }
+            if (idx < 0 || idx >= sh.Viewports.Count) { return false; }
+            sh.Viewports[idx].SetCircleClip(new P2(cx, cy), r, 32);
+            Doc.Dirty = true;
+            Say("Viewport " + Convert.ToString(idx + 1) + " circular clip applied");
+            Touch();
+            return true;
+        }
+        // 多边形裁剪：VPCLIP x1,y1 x2,y2 x3,y3 ...
+        List<P2> poly = new List<P2>();
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            P2 pt = ParsePoint(toks[i]);
+            if (pt != null) { poly.Add(pt); }
+        }
+        if (poly.Count < 3) { Say("Usage: VPCLIP circle <cx> <cy> <r> | VPCLIP x1,y1 x2,y2 x3,y3 ... | VPCLIP clear <idx>"); return false; }
+        sh.Viewports[0].ClipPoly = poly;
+        Doc.Dirty = true;
+        Say("Viewport 1 polygon clip applied (" + Convert.ToString(poly.Count) + " pts)");
+        Touch();
+        return true;
+    }
+}
