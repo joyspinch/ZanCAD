@@ -72,23 +72,23 @@ public class PlateTemplates {
         if (!PlateTemplates.ValidName(name) || !PlateTemplates.ValidFields(fields)) { return false; }
         int index = Find(name);
         if ((index >= 0) != replace || (index < 0 && Entries.Count >= PlateTemplates.Capacity)) { return false; }
-        JsonValue row = JsonValue.NewObject(); row.PutStr("name",name);
-        row.PutBool("favorite",index >= 0 && Entries[index].Bool("favorite",false));
+        JsonValue row = JsonValue.NewObject(); row["name"] = name;
+        row["favorite"] = index >= 0 && Entries[index].Bool("favorite",false);
         JsonValue copy = JsonValue.Parse(fields.ToJson());
         if (copy == null) { return false; }
-        row.Put("fields",copy);
+        row["fields"] = copy;
         if (index >= 0) {
             JsonValue old = Entries[index]; JsonValue prior = old.Get("fields");
-            if (prior.ToJson() != copy.ToJson()) { row.Put("previous",prior); }
-            else if (old.Has("previous")) { row.Put("previous",old.Get("previous")); }
+            if (prior.ToJson() != copy.ToJson()) { row["previous"] = prior; }
+            else if (old.Has("previous")) { row["previous"] = old.Get("previous"); }
         }
         return Write(index,row);
     }
     public bool Favorite(int index) {
         if (index < 0 || index >= Entries.Count) { return false; }
         JsonValue old = Entries[index]; JsonValue row = JsonValue.NewObject();
-        row.PutStr("name",old.Str("name","")); row.PutBool("favorite",!old.Bool("favorite",false)); row.Put("fields",old.Get("fields"));
-        if (old.Has("previous")) { row.Put("previous",old.Get("previous")); }
+        row["name"] = old.Str("name",""); row["favorite"] = !old.Bool("favorite",false); row["fields"] = old.Get("fields");
+        if (old.Has("previous")) { row["previous"] = old.Get("previous"); }
         return Write(index,row);
     }
     public bool Remove(int index) {

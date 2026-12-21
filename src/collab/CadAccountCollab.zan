@@ -121,56 +121,44 @@ public class CadCollabDocState {
 
     public string ToJson() {
         JsonValue root = JsonValue.NewObject();
-        root.PutStr("format", "ZanCAD");
-        root.PutInt("version", 1L);
-        root.PutStr("currentLayer", this.currentLayer);
-        root.PutInt("nextId", (long)this.nextId);
+        root["format"] = "ZanCAD";
+        root["version"] = 1L;
+        root["currentLayer"] = this.currentLayer;
+        root["nextId"] = (long)this.nextId;
         JsonValue la = JsonValue.NewArray();
         for (int i = 0; i < this.layers.Count; i = i + 1) {
             JsonValue lo = JsonValue.NewObject();
-            lo.PutStr("name", this.layers[i].name);
-            lo.PutInt("color", (long)this.layers[i].color);
+            lo["name"] = this.layers[i].name;
+            lo["color"] = (long)this.layers[i].color;
             la.Append(lo);
         }
-        root.Put("layers", la);
+        root["layers"] = la;
         JsonValue ea = JsonValue.NewArray();
         for (int i = 0; i < this.entities.Count; i = i + 1) {
             ea.Append(this.entities[i].Clone());
         }
-        root.Put("entities", ea);
+        root["entities"] = ea;
         return root.ToJson();
     }
 
     public bool LoadState(string text) {
         if (text == null || text == "") { return false; }
         JsonValue? root = null;
-        try {
-            root = JsonValue.Parse(text);
-        } catch (Exception) {
-            return false;
-        }
+        try { root = JsonValue.Parse(text); } catch (Exception) { return false; }
         if (root == null || !root.IsObject() || root.Str("format", "") != "ZanCAD") { return false; }
         List<CadCollabLayer> newLayers = new List<CadCollabLayer>();
-        JsonValue? la = root.Get("layers");
-        if (la != null && la.IsArray()) {
-            for (int i = 0; i < la.Count(); i = i + 1) {
-                JsonValue? lo = la.At(i);
-                if (lo == null || !lo.IsObject()) { continue; }
-                newLayers.Add(new CadCollabLayer(lo.Str("name", "0"), (int)lo.Long("color", -1L)));
-            }
+        foreach (JsonValue lo in root["layers"]) {
+            if (!lo.IsObject()) { continue; }
+            newLayers.Add(new CadCollabLayer(lo.Str("name", "0"), (int)lo.Long("color", -1L)));
         }
         if (newLayers.Count == 0) { newLayers.Add(new CadCollabLayer("0", -1)); }
         List<JsonValue> newEnts = new List<JsonValue>();
-        JsonValue? ea = root.Get("entities");
         int maxId = 0;
-        if (ea != null && ea.IsArray()) {
-            for (int i = 0; i < ea.Count(); i = i + 1) {
-                JsonValue? eo = ea.At(i);
-                if (eo == null || !eo.IsObject()) { continue; }
-                int eid = (int)eo.Long("id", 0L);
-                if (eid > maxId) { maxId = eid; }
-                newEnts.Add(eo.Clone());
-            }
+        foreach (JsonValue eo in root["entities"]) {
+            if (!eo.IsObject()) { continue; }
+            int eid = (int)eo.Long("id", 0L);
+            if (eid > maxId) { maxId = eid; }
+            newEnts.Add(eo.Clone());
         }
         this.layers = newLayers;
         this.entities = newEnts;
@@ -189,10 +177,7 @@ public static class CadCollabBridge {
     public const string OpSnapshot = "cad.snapshot";
 
     public static string EncodeEnsureLayer(string name, int color) {
-        JsonValue obj = JsonValue.NewObject();
-        obj.PutStr("name", name == null ? "" : name.Trim());
-        obj.PutInt("color", (long)color);
-        return obj.ToJson();
+        return Json.Obj("name", name == null ? "" : name.Trim(), "color", (long)color);
     }
 
     public static string EncodeAddLineEntity(int id, string layer, double x1, double y1, double x2, double y2) {
@@ -212,9 +197,7 @@ public static class CadCollabBridge {
     }
 
     public static string EncodeAddEntityJson(string entityJson) {
-        JsonValue obj = JsonValue.NewObject();
-        obj.PutStr("entityJson", entityJson == null ? "" : entityJson);
-        return obj.ToJson();
+        return Json.Obj("entityJson", entityJson == null ? "" : entityJson);
     }
 
     public static string EncodeDeleteEntity(int entityId) {
