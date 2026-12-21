@@ -1869,7 +1869,7 @@ public class DxfReader {
         ApplyWipeoutVariables(doc);
         DxfIO.LastSkipped = skipped;
         string kinds = "";
-        foreach (string key in skippedKinds.Keys) {
+        foreach (string key in skippedKinds) {
             if (kinds != "") { kinds = kinds + ", "; }
             kinds = kinds + key + "×" + Convert.ToString(skippedKinds[key]);
         }

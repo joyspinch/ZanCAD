@@ -1988,7 +1988,7 @@ public class Document {
 
     public List<DimBase> DimensionsFor(List<int> ids) {
         List<DimBase> dims = new List<DimBase>();
-        foreach (int id in assocDimIds.Keys) {
+        foreach (int id in assocDimIds) {
             Entity e = FindById(id);
             if (!(e is DimBase)) { continue; }
             DimBase d = (DimBase)e;
@@ -2000,7 +2000,7 @@ public class Document {
     public bool HasPlateReferences(List<int> ids) {
         if (ids.Count == 0) { return false; }
         if (DimensionsFor(ids).Count > 0) { return true; }
-        foreach (int hid in assocHatchIds.Keys) {
+        foreach (int hid in assocHatchIds) {
             Entity e = FindById(hid);
             if (!(e is HatchEnt)) { continue; }
             HatchEnt h = (HatchEnt)e;
@@ -2121,7 +2121,7 @@ public class Document {
     void Flush() {
         if (open != null) { UpdateAssociativeDims(open); }
         if (pending.Count == 0) { return; }
-        foreach (int id in pending.Keys) {
+        foreach (int id in pending) {
             Entity e = pending[id];
             if (byId.ContainsKey(id) && byId[id] == e) { index.Insert(e); }
         }
@@ -2531,7 +2531,7 @@ public class Document {
             }
         }
         if (changed.Count > 0) {
-            foreach (int dimId in assocDimIds.Keys) {
+            foreach (int dimId in assocDimIds) {
                 Entity de = FindById(dimId);
                 if (!(de is DimBase)) { continue; }
                 DimBase db = (DimBase)de;
@@ -2567,7 +2567,7 @@ public class Document {
             }
         }
         if (changed.Count == 0) { return; }
-        foreach (int hid in assocHatchIds.Keys) {
+        foreach (int hid in assocHatchIds) {
             Entity he = FindById(hid);
             if (!(he is HatchEnt)) { continue; }
             HatchEnt h = (HatchEnt)he;
@@ -2721,14 +2721,14 @@ public class Document {
         }
         bool fastInPlace = drop.Count == 0 && inserts.Count == 0 && t.OrderBefore == null;
         if (fastInPlace) {
-            foreach (int rid in replace.Keys) {
+            foreach (int rid in replace) {
                 if (!orderById.ContainsKey(rid)) { fastInPlace = false; break; }
                 int idx = orderById[rid];
                 if (idx < 0 || idx >= Entities.Count || Entities[idx].Id != rid) { fastInPlace = false; break; }
             }
         }
         if (fastInPlace) {
-            foreach (int rid in replace.Keys) {
+            foreach (int rid in replace) {
                 int idx = orderById[rid];
                 Entity oldE = Entities[idx];
                 Entity r = replace[rid].Clone();

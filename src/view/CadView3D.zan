@@ -269,7 +269,7 @@ public class CadView3D {
         }
         // 清理已删除或退回批处理的实体的独立 GPU 资源
         List<int> stale = new List<int>();
-        foreach (int id in solidMeshes.Keys) {
+        foreach (int id in solidMeshes) {
             if (!alive.ContainsKey(id)) { stale.Add(id); }
         }
         for (int i = 0; i < stale.Count; i = i + 1) {
@@ -321,7 +321,7 @@ public class CadView3D {
     }
 
     void InvalidateAllMeshes() {
-        foreach (int id in solidMeshes.Keys) {
+        foreach (int id in solidMeshes) {
             solidMeshes[id].Dispose();
         }
         solidMeshes.Clear();
