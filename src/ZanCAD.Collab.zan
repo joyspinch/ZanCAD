@@ -1,90 +1,476 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Zan.Account;
 using Zan.Collab;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Json;
 
-// ZanCAD 实时 WebSocket 多人协同绘图接线（基于 Zan.Collab.CollabLiveSession）：
-//   - 命令用法：ACCOUNT collab [roomId] | ACCOUNT collab push | ACCOUNT collab sync | ACCOUNT collab leave；
-//   - 通过 AccountReleaseConfig.Current().ResolveCollabServerUrl(...) 自动连接内置或私有化协同服务；
-//   - 复用 CadCollabBridge 将图纸快照/图层/图元操作经 WebSocket 广播与远端拉取应用到 ed.Doc。
+// ZanCAD 生产级全双工 WebSocket/WSS 多人实时协同绘图（基于 Zan.Collab.CollabLiveSession 后台工作线程）：
+//   - 顶部工具栏「协同」按钮或 ACCOUNT collab 命令打开图形化实时协同面板；
+//   - 全程零 UI 线程网络 IO：建连、15s 心跳、断线指数退避自动重连与离线队列重放均在后台线程完成，通过 app.Post 唤醒主线程；
+//   - 支持本地 2D/3D 图元修改自动节流广播、选中图元定向推送、协作者在线花名册与选区状态同步。
 partial class ZanCAD {
     CollabLiveSession? liveCollab;
+    string cadCollabRoomDraft = "cad-room-1";
+    string cadCollabServerOverride = "";
+    bool cadCollabAutoBroadcast = true;
+    bool cadApplyingRemoteCollab = false;
+    int cadLastSyncedSceneVer = -1;
+    int cadLastSyncedSelectionVer = -1;
+    long cadLastAutoPushMs = 0L;
+    string cadLastBadgeText = "";
+    List<string> cadCollabLogs;
 
-    async void JoinCadLiveCollabAsync(string roomId) {
-        string dataDir = ZanCAD.Home() + "/.zancad";
+    Modal? cadCollabModal;
+    Label? cadCollabStatusLbl;
+    Label? cadCollabMembersLbl;
+    TextArea? cadCollabLogArea;
+    Button? cadCollabJoinBtn;
+    Button? cadCollabLeaveBtn;
+    Button? cadCollabPushAllBtn;
+    Button? cadCollabPushSelBtn;
+
+    void EnsureCadCollabState() {
+        if (this.cadCollabLogs == null) {
+            this.cadCollabLogs = new List<string>();
+        }
+    }
+
+    void AppendCadCollabLog(string line) {
+        if (line == null || line == "") { return; }
+        this.EnsureCadCollabState();
+        if (this.cadCollabLogs.Count >= 64) {
+            this.cadCollabLogs.RemoveAt(0);
+        }
+        this.cadCollabLogs.Add(line);
+        if (this.cadCollabLogArea != null && this.cadCollabModal != null && this.cadCollabModal.IsOpen()) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < this.cadCollabLogs.Count; i = i + 1) {
+                if (i > 0) { sb.Append("\n"); }
+                sb.Append(this.cadCollabLogs[i]);
+            }
+            this.cadCollabLogArea.SetText(sb.ToString());
+        }
+    }
+
+    string ResolveCadCollabWsUrl() {
         AccountReleaseConfig rel = AccountReleaseConfig.Current();
-        string wsUrl = rel.ResolveCollabServerUrl("ws://127.0.0.1:9641/ws");
+        if (rel != null && rel.IsCollabServerLocked()) {
+            return rel.ResolveCollabServerUrl("ws://127.0.0.1:9641/ws");
+        }
+        if (this.cadCollabServerOverride != null && this.cadCollabServerOverride.Trim() != "") {
+            return this.cadCollabServerOverride.Trim();
+        }
+        return rel != null ? rel.ResolveCollabServerUrl("ws://127.0.0.1:9641/ws") : "ws://127.0.0.1:9641/ws";
+    }
+
+    void RefreshCadCollabUiWidgets() {
+        string badge = this.liveCollab != null ? this.liveCollab.BadgeText("协同") : "协同";
+        if (badge != this.cadLastBadgeText) {
+            this.cadLastBadgeText = badge;
+            Control btn = Ctl("CollabButton");
+            if (btn != null) {
+                SetText("CollabButton", badge);
+            }
+        }
+        if (this.cadCollabModal == null || !this.cadCollabModal.IsOpen()) {
+            return;
+        }
+        bool active = this.liveCollab != null && this.liveCollab.IsActiveOrReconnecting();
+        bool live = this.liveCollab != null && this.liveCollab.IsLive();
+        if (this.cadCollabStatusLbl != null) {
+            string st = this.liveCollab != null
+                ? this.liveCollab.StatusSummary()
+                : "未连接（本地 2D/3D 绘图、三视图重建与导出 100% 离线可用）";
+            this.cadCollabStatusLbl.Text.Set(st);
+        }
+        if (this.cadCollabMembersLbl != null) {
+            string mem = this.liveCollab != null ? this.liveCollab.FormatMembersLine() : "在线成员：暂无";
+            this.cadCollabMembersLbl.Text.Set(mem);
+        }
+        if (this.cadCollabJoinBtn != null) {
+            this.cadCollabJoinBtn.Text.Set(active ? "切换/重连房间" : "连接并入房");
+        }
+        if (this.cadCollabLeaveBtn != null) {
+            this.cadCollabLeaveBtn.Disabled.Set(!active);
+        }
+        if (this.cadCollabPushAllBtn != null) {
+            this.cadCollabPushAllBtn.Disabled.Set(!active);
+        }
+        if (this.cadCollabPushSelBtn != null) {
+            this.cadCollabPushSelBtn.Disabled.Set(!live);
+        }
+    }
+
+    void StartCadLiveCollabSession(string roomId) {
+        this.EnsureCadCollabState();
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        string wsUrl = this.ResolveCadCollabWsUrl();
         string jwt = CadAccountManager.ResolveCollabJwt(dataDir);
-        string rid = (roomId == null || roomId.Trim() == "") ? "cad-room-1" : roomId.Trim();
+        string rid = (roomId == null || roomId.Trim() == "") ? this.cadCollabRoomDraft : roomId.Trim();
+        if (rid == "") { rid = "cad-room-1"; }
+        this.cadCollabRoomDraft = rid;
 
         if (this.liveCollab != null) {
-            await this.liveCollab.DisconnectAsync();
+            this.liveCollab.StopBackground();
+            this.liveCollab.Dispose();
             this.liveCollab = null;
         }
+
+        App app = ui != null ? ui.GetApp() : null;
         CollabLiveSession sess = new CollabLiveSession(CadCollabBridge.ProductId, rid);
-        bool ok = await sess.ConnectAndJoinAsync(wsUrl, jwt, 0L);
         this.liveCollab = sess;
-        if (!ok) {
-            ed.Say("ZanCAD 协同连接失败：" + sess.lastError);
-            ed.Touch();
+        if (this.doc != null) {
+            this.cadLastSyncedSceneVer = this.doc.SceneVersion;
+            this.cadLastSyncedSelectionVer = -1;
+        }
+
+        bool started = sess.StartBackground(wsUrl, jwt, 0L, () => {
+            if (app != null) {
+                app.Post(this.DrainCadLiveCollabOnUi);
+            }
+        });
+
+        if (!started) {
+            string errMsg = "ZanCAD 协同启动失败：" + sess.lastError;
+            this.AppendCadCollabLog(errMsg);
+            if (this.ed != null) {
+                this.ed.Say(errMsg);
+                this.ed.Touch();
+            }
+            if (app != null) { Message.Warning(app, errMsg); }
+            this.RefreshCadCollabUiWidgets();
             return;
         }
 
+        string startMsg = "正在后台连接协同房间「" + rid + "」(" + wsUrl + ")...";
+        this.AppendCadCollabLog(startMsg);
+        if (this.ed != null) {
+            this.ed.Say(startMsg);
+            this.ed.Touch();
+        }
+        this.RefreshCadCollabUiWidgets();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void DrainCadLiveCollabOnUi() {
+        if (this.liveCollab == null) { return; }
+        List<CollabEnvelope> frames = this.liveCollab.DrainInbound();
         int applied = 0;
-        if (sess.pendingCatchupOps != null && ed.Doc != null) {
-            for (int i = 0; i < sess.pendingCatchupOps.Count; i = i + 1) {
-                if (CadCollabBridge.ApplyRemoteOpToDocument(ed.Doc, sess.pendingCatchupOps[i])) {
-                    applied = applied + 1;
+        bool joinedNotice = false;
+
+        this.cadApplyingRemoteCollab = true;
+        try {
+            for (int i = 0; i < frames.Count; i = i + 1) {
+                CollabEnvelope env = frames[i];
+                if (env == null) { continue; }
+                if (env.type == "sync") {
+                    joinedNotice = true;
+                    if (env.ops != null && this.ed != null && this.ed.Doc != null) {
+                        for (int k = 0; k < env.ops.Count; k = k + 1) {
+                            if (CadCollabBridge.ApplyRemoteOpToDocument(this.ed.Doc, env.ops[k])) {
+                                applied = applied + 1;
+                            }
+                        }
+                    }
+                    this.AppendCadCollabLog("已入房「" + this.liveCollab.roomId + "」· 在线 "
+                        + Convert.ToString(this.liveCollab.memberCount) + " 人 · r"
+                        + Convert.ToString(this.liveCollab.revision)
+                        + (applied > 0 ? (" · 追平 " + Convert.ToString(applied) + " 条图元变更") : ""));
+                } else if (env.type == "op" && env.op != null) {
+                    if (this.ed != null && this.ed.Doc != null) {
+                        if (CadCollabBridge.ApplyRemoteOpToDocument(this.ed.Doc, env.op)) {
+                            applied = applied + 1;
+                            string actor = (env.op.authorName != null && env.op.authorName != "")
+                                ? env.op.authorName : env.op.authorId;
+                            this.AppendCadCollabLog("收到 " + (actor != "" ? actor : "协作者")
+                                + " 的图纸变更 (" + env.op.opType + " · r" + Convert.ToString(env.revision) + ")");
+                        }
+                    }
+                } else if (env.type == "presence") {
+                    this.AppendCadCollabLog(this.liveCollab.FormatMembersLine());
+                } else if (env.type == "error") {
+                    string em = (env.errorMessage != null && env.errorMessage != "") ? env.errorMessage : env.errorCode;
+                    this.AppendCadCollabLog("协同服务提示：" + em);
+                    if (this.ed != null) { this.ed.Say("协同提示：" + em); }
+                }
+            }
+            if (applied > 0 && this.ed != null && this.ed.Doc != null) {
+                this.cadLastSyncedSceneVer = this.ed.Doc.SceneVersion;
+                this.ed.View3DRev = this.ed.View3DRev + 1;
+                this.ed.Touch();
+                if (this.view != null) { this.view.Invalidate(); }
+            } else if (joinedNotice && this.ed != null) {
+                this.ed.Say(this.liveCollab.StatusSummary());
+                this.ed.Touch();
+            }
+        } finally {
+            this.cadApplyingRemoteCollab = false;
+        }
+
+        this.RefreshCadCollabUiWidgets();
+        App app = ui != null ? ui.GetApp() : null;
+        if (app != null) {
+            if (joinedNotice) {
+                Message.Success(app, "已连接协同房间 " + this.liveCollab.roomId);
+            }
+            app.RequestRedraw();
+        }
+    }
+
+    void OnCadFrameSyncCollab() {
+        this.RefreshCadCollabUiWidgets();
+        if (this.liveCollab == null || !this.liveCollab.IsActiveOrReconnecting() || this.doc == null || this.ed == null) {
+            return;
+        }
+        if (this.doc.SelectionVersion != this.cadLastSyncedSelectionVer) {
+            this.cadLastSyncedSelectionVer = this.doc.SelectionVersion;
+            List<Entity> sel = this.doc.Selection();
+            JsonValue curObj = JsonValue.NewObject();
+            curObj.PutStr("space", this.ed.Mode3D ? "3D" : (this.ed.InPaperSpace ? "PAPER" : "MODEL"));
+            curObj.PutStr("layer", this.doc.CurrentLayer);
+            JsonValue selObj = JsonValue.NewObject();
+            selObj.PutInt("count", (long)sel.Count);
+            if (sel.Count > 0 && sel[0] != null) {
+                selObj.PutInt("firstId", (long)sel[0].Id);
+                selObj.PutStr("firstKind", sel[0].Kind());
+            }
+            this.liveCollab.UpdateLocalPresence(curObj.ToJson(), selObj.ToJson());
+        }
+
+        if (!this.cadApplyingRemoteCollab && this.cadCollabAutoBroadcast
+            && this.doc.SceneVersion != this.cadLastSyncedSceneVer) {
+            this.cadLastSyncedSceneVer = this.doc.SceneVersion;
+            long nowMs = Environment.TickCount64;
+            if (this.doc.Entities.Count <= 2500 && (nowMs - this.cadLastAutoPushMs) >= 300L) {
+                this.cadLastAutoPushMs = nowMs;
+                string payload = CadCollabBridge.EncodeDocumentSnapshot(this.doc);
+                long seq = this.liveCollab.EnqueueOp(CadCollabBridge.OpSnapshot, payload);
+                if (seq > 0L) {
+                    this.AppendCadCollabLog("已自动同步本地图纸修改 (seq=" + Convert.ToString(seq)
+                        + " · 图元 " + Convert.ToString(this.doc.Entities.Count) + ")");
+                    this.RefreshCadCollabUiWidgets();
                 }
             }
         }
-        ed.Say("ZanCAD 实时协同已连接：房间 " + sess.roomId + " · 在线 " + Convert.ToString(sess.memberCount)
-            + " 人 · r" + Convert.ToString(sess.revision)
-            + (applied > 0 ? (" · 已追平 " + Convert.ToString(applied) + " 条图元变更") : ""));
-        ed.Touch();
     }
 
-    async void PushCadLiveCollabSnapshotAsync() {
-        if (this.liveCollab == null || !this.liveCollab.IsLive()) {
-            ed.Say("尚未连接协同房间，请先执行 ACCOUNT collab [房间号]");
+    void PushCadLiveCollabSnapshot() {
+        if (this.liveCollab == null || !this.liveCollab.IsActiveOrReconnecting()) {
+            string warn = "尚未连接协同房间，请先点击「连接并入房」";
+            if (this.ed != null) { this.ed.Say(warn); this.ed.Touch(); }
+            if (this.ui != null && this.ui.GetApp() != null) { Message.Warning(this.ui.GetApp(), warn); }
             return;
         }
-        if (ed.Doc == null) { return; }
-        string payload = CadCollabBridge.EncodeDocumentSnapshot(ed.Doc);
-        long seq = await this.liveCollab.SendOpAsync(CadCollabBridge.OpSnapshot, payload);
+        if (this.ed == null || this.ed.Doc == null) { return; }
+        this.cadLastSyncedSceneVer = this.ed.Doc.SceneVersion;
+        this.cadLastAutoPushMs = Environment.TickCount64;
+        string payload = CadCollabBridge.EncodeDocumentSnapshot(this.ed.Doc);
+        long seq = this.liveCollab.EnqueueOp(CadCollabBridge.OpSnapshot, payload);
         if (seq > 0L) {
-            ed.Say("已向房间 " + this.liveCollab.roomId + " 广播当前图纸快照（seq=" + Convert.ToString(seq) + "）");
+            string msg = "已向房间「" + this.liveCollab.roomId + "」广播整图快照（seq="
+                + Convert.ToString(seq) + " · 共 " + Convert.ToString(this.ed.Doc.Entities.Count) + " 个图元）";
+            this.AppendCadCollabLog(msg);
+            this.ed.Say(msg);
+            this.ed.Touch();
+            if (this.ui != null && this.ui.GetApp() != null) { Message.Success(this.ui.GetApp(), "已广播整图快照"); }
         }
-        await this.PollCadLiveCollabAsync();
+        this.RefreshCadCollabUiWidgets();
     }
 
-    async void PollCadLiveCollabAsync() {
-        if (this.liveCollab == null || !this.liveCollab.IsLive()) {
-            ed.Say("尚未连接协同房间");
+    void PushCadSelectedEntitiesCollab() {
+        if (this.liveCollab == null || !this.liveCollab.IsActiveOrReconnecting() || this.doc == null) {
             return;
         }
-        List<CollabEnvelope> frames = await this.liveCollab.PollAsync(25, 16);
-        int applied = 0;
-        for (int i = 0; i < frames.Count; i = i + 1) {
-            CollabEnvelope f = frames[i];
-            if (f != null && f.type == "op" && f.op != null && ed.Doc != null) {
-                if (CadCollabBridge.ApplyRemoteOpToDocument(ed.Doc, f.op)) {
-                    applied = applied + 1;
-                }
+        List<Entity> sel = this.doc.Selection();
+        if (sel.Count == 0) {
+            if (this.ui != null && this.ui.GetApp() != null) {
+                Message.Info(this.ui.GetApp(), "请先在画布中选中要推送的 2D/3D 图元");
             }
+            return;
         }
-        ed.Say("ZanCAD 协同同步完成：房间 " + this.liveCollab.roomId
-            + " · r" + Convert.ToString(this.liveCollab.revision)
-            + " · 应用 " + Convert.ToString(applied) + " 条远端变更");
-        ed.Touch();
+        CadLayer curLay = this.doc.FindLayer(this.doc.CurrentLayer);
+        if (curLay != null) {
+            this.liveCollab.EnqueueOp(CadCollabBridge.OpEnsureLayer,
+                CadCollabBridge.EncodeEnsureLayer(curLay.Name, curLay.Color));
+        }
+        int sent = 0;
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i] == null) { continue; }
+            long seq = this.liveCollab.EnqueueOp(CadCollabBridge.OpAddEntity, CadCollabBridge.EncodeAddEntity(sel[i]));
+            if (seq > 0L) { sent = sent + 1; }
+        }
+        string msg = "已增量推送 " + Convert.ToString(sent) + " 个选中图元至房间「" + this.liveCollab.roomId + "」";
+        this.AppendCadCollabLog(msg);
+        if (this.ed != null) { this.ed.Say(msg); this.ed.Touch(); }
+        if (this.ui != null && this.ui.GetApp() != null) { Message.Success(this.ui.GetApp(), msg); }
+        this.RefreshCadCollabUiWidgets();
     }
 
-    async void LeaveCadLiveCollabAsync() {
+    void LeaveCadLiveCollab() {
         if (this.liveCollab != null) {
-            await this.liveCollab.DisconnectAsync();
+            string oldRoom = this.liveCollab.roomId;
+            this.liveCollab.StopBackground();
+            this.liveCollab.Dispose();
+            this.liveCollab = null;
+            this.AppendCadCollabLog("已断开房间「" + oldRoom + "」（本地图纸继续离线可用）");
+        }
+        if (this.ed != null) {
+            this.ed.Say("已断开 ZanCAD 实时协同（本地图纸继续离线可用）");
+            this.ed.Touch();
+        }
+        this.RefreshCadCollabUiWidgets();
+        if (this.ui != null && this.ui.GetApp() != null) {
+            Message.Info(this.ui.GetApp(), "已断开实时协同");
+            this.ui.GetApp().RequestRedraw();
+        }
+    }
+
+    void ShutdownCadLiveCollab() {
+        if (this.liveCollab != null) {
+            this.liveCollab.StopBackground();
+            this.liveCollab.Dispose();
             this.liveCollab = null;
         }
-        ed.Say("已断开 ZanCAD 实时协同（本地图纸继续离线可用）");
-        ed.Touch();
+    }
+
+    void OpenCadCollabDialog() {
+        if (this.ui == null) { return; }
+        App app = this.ui.GetApp();
+        if (app == null) { return; }
+        this.EnsureCadCollabState();
+
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string appTitle = rel != null ? rel.ResolveAppTitle("ZanCAD") : "ZanCAD";
+        bool srvLocked = rel != null && rel.IsCollabServerLocked();
+        string curWs = this.ResolveCadCollabWsUrl();
+
+        Flex body = Flex.Column();
+        body.ClassName = "column gap-small";
+
+        FormGroup form = new FormGroup();
+        form.LabelPlacement("left");
+        form.LabelWidth(92);
+
+        Input srvIn = new Input("ws://127.0.0.1:9641/ws 或 wss://...");
+        srvIn.SetText(curWs);
+        if (srvLocked) {
+            Label lockedSrv = new Label(curWs + "（企业发布包已锁定协同网关）");
+            lockedSrv.ClassName = "text-secondary";
+            form.Add("协同服务器", lockedSrv);
+        } else {
+            form.Add("协同服务器", srvIn);
+        }
+
+        string defRoom = this.liveCollab != null ? this.liveCollab.roomId : this.cadCollabRoomDraft;
+        if (defRoom == "" && this.doc != null && this.doc.FilePath != "") {
+            defRoom = "cad-" + ZanCAD.FileName(this.doc.FilePath);
+        }
+        if (defRoom == "") { defRoom = "cad-room-1"; }
+        Input roomIn = new Input("输入图纸协同房间号，例如 cad-gearbox-v1");
+        roomIn.SetText(defRoom);
+        form.Add("协同房间号", roomIn);
+        body.Add(form);
+
+        Checkbox autoCb = new Checkbox("自动实时广播本地 2D/3D 图纸修改（离线断网期间自动暂存队列，重连幂等重放）");
+        autoCb.SetChecked(this.cadCollabAutoBroadcast);
+        autoCb.Change.Add(() => {
+            this.cadCollabAutoBroadcast = autoCb.IsChecked();
+        });
+        body.Add(autoCb);
+
+        Label stLbl = new Label("");
+        stLbl.SetWrap(true);
+        body.Add(stLbl);
+
+        Label memLbl = new Label("");
+        memLbl.ClassName = "text-secondary";
+        memLbl.SetWrap(true);
+        body.Add(memLbl);
+
+        TextArea logArea = new TextArea();
+        logArea.ReadOnly(true);
+        logArea.InlineStyle("width:100%;height:140px");
+        if (this.cadCollabLogs.Count == 0) {
+            logArea.SetText("协同动态与成员入房/图元同步日志将实时显示在此处。");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < this.cadCollabLogs.Count; i = i + 1) {
+                if (i > 0) { sb.Append("\n"); }
+                sb.Append(this.cadCollabLogs[i]);
+            }
+            logArea.SetText(sb.ToString());
+        }
+        body.Add(logArea);
+
+        Modal modal = new Modal(appTitle + " · 多人实时协同绘图 (WebSocket / WSS)");
+        modal.Width(600);
+        Flex wrap = Flex.Column();
+        wrap.ClassName = "column flex-1";
+        wrap.InlineStyle("padding:4px 0 14px 0;min-height:0");
+        wrap.Add(body);
+        modal.Content(wrap);
+
+        Button joinBtn = new Button("连接并入房");
+        joinBtn.ClassName = "primary small";
+        Button pushAllBtn = new Button("广播整图快照");
+        pushAllBtn.ClassName = "secondary small";
+        Button pushSelBtn = new Button("推送选中图元");
+        pushSelBtn.ClassName = "secondary small";
+        Button leaveBtn = new Button("断开连接");
+        leaveBtn.ClassName = "secondary small";
+        Button closeBtn = new Button("关闭");
+        closeBtn.ClassName = "secondary small";
+
+        this.cadCollabModal = modal;
+        this.cadCollabStatusLbl = stLbl;
+        this.cadCollabMembersLbl = memLbl;
+        this.cadCollabLogArea = logArea;
+        this.cadCollabJoinBtn = joinBtn;
+        this.cadCollabLeaveBtn = leaveBtn;
+        this.cadCollabPushAllBtn = pushAllBtn;
+        this.cadCollabPushSelBtn = pushSelBtn;
+
+        Action doJoin = () => {
+            if (!srvLocked) {
+                this.cadCollabServerOverride = srvIn.GetText().Trim();
+            }
+            string targetRoom = roomIn.GetText().Trim();
+            if (targetRoom == "") { targetRoom = "cad-room-1"; roomIn.SetText(targetRoom); }
+            this.StartCadLiveCollabSession(targetRoom);
+        };
+
+        joinBtn.Click.Add(doJoin);
+        roomIn.Submit.Add(doJoin);
+        pushAllBtn.Click.Add(() => { this.PushCadLiveCollabSnapshot(); });
+        pushSelBtn.Click.Add(() => { this.PushCadSelectedEntitiesCollab(); });
+        leaveBtn.Click.Add(() => { this.LeaveCadLiveCollab(); });
+        closeBtn.Click.Add(() => { modal.Hide(); });
+
+        modal.Close.Add(() => {
+            this.cadCollabModal = null;
+            this.cadCollabStatusLbl = null;
+            this.cadCollabMembersLbl = null;
+            this.cadCollabLogArea = null;
+            this.cadCollabJoinBtn = null;
+            this.cadCollabLeaveBtn = null;
+            this.cadCollabPushAllBtn = null;
+            this.cadCollabPushSelBtn = null;
+            app.Post(() => {
+                joinBtn.Click.Clear();
+                pushAllBtn.Click.Clear();
+                pushSelBtn.Click.Clear();
+                leaveBtn.Click.Clear();
+                closeBtn.Click.Clear();
+                modal.Close.Clear();
+            });
+            this.FocusCanvas();
+        });
+
+        this.RefreshCadCollabUiWidgets();
+        modal.Actions(new List<Control> { leaveBtn, pushSelBtn, pushAllBtn, closeBtn, joinBtn });
+        modal.Show(app);
     }
 }

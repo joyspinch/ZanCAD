@@ -128,6 +128,7 @@ partial class ZanCAD : Form {
         binder.Handle("OnRedo", this.OnRedo);
         binder.Handle("OnZoomExtents", this.OnZoomExtents);
         binder.Handle("OnToggleSkin", this.OnToggleSkin);
+        binder.Handle("OnCollab", this.OnCollabClick);
         binder.Handle("OnAccount", this.OpenAccountDialog);
         binder.Handle("OnAbout", this.OnAbout);
         binder.Handle("OnBeditSave", this.OnBeditSave);
@@ -2418,6 +2419,7 @@ partial class ZanCAD : Form {
         if (di < 0) {
             allowClose = true;
             recoveryClosed = true;
+            this.ShutdownCadLiveCollab();
             if (recovery != null) { recovery.Finish(); }
             LaunchUpdateHelper();
             ui.GetApp().RequestClose();
@@ -2433,6 +2435,7 @@ partial class ZanCAD : Form {
     bool OnCloseGuard() {
         if (allowClose || FirstDirtySlot() < 0) {
             recoveryClosed = true;
+            this.ShutdownCadLiveCollab();
             if (recovery != null) { recovery.Finish(); }
             if (view != null) { view.Dispose(); }
             LaunchUpdateHelper();
@@ -2489,18 +2492,25 @@ partial class ZanCAD : Form {
     }
 
     void ShowAbout() {
-        string msg = AppInfo.Name + " " + AppInfo.Version + " · " + AppInfo.Platform() + "\n"
-            + AppInfo.Copyright + "\n"
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string appTitle = rel != null ? rel.ResolveAppTitle(AppInfo.Name) : AppInfo.Name;
+        string vendor = rel != null ? rel.ResolveVendorName(AppInfo.Copyright) : AppInfo.Copyright;
+        string msg = appTitle + " " + AppInfo.Version + " · " + AppInfo.Platform() + "\n"
+            + vendor + "\n"
             + I18n.F("Settings and recovery files: {0}", ZanCAD.Home() + "/.zancad") + "\n"
             + I18n.F("Crash reports: {0}", AppInfo.CrashLogDir(ZanCAD.Home()));
         List<string> labels = new List<string>();
         List<Action> acts = new List<Action>();
         labels.Add(I18n.T("OK"));
         acts.Add(() => { });
+        labels.Add("实时协同...");
+        acts.Add(() => { OnCollabClick(); });
         labels.Add(I18n.T("Account..."));
         acts.Add(() => { OpenAccountDialog(); });
-        labels.Add(I18n.T("Check for updates"));
-        acts.Add(() => { UpdateCommand("check"); });
+        labels.Add("检查更新...");
+        acts.Add(() => { OpenCadUpdateDialog(); });
+        labels.Add("协议与诊断...");
+        acts.Add(() => { OpenCadLegalDialog(); });
         ShowDialogEx(I18n.T("About ZanCAD"), msg, labels, acts, 0);
     }
 
@@ -6643,6 +6653,7 @@ partial class ZanCAD : Form {
             SetText("CoordLabel", coords);
         }
         SyncDocTabs();
+        this.OnCadFrameSyncCollab();
         if (app != null && cmdStripWidth != app.CssViewportWidth()) {
             cmdStripWidth = app.CssViewportWidth();
             bool compact = cmdStripWidth < 1080;

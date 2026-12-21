@@ -3,10 +3,10 @@ using Zan.Account;
 using Zan.Account.UI;
 using Zan.Gui;
 
-// ZanCAD 统一账户主窗体接入（partial class ZanCAD）：
-//   - 通过顶部 Account 按钮、ACCOUNT 命令或“关于”对话框打开统一 Zan.Account.UI 登录弹窗；
-//   - 共享 ~/.zan/account/session.json 加密套件单点登录并同步 zan_cad / zan_suite 权益；
-//   - 提供 RequireCommercialFeature(...) 商业功能门禁（基础 2D/3D 绘图与三视图重建离线免登录可用）。
+// ZanCAD 统一账户、商业更新与合规诊断接入（partial class ZanCAD）：
+//   - 通过顶部「协同」「账户」按钮、ACCOUNT 命令或“关于”对话框打开统一商业套件弹窗；
+//   - 共享 ~/.zan/account/session.json 加密套件单点登录、支持在线兑换激活码并同步 zan_cad / zan_suite 权益；
+//   - 提供 RequireCommercialFeature(...) 商业功能门禁（基础 2D/3D 绘图与三视图重建 100% 离线免登录可用）。
 partial class ZanCAD {
     void OpenAccountDialog() {
         if (ui == null) { return; }
@@ -23,6 +23,29 @@ partial class ZanCAD {
                 : ("已退出 " + rel.ResolveBrandName("Zan 套件") + " 账户");
             ed.Say(msg);
             ed.Touch();
+        });
+    }
+
+    void OpenCadUpdateDialog() {
+        if (ui == null) { return; }
+        App app = ui.GetApp();
+        if (app == null) { return; }
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        string fallback = (settings != null && settings.UpdateBase != "") ? settings.UpdateBase : AppInfo.UpdateBase;
+        AccountUpdateDialog.Show(app, "ZanCAD", AppInfo.Version, CadAccountManager.ProductId, dataDir, fallback);
+    }
+
+    void OpenCadLegalDialog() {
+        if (ui == null) { return; }
+        App app = ui.GetApp();
+        if (app == null) { return; }
+        string dataDir = ZanCAD.Home() + "/.zancad";
+        AccountLegalDialog.Show(app, "ZanCAD", AppInfo.Version, CadAccountManager.ProductId, dataDir);
+    }
+
+    void OnCollabClick() {
+        this.RequireCommercialFeature("collab", "多人实时协同绘图", false, () => {
+            this.OpenCadCollabDialog();
         });
     }
 
@@ -51,6 +74,14 @@ partial class ZanCAD {
             }
             return;
         }
+        if (sub == "update") {
+            this.OpenCadUpdateDialog();
+            return;
+        }
+        if (sub == "legal" || sub == "eula" || sub == "privacy" || sub == "diag") {
+            this.OpenCadLegalDialog();
+            return;
+        }
         if (sub == "verify" || sub == "collab" || sub.StartsWith("collab ")) {
             string collabArg = "";
             if (sub.StartsWith("collab ")) {
@@ -58,24 +89,32 @@ partial class ZanCAD {
             }
             string lowerArg = collabArg.ToLower();
             if (lowerArg == "leave" || lowerArg == "disconnect") {
-                this.LeaveCadLiveCollabAsync();
+                this.LeaveCadLiveCollab();
                 return;
             }
-            this.RequireCommercialFeature("collab", "多人协同绘图", sub == "verify", () => {
+            this.RequireCommercialFeature("collab", "多人实时协同绘图", sub == "verify", () => {
                 if (sub == "verify") {
-                    ed.Say("ZanCAD 商业功能（多人协同绘图）服务端权益校验通过");
+                    ed.Say("ZanCAD 商业功能（多人实时协同绘图）服务端权益校验通过");
                     ed.Touch();
                     return;
                 }
+                if (lowerArg == "" || lowerArg == "panel" || lowerArg == "ui") {
+                    this.OpenCadCollabDialog();
+                    return;
+                }
                 if (lowerArg == "push") {
-                    this.PushCadLiveCollabSnapshotAsync();
+                    this.PushCadLiveCollabSnapshot();
+                    return;
+                }
+                if (lowerArg == "sel" || lowerArg == "selection") {
+                    this.PushCadSelectedEntitiesCollab();
                     return;
                 }
                 if (lowerArg == "sync" || lowerArg == "pull") {
-                    this.PollCadLiveCollabAsync();
+                    this.DrainCadLiveCollabOnUi();
                     return;
                 }
-                this.JoinCadLiveCollabAsync(collabArg);
+                this.StartCadLiveCollabSession(collabArg);
             });
             return;
         }

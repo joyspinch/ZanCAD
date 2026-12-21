@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Diagnostics;
+using Zan.Account;
 using Zan.Gui;
 using Zan.Gui.Widget;
 using Zan.AppUpdate;
@@ -21,7 +22,9 @@ partial class ZanCAD {
     bool updateBusy;
 
     string UpdateBase() {
-        string b = settings.UpdateBase != "" ? settings.UpdateBase : AppInfo.UpdateBase;
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string fallback = settings.UpdateBase != "" ? settings.UpdateBase : AppInfo.UpdateBase;
+        string b = rel != null ? rel.ResolveUpdateServerUrl(fallback) : fallback;
         if (b != "" && !b.EndsWith("/")) { b = b + "/"; }
         return b;
     }
@@ -187,7 +190,15 @@ partial class ZanCAD {
 
     // 校验并解到暂存目录。返回 ""=成功，否则为原因。
     string StageUpdate(ReleaseInfo r, string manPath, string zipPath) {
-        if (!AppUpdater.SetTrustedSigners(UpdateKeys.Trusted)) { return "no trusted update key"; }
+        bool keyReady = AppUpdater.SetTrustedSigners(UpdateKeys.Trusted);
+        if (!keyReady) {
+            AccountReleaseConfig rel = AccountReleaseConfig.Current();
+            string embeddedPem = rel != null ? rel.ResolveUpdatePublicKeyPem() : "";
+            if (embeddedPem != "") {
+                keyReady = AppUpdater.SetTrustedSignerPemBundle(embeddedPem) || AppUpdater.SetTrustedSigners(embeddedPem);
+            }
+        }
+        if (!keyReady) { return "no trusted update key"; }
         UpdateManifest m = UpdateManifest.LoadFromFile(manPath);
         if (m == null || !AppUpdater.VerifyManifestSignature(m, null)) { return I18n.T("the update is not genuine"); }
         if (m.version != r.Version || m.packageSha256.ToLower() != r.Sha256 || m.packageSize != r.Size) {
