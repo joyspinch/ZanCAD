@@ -1,0 +1,73 @@
+using System;
+using System.IO;
+using Zan.Diagnostics;
+
+// ZanCAD 崩溃守护、原生堆栈采样与一键脱敏诊断包服务（无头模块，供桌面入口、BatchCli 与回归测试共用）。
+public static class CadCrashDiagnostics {
+    public const string ProductName = "ZanCAD";
+    public const string ProductVersion = "1.0.0-beta.1";
+
+    public static string DefaultDataDir() {
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home.Length == 0) {
+            home = Environment.GetEnvironmentVariable("USERPROFILE");
+        }
+        if (home == null || home.Length == 0) {
+            return ".zancad";
+        }
+        return Path.Combine(home, ".zancad");
+    }
+
+    public static CrashBootStatus Bootstrap(string? customDataDir = null) {
+        string dir = (customDataDir != null && customDataDir.Length > 0)
+            ? customDataDir
+            : CadCrashDiagnostics.DefaultDataDir();
+        CrashBootStatus status = CrashGuard.Install(
+            CadCrashDiagnostics.ProductName,
+            CadCrashDiagnostics.ProductVersion,
+            dir);
+        if (dir.Length > 0) {
+            CrashGuard.RegisterConfigFile(Path.Combine(dir, "settings.json"));
+            CrashGuard.RegisterConfigFile(Path.Combine(Path.Combine(dir, "commercial_license"), "license.json"));
+            CrashGuard.RegisterLogFile(Path.Combine(dir, "cad.log"));
+        }
+        CrashGuard.RecordBreadcrumb("boot", "ZanCAD diagnostics initialized");
+        return status;
+    }
+
+    public static bool TryHandleCli(out int exitCode) {
+        return CrashGuard.TryHandleCli(out exitCode);
+    }
+
+    public static bool TryHandleCliArgs(string[]? args, out int exitCode) {
+        return CrashGuard.TryHandleCliArgs(args, out exitCode);
+    }
+
+    public static string DefaultExportPath(string? baseDir = null) {
+        string dir = (baseDir != null && baseDir.Length > 0)
+            ? baseDir
+            : CadCrashDiagnostics.DefaultDataDir();
+        string stamp = Convert.ToString(DateTime.GetCurrentUnixMilliseconds() / 1000L);
+        return Path.Combine(dir, "ZanCAD-diagnostics-" + stamp + ".zip");
+    }
+
+    public static bool ExportDiagnostics(string outPath, out string err) {
+        return CrashGuard.ExportDiagnostics(outPath, out err);
+    }
+
+    public static void RecordBreadcrumb(string category, string detail) {
+        CrashGuard.RecordBreadcrumb(category, detail);
+    }
+
+    public static string RecordException(string stage, Exception? ex, bool unhandled = true) {
+        return CrashGuard.RecordException(stage, ex, unhandled ? "unhandled" : "handled");
+    }
+
+    public static void MarkHealthy() {
+        CrashGuard.MarkHealthy();
+    }
+
+    public static void Shutdown() {
+        CrashGuard.Shutdown();
+    }
+}

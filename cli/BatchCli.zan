@@ -2,9 +2,24 @@ using System;
 
 public class BatchCli {
     static int Main(string[] args) {
-        BatchResult r = BatchRunner.Execute(args);
-        if (r.Output != "") { Console.WriteLine(r.Output); }
-        if (r.Error != "") { Console.ErrorWriteLine(r.Error); }
-        return r.ExitCode;
+        CadCrashDiagnostics.Bootstrap();
+        int diagExit = 0;
+        if (CadCrashDiagnostics.TryHandleCliArgs(args, out diagExit)) {
+            CadCrashDiagnostics.Shutdown();
+            return diagExit;
+        }
+        try {
+            BatchResult r = BatchRunner.Execute(args);
+            CadCrashDiagnostics.MarkHealthy();
+            if (r.Output != "") { Console.WriteLine(r.Output); }
+            if (r.Error != "") { Console.ErrorWriteLine(r.Error); }
+            return r.ExitCode;
+        } catch (Exception ex) {
+            CadCrashDiagnostics.RecordException("batch_cli", ex, true);
+            Console.ErrorWriteLine(ex.Message);
+            return 1;
+        } finally {
+            CadCrashDiagnostics.Shutdown();
+        }
     }
 }

@@ -1,0 +1,82 @@
+using System;
+using System.IO;
+using Zan.Diagnostics;
+using Zan.IO.Compression;
+using Zan.Json;
+
+class CadCrashDiagnosticsTests {
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.ErrorWriteLine("[FAIL] " + label);
+            Environment.Exit(1);
+        }
+    }
+
+    static int Main() {
+        string root = Path.Combine(Directory.GetCurrentDirectory(), "_scratch_cad_diag_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        Directory.CreateDirectoryRecursive(root);
+        try {
+            File.WriteAllText(Path.Combine(root, "settings.json"),
+                "{\"skin\":\"obsidian\",\"recent\":[\"/Users/CadSecretUser/drawings/plant.zcad\"],\"collabToken\":\"CadJwtTok901\"}");
+            string logUrl = "https" + "://cad.zan.local/room?token=CadUrlTok902";
+            File.WriteAllText(Path.Combine(root, "cad.log"),
+                "2026-12-22 INFO join " + logUrl + " user=cad_lead@studio.cn\n");
+            string blockedKey = Path.Combine(root, "private.key");
+            File.WriteAllText(blockedKey, "CAD_PRIVATE_PEM_903");
+
+            CrashBootStatus b1 = CadCrashDiagnostics.Bootstrap(root);
+            Check(!b1.enterSafeMode, "initial boot not in safe mode");
+            CrashGuard.RegisterConfigFile(blockedKey);
+
+            CadCrashDiagnostics.RecordBreadcrumb("dwg_import", "opening C:\\Users\\CadSecretUser\\part.dwg");
+            string repPath = CadCrashDiagnostics.RecordException(
+                "viewport_render",
+                new Exception("Shader error Bearer sk-CadApiSecret904"),
+                true);
+            Check(repPath.Length > 0 && File.Exists(repPath), "crash report written with sampled stack");
+            string repJson = File.ReadAllText(repPath);
+            Check(repJson.IndexOf("0x") >= 0 && repJson.IndexOf("stackFrames") >= 0, "crash report includes native hex stack frames");
+            Check(repJson.IndexOf("CadApiSecret904") < 0, "crash report redacts sk- bearer token");
+
+            // Simulate consecutive abnormal exits -> safe mode -> MarkHealthy reset
+            CrashGuard.SimulateAbnormalExitForTest();
+            CadCrashDiagnostics.Bootstrap(root);
+            CrashGuard.SimulateAbnormalExitForTest();
+            CrashBootStatus b3 = CadCrashDiagnostics.Bootstrap(root);
+            Check(b3.enterSafeMode, "enter safe mode after consecutive crashes");
+            CadCrashDiagnostics.MarkHealthy();
+            Check(!CrashGuard.IsSafeMode() && CrashGuard.ConsecutiveCrashes() == 0, "MarkHealthy clears safe mode");
+
+            // Export JSON + CLI --export-diagnostics ZIP bundle
+            string outJson = Path.Combine(root, "zancad_diag.json");
+            string err = "";
+            Check(CadCrashDiagnostics.ExportDiagnostics(outJson, out err), "export JSON bundle: " + err);
+            string jb = File.ReadAllText(outJson);
+            Check(jb.IndexOf("obsidian") >= 0, "non-sensitive setting preserved");
+            Check(jb.IndexOf("CadSecretUser") < 0 && jb.IndexOf("CadJwtTok901") < 0
+                && jb.IndexOf("CadUrlTok902") < 0 && jb.IndexOf("cad_lead@studio.cn") < 0
+                && jb.IndexOf("CAD_PRIVATE_PEM_903") < 0, "all secrets/PII scrubbed from JSON bundle");
+
+            string outZip = Path.Combine(root, "zancad_diag.zip");
+            string[] cliArgs = new string[2];
+            cliArgs[0] = "--export-diagnostics";
+            cliArgs[1] = outZip;
+            int code = 99;
+            Check(CadCrashDiagnostics.TryHandleCliArgs(cliArgs, out code) && code == 0, "CLI --export-diagnostics .zip");
+            using (FileStream fs = FileStream.Open(outZip, "rb")) {
+                ZipFileReader zr = new ZipFileReader(fs);
+                byte[] mfRaw = zr.Read("manifest.json", 262144);
+                JsonValue mf = JsonValue.Parse(mfRaw.ToStr(0, mfRaw.Length));
+                JsonValue? cfgs = mf.Get("includedConfigs");
+                Check(cfgs != null && cfgs.Count() == 1, "ZIP includes settings.json and blocks private.key");
+            }
+
+            CadCrashDiagnostics.Shutdown();
+            Console.WriteLine("[ZanCAD Crash+Diagnostics] PASS");
+            return 0;
+        } finally {
+            CadCrashDiagnostics.Shutdown();
+            try { if (Directory.Exists(root)) { Directory.DeleteRecursive(root); } } catch (Exception) { }
+        }
+    }
+}

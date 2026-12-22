@@ -111,9 +111,23 @@ partial class ZanCAD : Form {
     List<string> tipKeys;
 
     static void Main() {
+        CadCrashDiagnostics.Bootstrap();
+        int diagExit = 0;
+        if (CadCrashDiagnostics.TryHandleCli(out diagExit)) {
+            CadCrashDiagnostics.Shutdown();
+            if (diagExit != 0) { Environment.Exit(diagExit); }
+            return;
+        }
         Html.Install();
         ZanCAD window = new ZanCAD();
-        window.ShowWith(ControlFactory.Create, window.RegisterHandlers);
+        try {
+            window.ShowWith(ControlFactory.Create, window.RegisterHandlers);
+        } catch (Exception ex) {
+            CadCrashDiagnostics.RecordException("main_window", ex, true);
+            throw ex;
+        } finally {
+            CadCrashDiagnostics.Shutdown();
+        }
     }
 
     // ZanCAD.html 的声明式事件由 ModelBinder 在装载前校验。
@@ -286,6 +300,7 @@ partial class ZanCAD : Form {
         Ticker.OnTick = () => { OnTick(); };
         Ticker.Loop(30000);
         if (orphans.Count > 0 && (openOnStart == null || openOnStart == "") && (execOnStart == null || execOnStart == "")) { OfferRecovery(orphans); }
+        CadCrashDiagnostics.MarkHealthy();
     }
 
     // ---- DockHost 商用 IDE 工作区装配 ----
