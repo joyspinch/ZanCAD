@@ -11,7 +11,7 @@ using Zan.Gui.Cad.CanvasBridge;
 //   3) 2D 草图与 3D 实体同屏混合渲染 + 世界 XY 工程网格 + XYZ 三色轴标；
 //   4) 4 种商业视觉样式（Shaded+Edges / Shaded / Wireframe / X-Ray）+ 最多 6 实时 GPU 剖切面；
 //   5) 精确双精度射线拾取（支持剖切面剔除）+ 右上角交互式 3D ViewCube/三轴导航仪 + 状态 HUD。
-public class CadView3D {
+public class CadView3D : IDisposable {
     public P3 Target;
     public double Distance;
     public double OrthoHeight;
@@ -102,49 +102,54 @@ public class CadView3D {
     }
 
     public CadView3D() {
-        Target = new P3(0.0, 0.0, 15.0);
-        Origin = new P3(0.0, 0.0, 0.0);
-        Distance = 260.0;
-        OrthoHeight = 160.0;
-        gpuCam = new CadCamera3D();
-        identityMat = NativeMemory.Alloc(64);
-        CadMat4.SetIdentity(identityMat);
-        clipBuf = NativeMemory.Alloc(6 * 4 * 4);
-        solidMeshes = new Dictionary<int, CadMesh3D>();
-        solidVersions = new Dictionary<int, int>();
-        solidColors = new Dictionary<int, int>();
-        overflowMesh = new CadMesh3D();
-        overflowSelMesh = new CadMesh3D();
-        gridMesh = new CadMesh3D();
-        sketchMesh = new CadMesh3D();
-        faceHighlightMesh = new CadMesh3D();
-        gizmoMesh = new CadMesh3D();
-        workPlaneMesh = new CadMesh3D();
-        clashMesh = new CadMesh3D();
-        measureMesh = new CadMesh3D();
-        sectionCapMesh = new CadMesh3D();
-        groundShadowMesh = new CadMesh3D();
-        gizmoOrigin = new P3(0.0, 0.0, 0.0);
-        hudBtnX = new List<int>();
-        hudBtnY = new List<int>();
-        hudBtnW = new List<int>();
-        hudBtnH = new List<int>();
-        hudBtnCmd = new List<string>();
+        try {
+            Target = new P3(0.0, 0.0, 15.0);
+            Origin = new P3(0.0, 0.0, 0.0);
+            Distance = 260.0;
+            OrthoHeight = 160.0;
+            gpuCam = new CadCamera3D();
+            identityMat = NativeMemory.Alloc(64);
+            if (identityMat != 0) { CadMat4.SetIdentity(identityMat); }
+            clipBuf = NativeMemory.Alloc(6 * 4 * 4);
+            solidMeshes = new Dictionary<int, CadMesh3D>();
+            solidVersions = new Dictionary<int, int>();
+            solidColors = new Dictionary<int, int>();
+            overflowMesh = new CadMesh3D();
+            overflowSelMesh = new CadMesh3D();
+            gridMesh = new CadMesh3D();
+            sketchMesh = new CadMesh3D();
+            faceHighlightMesh = new CadMesh3D();
+            gizmoMesh = new CadMesh3D();
+            workPlaneMesh = new CadMesh3D();
+            clashMesh = new CadMesh3D();
+            measureMesh = new CadMesh3D();
+            sectionCapMesh = new CadMesh3D();
+            groundShadowMesh = new CadMesh3D();
+            gizmoOrigin = new P3(0.0, 0.0, 0.0);
+            hudBtnX = new List<int>();
+            hudBtnY = new List<int>();
+            hudBtnW = new List<int>();
+            hudBtnH = new List<int>();
+            hudBtnCmd = new List<string>();
+        } catch (Exception) {
+            this.Dispose();
+            throw;
+        }
     }
 
     public void Dispose() {
-        InvalidateAllMeshes();
-        if (gridMesh != null) { gridMesh.Dispose(); }
-        if (sketchMesh != null) { sketchMesh.Dispose(); }
-        if (faceHighlightMesh != null) { faceHighlightMesh.Dispose(); }
-        if (gizmoMesh != null) { gizmoMesh.Dispose(); }
-        if (workPlaneMesh != null) { workPlaneMesh.Dispose(); }
-        if (clashMesh != null) { clashMesh.Dispose(); }
-        if (measureMesh != null) { measureMesh.Dispose(); }
-        if (sectionCapMesh != null) { sectionCapMesh.Dispose(); }
-        if (groundShadowMesh != null) { groundShadowMesh.Dispose(); }
-        if (overflowMesh != null) { overflowMesh.Dispose(); }
-        if (overflowSelMesh != null) { overflowSelMesh.Dispose(); }
+        if (solidMeshes != null) { InvalidateAllMeshes(); }
+        if (gridMesh != null) { gridMesh.Dispose(); gridMesh = null; }
+        if (sketchMesh != null) { sketchMesh.Dispose(); sketchMesh = null; }
+        if (faceHighlightMesh != null) { faceHighlightMesh.Dispose(); faceHighlightMesh = null; }
+        if (gizmoMesh != null) { gizmoMesh.Dispose(); gizmoMesh = null; }
+        if (workPlaneMesh != null) { workPlaneMesh.Dispose(); workPlaneMesh = null; }
+        if (clashMesh != null) { clashMesh.Dispose(); clashMesh = null; }
+        if (measureMesh != null) { measureMesh.Dispose(); measureMesh = null; }
+        if (sectionCapMesh != null) { sectionCapMesh.Dispose(); sectionCapMesh = null; }
+        if (groundShadowMesh != null) { groundShadowMesh.Dispose(); groundShadowMesh = null; }
+        if (overflowMesh != null) { overflowMesh.Dispose(); overflowMesh = null; }
+        if (overflowSelMesh != null) { overflowSelMesh.Dispose(); overflowSelMesh = null; }
         if (identityMat != 0) { NativeMemory.Free(identityMat); identityMat = 0; }
         if (clipBuf != 0) { NativeMemory.Free(clipBuf); clipBuf = 0; }
     }

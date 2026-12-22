@@ -34,12 +34,16 @@ public class NetUtil {
         ExternalTarget t = ExternalTarget.Parse(url);
         if (t == null) { LastError = "bad_url"; return ""; }
         HttpClient cli = NetUtil.ClientFor(t, 15000, 4 * 1024 * 1024);
-        if (body != "") { cli.SetHeader("Content-Type", "application/json"); }
-        HttpResponse resp = null;
-        try { resp = await cli.SendBytesAsync(method, NetUtil.PathOf(t), body); } catch (Exception) { resp = null; }
-        if (resp == null || resp.statusCode == 0) { LastError = "network"; return ""; }
-        if (resp.statusCode < 200 || resp.statusCode >= 300) { LastError = "http_" + Convert.ToString(resp.statusCode); return ""; }
-        return resp.body;
+        try {
+            if (body != "") { cli.SetHeader("Content-Type", "application/json"); }
+            HttpResponse resp = null;
+            try { resp = await cli.SendBytesAsync(method, NetUtil.PathOf(t), body); } catch (Exception) { resp = null; }
+            if (resp == null || resp.statusCode == 0) { LastError = "network"; return ""; }
+            if (resp.statusCode < 200 || resp.statusCode >= 300) { LastError = "http_" + Convert.ToString(resp.statusCode); return ""; }
+            return resp.body;
+        } finally {
+            cli.Close();
+        }
     }
 
     public static async string Get(string url) { return await NetUtil.Request("GET", url, ""); }
@@ -57,15 +61,22 @@ public class NetUtil {
         Socket.Initialize();
         ExternalTarget t = ExternalTarget.Parse(url);
         if (t == null) { LastError = "bad_url"; return false; }
-        HttpClient cli = NetUtil.ClientFor(t, 600000, (int)maxBytes);
         if (File.Exists(localPath)) { File.Delete(localPath); }
-        long n = -1;
-        try { n = await cli.DownloadBinaryToFileAsync(NetUtil.PathOf(t), localPath); } catch (Exception) { n = -1; }
-        if (n <= 0) {
-            string e = cli.LastDownloadError();
-            LastError = e != "" ? e : "network";
-            return false;
+        HttpClient cli = NetUtil.ClientFor(t, 600000, (int)maxBytes);
+        try {
+            long n = -1;
+            try { n = await cli.DownloadBinaryToFileAsync(NetUtil.PathOf(t), localPath); } catch (Exception) { n = -1; }
+            if (n <= 0) {
+                string e = cli.LastDownloadError();
+                LastError = e != "" ? e : "network";
+                if (File.Exists(localPath)) {
+                    try { File.Delete(localPath); } catch (Exception) { }
+                }
+                return false;
+            }
+            return true;
+        } finally {
+            cli.Close();
         }
-        return true;
     }
 }
