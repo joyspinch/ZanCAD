@@ -2,46 +2,111 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Zan.Account;
+using Zan.AppUpdate;
 using Zan.Collab;
+using Zan.Commercial;
 using Zan.Json;
+using Zan.Keychain;
 
 // ZanCAD 统一账户与实时协同领域桥接器（headless，零 GUI 依赖，原生适配新版 Zan.* 拆分包）：
-//   - CadAccountManager：对接 Zan.Account，评估 zan_cad / zan_suite 权益并获取协同短令牌 JWT；
+//   - CadAccountManager：对接 Zan.Account + Zan.Commercial RS256 离线证书 + Zan.AppUpdate 防篡改校验；
 //   - CadCollabDocState：与 .zcad 文档 JSON 格式完全兼容的轻量图纸协同状态模型；
 //   - CadCollabBridge：将 CAD 图层/图元/整图快照操作编码为 Zan.Collab 通用协议并应用到图纸状态。
 public static class CadAccountManager {
     public const string ProductId = "zan_cad";
 
     public static string DefaultDataDir() {
-        string home = Environment.GetEnvironmentVariable("HOME");
+        string? home = Environment.GetEnvironmentVariable("HOME");
         if (home == null || home == "") { home = Environment.GetEnvironmentVariable("USERPROFILE"); }
         if (home == null || home == "") { return ".zancad"; }
         return Path.Combine(home, ".zancad");
     }
 
-    public static AccountSession? LoadSession(string dataDir) {
+    public static LicenseClient CreateOfflineLicenseClient(string? dataDir, Keychain? customKc = null) {
+        string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        LicenseClient cli = new LicenseClient();
+        cli.Server(rel.ResolveAccountServerUrl(""), rel.ResolveVendorName("Zan Software"));
+        cli.Product(CadAccountManager.ProductId);
+        if (dir != "") {
+            cli.WithStateDir(Path.Combine(dir, "commercial_license"));
+        }
+        cli.WithKeychain(customKc != null ? customKc : Keychain.Shared());
+        if (rel.entitlementPublicKeyPem != null && rel.entitlementPublicKeyPem.Trim() != "") {
+            cli.VendorPublicKeyPemBundle(rel.entitlementPublicKeyPem);
+        }
+        return cli;
+    }
+
+    public static bool VerifyInstalledManifest(string? appDir, out string summary) {
+        string dir = appDir != null && appDir != "" ? appDir : ".";
+        string mfPath = Path.Combine(dir, "manifest.json");
+        if (!File.Exists(mfPath)) {
+            summary = "no_manifest";
+            return true;
+        }
+        UpdateManifest? m = UpdateManifest.LoadFromFile(mfPath);
+        if (m == null) {
+            summary = "bad_manifest";
+            return false;
+        }
+        IntegrityReport rep = TamperDetector.Check(dir, m, null);
+        summary = rep.isClean ? "clean" : ("tampered:" + Convert.ToString(rep.tamperedCount) + ",missing:" + Convert.ToString(rep.missingCount));
+        return rep.isClean;
+    }
+
+    public static AccountSession? LoadSession(string? dataDir) {
         string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
         return AccountSessionStore.Load(dir);
     }
 
-    public static AccountEntitlement LoadEntitlement(string dataDir, long nowUnix) {
-        AccountSession? sess = CadAccountManager.LoadSession(dataDir);
-        if (sess == null || !sess.IsAuthenticated()) {
-            return AccountEntitlement.CommunityDefault(CadAccountManager.ProductId);
+    public static AccountEntitlement LoadEntitlement(string? dataDir, long nowUnix) {
+        string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
+        AccountSession? sess = CadAccountManager.LoadSession(dir);
+        if (sess != null && sess.IsAuthenticated()) {
+            AccountEntitlement ent = sess.EffectiveEntitlementVerified(CadAccountManager.ProductId, nowUnix, null, false);
+            if (ent.IsCommercialPaid()) {
+                return ent;
+            }
         }
-        return sess.EffectiveEntitlementVerified(CadAccountManager.ProductId, nowUnix, null, false);
+        LicenseClient lic = CadAccountManager.CreateOfflineLicenseClient(dir);
+        lic.EnsureLoaded();
+        LicenseState? st = lic.state;
+        if (st != null && st.mode == "signed" && st.product == CadAccountManager.ProductId
+            && (st.expiresAt == 0L || st.expiresAt > nowUnix)
+            && (st.deviceFp == "" || st.deviceFp == lic.DeviceFp())
+            && lic.StateAuthOk() && lic.SignedCertOk()) {
+            AccountEntitlement certEnt = new AccountEntitlement();
+            certEnt.productId = CadAccountManager.ProductId;
+            certEnt.edition = "pro";
+            certEnt.status = "active";
+            certEnt.expiresUnix = st.expiresAt;
+            return certEnt;
+        }
+        if (sess != null && sess.IsAuthenticated()) {
+            return sess.EffectiveEntitlementVerified(CadAccountManager.ProductId, nowUnix, null, false);
+        }
+        return AccountEntitlement.CommunityDefault(CadAccountManager.ProductId);
     }
 
     // 商业功能服务端强校验入口（基础绘图编辑免登录离线可用；collab/ai/cloud_sync 走服务端实时校验+签名宽限）。
     public static async AccountEntitlementVerifyResult VerifyCommercialFeatureAsync(
-        string dataDir, string featureKey, bool requireOnline) {
+        string? dataDir, string featureKey, bool requireOnline) {
         string dir = dataDir != null && dataDir != "" ? dataDir : CadAccountManager.DefaultDataDir();
         AccountSession? sess = CadAccountManager.LoadSession(dir);
+        if (!requireOnline && (sess == null || !sess.IsAuthenticated())) {
+            long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            AccountEntitlement offlineCert = CadAccountManager.LoadEntitlement(dir, nowUnix);
+            if (offlineCert.AllowsFeature(featureKey)) {
+                return AccountEntitlementVerifyResult.AllowOfflineGrace(
+                    CadAccountManager.ProductId, featureKey, offlineCert.edition, "企业 RS256 离线授权证书已验签放行", offlineCert.expiresUnix);
+            }
+        }
         return await AccountEntitlementGuard.CheckCommercialFeatureAsync(
             sess, CadAccountManager.ProductId, featureKey, dir, null, requireOnline);
     }
 
-    public static string ResolveCollabJwt(string dataDir) {
+    public static string ResolveCollabJwt(string? dataDir) {
         AccountSession? sess = CadAccountManager.LoadSession(dataDir);
         if (sess == null || !sess.IsAuthenticated()) { return ""; }
         return sess.ResolveCollabBearer();
