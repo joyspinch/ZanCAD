@@ -1022,7 +1022,7 @@ partial class ZanCAD : Form {
                 if (!fp.Contains("/") && !fp.Contains("\\")) { fp = dir + "/" + fp; }
                 SafeFile.DeleteQuiet(fp);
             }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
     }
 
     static int SendToPrinter(string pdf) {

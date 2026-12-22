@@ -871,7 +871,7 @@ public class ShxRegistry {
             for (int i = 0; i < files.Count; i = i + 1) {
                 if (Path.GetFileName(files[i]).ToLower() == tl) { return files[i]; }
             }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         return "";
     }
 

@@ -666,7 +666,7 @@ public class SheetPublisher {
         string outDir = isDirTarget ? rep.Target : Path.GetDirectoryName(rep.Target);
         if (outDir == null || outDir == "") { outDir = "."; }
         if (isDirTarget) {
-            try { Directory.CreateDirectory(outDir); } catch (Exception) { }
+            try { Directory.CreateDirectory(outDir); } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         } else {
             Document.EnsureParentDir(rep.Target);
         }
@@ -747,7 +747,7 @@ public class SheetPublisher {
             rep.ManifestPath = mf;
             JsonValue mo = JsonValue.NewObject();
             rep.WriteJson(mo);
-            try { File.WriteAllText(mf, mo.ToJson()); } catch (Exception) { }
+            try { File.WriteAllText(mf, mo.ToJson()); } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         }
         return rep;
     }
@@ -1097,12 +1097,12 @@ public class DrawingRecovery {
         try {
             JsonValue v = JsonValue.Parse(objText);
             if (v != null && v.IsObject()) { return v; }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         string cleaned = DrawingRecovery.RemoveTrailingCommas(objText);
         try {
             JsonValue v2 = JsonValue.Parse(cleaned);
             if (v2 != null && v2.IsObject()) { return v2; }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         return null;
     }
 

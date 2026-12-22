@@ -70,6 +70,6 @@ public class SafeFile {
     public static void DeleteQuiet(string path) {
         try {
             if (File.Exists(path)) { File.Delete(path); }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
     }
 }

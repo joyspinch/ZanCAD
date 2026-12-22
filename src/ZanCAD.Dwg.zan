@@ -34,7 +34,7 @@ partial class ZanCAD {
             return;
         }
         string err = doc.Open(dxf);
-        try { Directory.DeleteRecursive(work); } catch (Exception) { }
+        try { Directory.DeleteRecursive(work); } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         if (err != "") { ed.Say(I18n.T(err) + ": " + p); return; }
         // 打开的是转换结果：不把临时 DXF 当作文件路径；保存时默认存成同名 .zcad（已存在会先确认）
         doc.FilePath = "";

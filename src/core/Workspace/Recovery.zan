@@ -59,7 +59,7 @@ public class Recovery {
             o.PutStr("path", originalPath);
             o.PutBool("autosave", hasAutosave);
             WriteLock(o.ToJson());
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
     }
 
     // 刷新多文档标签心跳（保护所有脏标签页，避免后台标签崩溃丢数据）。
@@ -92,7 +92,7 @@ public class Recovery {
             o.PutBool("autosave", anySaved || File.Exists(AutosavePath()));
             o.Put("tabs", tabs);
             WriteLock(o.ToJson());
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
     }
 
     // 文档有改动且自上次自动保存后又变过时才写。返回 "" 表示已写或无需写。
@@ -292,7 +292,7 @@ public class AppSettings {
             for (int i = 0; i < Recent.Count; i = i + 1) { r.AppendStr(Recent[i]); }
             o.Put("recent", r);
             File.WriteAllText(Path, o.ToJson());
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
     }
 
     // 把 path 提到最近列表最前面（去重、限长）。

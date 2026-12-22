@@ -23,12 +23,12 @@ public class DwgBridge {
         roots.Add(pf != null && pf != "" ? pf : "C:\\Program Files");
         if (pf86 != null && pf86 != "") { roots.Add(pf86); }
         for (int r = 0; r < roots.Count; r = r + 1) {
-            string oda = roots[r] + "\\ODA";
+            string oda = Path.Combine(roots[r], "ODA");
             if (!Directory.Exists(oda)) { continue; }
             List<string> dirs = Directory.GetDirectoryPaths(oda);
             // 新版本排在后面，倒序优先
             for (int i = dirs.Count - 1; i >= 0; i = i - 1) {
-                if (InstallLayout.NameOf(dirs[i]).StartsWith("ODAFileConverter")) { c.Add(dirs[i] + "\\ODAFileConverter.exe"); }
+                if (InstallLayout.NameOf(dirs[i]).StartsWith("ODAFileConverter")) { c.Add(Path.Combine(dirs[i], "ODAFileConverter.exe")); }
             }
         }
         #elif LINUX

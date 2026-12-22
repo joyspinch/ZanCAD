@@ -1,5 +1,6 @@
 using System;
 using Zan.Gui;
+using System.IO;
 
 // 版本与构建信息（发布时更新 Version）。
 public class AppInfo {
@@ -25,7 +26,7 @@ public class AppInfo {
     public static string CrashLogDir(string home) {
         #if WINDOWS
         string la = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-        return (la != null && la != "" ? la : home) + "\\Zan\\logs";
+        return Path.Combine(Path.Combine(la != null && la != "" ? la : home, "Zan"), "logs");
         #elif LINUX
         string cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
         if (cache != null && cache != "") { return cache + "/zan/logs"; }

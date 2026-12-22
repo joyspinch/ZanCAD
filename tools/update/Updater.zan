@@ -19,9 +19,6 @@ class Updater {
     static string[] argv;
     static string logPath = "";
 
-    [DllImport("crt", EntryPoint = "zan_file_rename")]
-    static extern int RenamePath(string oldname, string newname);
-
     static string Opt(string name, string dflt) {
         for (int i = 0; i + 1 < argv.Length; i = i + 1) {
             if (argv[i] == name) { return argv[i + 1]; }
@@ -42,7 +39,7 @@ class Updater {
             string old = File.Exists(logPath) ? File.ReadAllText(logPath) : "";
             if (old.Length > 65536) { old = old.Substring(old.Length - 32768); }
             File.WriteAllText(logPath, old + line);
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[zancad-update] log write failed: " + ex.Message); }
     }
 
     static bool Alive(int pid) {
@@ -63,10 +60,17 @@ class Updater {
 
     static async bool Rename(string from, string to) {
         // Windows 上杀毒软件或资源管理器可能短暂占用文件：重试几次
+        string lastErr = "";
         for (int i = 0; i < 20; i = i + 1) {
-            if (Updater.RenamePath(from, to) == 0) { return true; }
+            try {
+                File.Move(from, to, false);
+                return true;
+            } catch (Exception ex) {
+                lastErr = ex.Message;
+            }
             await Task.Delay(500);
         }
+        if (lastErr != "") { Updater.Log("rename retry exhausted: " + lastErr); }
         return false;
     }
 
@@ -74,7 +78,7 @@ class Updater {
         List<string> a = new List<string>();
         int r;
         #if WINDOWS
-        r = Process.StartDetachedSafe(root + "\\ZanCAD.exe", a);
+        r = Process.StartDetachedSafe(Path.Combine(root, "ZanCAD.exe"), a);
         #elif LINUX
         r = Process.StartDetachedSafe(root + "/ZanCAD", a);
         #else

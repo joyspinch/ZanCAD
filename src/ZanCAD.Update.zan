@@ -73,7 +73,7 @@ partial class ZanCAD {
         try {
             string run = UpdateDir() + "/run";
             if (Directory.Exists(run)) { Directory.DeleteRecursive(run); }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         string root = InstallRoot();
         string parent = InstallLayout.ParentOf(root);
         string name = InstallLayout.NameOf(root);
@@ -84,7 +84,7 @@ partial class ZanCAD {
                 string dn = InstallLayout.NameOf(dirs[i]);
                 if (dn.StartsWith("." + name + ".update-")) { Directory.DeleteRecursive(dirs[i]); }
             }
-        } catch (Exception) { }
+        } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         if (UpdateBase() == "") { return; }
         if (InstallLayout.CheckDue(settings.UpdatesEnabled, settings.UpdateLastCheck, Recovery.Now())) { CheckUpdatesAsync(false); }
     }
@@ -184,7 +184,7 @@ partial class ZanCAD {
         if (err != "") { ed.Say(I18n.F("The update could not be downloaded: {0}", UpdateErrorText(err))); return; }
         string why = StageUpdate(r, manPath, zipPath);
         if (why != "") { ed.Say(I18n.F("The update could not be prepared: {0}", why)); return; }
-        try { Directory.DeleteRecursive(InstallLayout.ParentOf(zipPath)); } catch (Exception) { }
+        try { Directory.DeleteRecursive(InstallLayout.ParentOf(zipPath)); } catch (Exception ex) { Console.ErrorWriteLine("[ZanCAD] non-fatal: " + ex.Message); }
         OfferInstall();
     }
 
