@@ -2,5 +2,6 @@ name = ZanCAD
 type = gui
 entry = src/ZanCAD.zan
 target = exe
+capabilities = ["Clipboard", "File", "Native", "Net", "Process"]
 gen.embed = src/ZanCAD.html
 skins = 1
