@@ -7,7 +7,6 @@ using Zan.Gui;
 using Zan.Gui.Backend;
 using Zan.Gui.Widget;
 using Zan.Gui.Cad;
-using Zan.Gui.Cad.CanvasBridge;
 
 // 绘图视口：世界坐标 ⇄ 屏幕像素、网格、图元绘制（16.8 AA）、夹点编辑、动态输入 HUD、
 // 右键上下文菜单以及鼠标/滚轮/键盘交互。所有编辑语义都委托给 Editor。
@@ -331,6 +330,7 @@ public partial class CadView : Control {
     public double PxToWorld(double px) { return px / ViewScale; }
 
     static int ToFx(double px) { return (int)Math.Round(px * CadView.FxScale); }
+    static int ToPx(double px) { return (int)Math.Round(px); }
 
     // ---- 视口操作 ----
 
@@ -526,7 +526,7 @@ public partial class CadView : Control {
             Console.ErrorWriteLine("paint_us=" + Convert.ToString(us)
                                    + " grid_us=" + Convert.ToString(tGrid)
                                    + " ent_us=" + Convert.ToString(tEnt)
-                                   + " gpu=" + (CadCanvas.IsGpuAccelerated(c) ? "1" : "0")
+                                   + " gpu=" + (CadViewport.IsGpuAccelerated(c.SurfaceId()) ? "1" : "0")
                                    + " visible=" + Convert.ToString(lastVisible)
                                    + " scale=" + Geo.FmtPrec(ViewScale, 4));
         }
@@ -555,7 +555,7 @@ public partial class CadView : Control {
         bool show = Ed.ShowGrid && Ed.GridStep > 0.0;
         int minorCol = show ? CadView.GridMinor : 0;
         int majorCol = show ? CadView.GridMajor : 0;
-        CadCanvas.DrawGrid2D(c, gpuCam, step, 5, CadView.BgColor, minorCol, majorCol, CadView.AxisX, CadView.AxisY);
+        CadViewport.DrawGrid2D(c.SurfaceId(), gpuCam, step, 5, CadView.BgColor, minorCol, majorCol, CadView.AxisX, CadView.AxisY);
     }
 
     void PaintGrid(Canvas c) {
@@ -576,7 +576,7 @@ public partial class CadView : Control {
         long vj1 = (long)Math.Ceiling(vMax / step);
         if (ui1 - ui0 > 600 || vj1 - vj0 > 600) { return; }
         BBox view = VisibleWorldBox(4.0);
-        // 批量收集次网格与主网格线段，两次 DrawPolyBatchFx 调用完成旋转 UCS 网格
+        // 批量收集次网格与主网格线段，两次 DrawPolyBatch 调用完成旋转 UCS 网格
         for (int pass = 0; pass < 2; pass = pass + 1) {
             batchXs.Clear();
             batchCounts.Clear();
@@ -596,7 +596,7 @@ public partial class CadView : Control {
                 AppendClippedSegmentBatch(wa.X, wa.Y, wb.X, wb.Y, view);
             }
             if (batchCounts.Count > 0) {
-                c.DrawPolyBatchFx(batchXs, batchCounts, wantMajor ? CadView.GridMajor : CadView.GridMinor, 1);
+                c.DrawPolyBatch(batchXs, batchCounts, wantMajor ? CadView.GridMajor : CadView.GridMinor, 1);
             }
         }
     }
@@ -604,10 +604,10 @@ public partial class CadView : Control {
     void AppendClippedSegmentBatch(double ax, double ay, double bxw, double byw, BBox view) {
         double[] s = Geo.ClipSegment(ax, ay, bxw, byw, view.MinX, view.MinY, view.MaxX, view.MaxY);
         if (s == null) { return; }
-        batchXs.Add(CadView.ToFx(SX(s[0])));
-        batchXs.Add(CadView.ToFx(SY(s[1])));
-        batchXs.Add(CadView.ToFx(SX(s[2])));
-        batchXs.Add(CadView.ToFx(SY(s[3])));
+        batchXs.Add(CadView.ToPx(SX(s[0])));
+        batchXs.Add(CadView.ToPx(SY(s[1])));
+        batchXs.Add(CadView.ToPx(SX(s[2])));
+        batchXs.Add(CadView.ToPx(SY(s[3])));
         batchCounts.Add(2);
     }
 
@@ -1328,7 +1328,7 @@ public partial class CadView : Control {
         bool scaleChanged = gpuBuildScale > 0.0 && (ViewScale > gpuBuildScale * 1.4 || ViewScale < gpuBuildScale * 0.7);
         bool dragMaskActive = draggingGrip && gpuDragMaskId == gripEntId && gpuDragMaskId >= 0;
         bool dragMaskStale = (!draggingGrip && gpuDragMaskId >= 0) || (draggingGrip && gpuDragMaskId != gripEntId);
-        bool software = !CadCanvas.IsGpuAccelerated(c);
+        bool software = !CadViewport.IsGpuAccelerated(c.SurfaceId());
         bool backendChanged = software != cpuCurves;
         cpuCurves = software;
         bool needBase = backendChanged || gpuCachedEd != Ed || gpuCachedDoc != Ed.Doc || (!dragMaskActive && gpuSceneVersion != Ed.Doc.SceneVersion)
@@ -1354,12 +1354,12 @@ public partial class CadView : Control {
             HatchEnt h = (HatchEnt)gpuSolidHatches[i];
             if (h.Bounds().Overlaps(view)) { DrawHatch(c, h, gpuSolidHatchColors[i], view); }
         }
-        CadCanvas.DrawLayer2D(c, gpuBaseLayer, gpuCam);
+        gpuBaseLayer.Draw(c.SurfaceId(), gpuCam);
         for (int si = 0; si < gpuActiveSliceCount; si = si + 1) {
-            CadCanvas.DrawLayer2D(c, gpuSliceLayers[si], gpuCam);
+            gpuSliceLayers[si].Draw(c.SurfaceId(), gpuCam);
         }
         if (gpuAdaptiveEnts.Count > 0) {
-            CadCanvas.DrawLayer2D(c, gpuAdaptLayer, gpuCam);
+            gpuAdaptLayer.Draw(c.SurfaceId(), gpuCam);
         }
         for (int i = 0; i < gpuWipeouts.Count; i = i + 1) {
             WipeoutEnt wo = (WipeoutEnt)gpuWipeouts[i];
@@ -1378,7 +1378,7 @@ public partial class CadView : Control {
                 HatchEnt h = (HatchEnt)gpuSelSolidHatches[i];
                 if (h.Bounds().Overlaps(view)) { DrawHatch(c, h, CadView.SelColor, view); }
             }
-            CadCanvas.DrawLayer2D(c, gpuSelLayer, gpuCam);
+            gpuSelLayer.Draw(c.SurfaceId(), gpuCam);
             for (int i = 0; i < selVis.Count; i = i + 1) {
                 if (selVis[i] is XlineEnt) {
                     XlineEnt xl = (XlineEnt)selVis[i];
@@ -1502,16 +1502,16 @@ public partial class CadView : Control {
                 if (fs < 6) {
                     if (b.Width() * s < 1.2 && b.Height() * s < 1.2) { continue; }
                     if (batchCounts.Count > 0 && col != batchCol) {
-                        c.DrawPolyBatchFx(batchXs, batchCounts, batchCol, 1);
+                        c.DrawPolyBatch(batchXs, batchCounts, batchCol, 1);
                         batchXs.Clear();
                         batchCounts.Clear();
                     }
                     batchCol = col;
                     double cyw = (b.MinY + b.MaxY) * 0.5;
-                    batchXs.Add(CadView.ToFx(ox + b.MinX * s));
-                    batchXs.Add(CadView.ToFx(oy - cyw * s));
-                    batchXs.Add(CadView.ToFx(ox + b.MaxX * s));
-                    batchXs.Add(CadView.ToFx(oy - cyw * s));
+                    batchXs.Add(CadView.ToPx(ox + b.MinX * s));
+                    batchXs.Add(CadView.ToPx(oy - cyw * s));
+                    batchXs.Add(CadView.ToPx(ox + b.MaxX * s));
+                    batchXs.Add(CadView.ToPx(oy - cyw * s));
                     batchCounts.Add(2);
                     continue;
                 }
@@ -1527,7 +1527,7 @@ public partial class CadView : Control {
                 if (fs < 4) {
                     if (b.Width() * s < 1.2 && b.Height() * s < 1.2) { continue; }
                     if (batchCounts.Count > 0 && col != batchCol) {
-                        c.DrawPolyBatchFx(batchXs, batchCounts, batchCol, 1);
+                        c.DrawPolyBatch(batchXs, batchCounts, batchCol, 1);
                         batchXs.Clear();
                         batchCounts.Clear();
                     }
@@ -1550,25 +1550,25 @@ public partial class CadView : Control {
                             double yoff = mt.FlipY ? -mt.H * 0.5 : mt.H * 0.5;
                             double ax = lo.X - rdy * yoff;
                             double ay = lo.Y + rdx * yoff;
-                            batchXs.Add(CadView.ToFx(ox + ax * s));
-                            batchXs.Add(CadView.ToFx(oy - ay * s));
-                            batchXs.Add(CadView.ToFx(ox + (ax + rdx * lw) * s));
-                            batchXs.Add(CadView.ToFx(oy - (ay + rdy * lw) * s));
+                            batchXs.Add(CadView.ToPx(ox + ax * s));
+                            batchXs.Add(CadView.ToPx(oy - ay * s));
+                            batchXs.Add(CadView.ToPx(ox + (ax + rdx * lw) * s));
+                            batchXs.Add(CadView.ToPx(oy - (ay + rdy * lw) * s));
                             batchCounts.Add(2);
                         }
                     } else {
                         double cyw = (b.MinY + b.MaxY) * 0.5;
-                        batchXs.Add(CadView.ToFx(ox + b.MinX * s));
-                        batchXs.Add(CadView.ToFx(oy - cyw * s));
-                        batchXs.Add(CadView.ToFx(ox + b.MaxX * s));
-                        batchXs.Add(CadView.ToFx(oy - cyw * s));
+                        batchXs.Add(CadView.ToPx(ox + b.MinX * s));
+                        batchXs.Add(CadView.ToPx(oy - cyw * s));
+                        batchXs.Add(CadView.ToPx(ox + b.MaxX * s));
+                        batchXs.Add(CadView.ToPx(oy - cyw * s));
                         batchCounts.Add(2);
                     }
                     continue;
                 }
                 if (mt.HasBgMask()) {
                     if (batchCounts.Count > 0) {
-                        c.DrawPolyBatchFx(batchXs, batchCounts, batchCol, 1);
+                        c.DrawPolyBatch(batchXs, batchCounts, batchCol, 1);
                         batchXs.Clear();
                         batchCounts.Clear();
                     }
@@ -1629,7 +1629,7 @@ public partial class CadView : Control {
             }
         }
         if (batchCounts.Count > 0) {
-            c.DrawPolyBatchFx(batchXs, batchCounts, batchCol, 1);
+            c.DrawPolyBatch(batchXs, batchCounts, batchCol, 1);
             batchXs.Clear();
             batchCounts.Clear();
         }
@@ -1678,7 +1678,7 @@ public partial class CadView : Control {
                     AppendClippedSegmentBatch(segs[k], segs[k + 1], segs[k + 2], segs[k + 3], view);
                 }
                 if (batchCounts.Count > 0) {
-                    c.DrawPolyBatchFx(batchXs, batchCounts, col, 1);
+                    c.DrawPolyBatch(batchXs, batchCounts, col, 1);
                 }
                 return;
             }
@@ -1974,12 +1974,12 @@ public partial class CadView : Control {
         batchCounts.Clear();
         for (int k = 0; k + 3 < segs.Count; k = k + 4) {
             if (inside) {
-                int x0 = CadView.ToFx(ox + segs[k] * s);
-                int y0 = CadView.ToFx(oy - segs[k + 1] * s);
-                int x1 = CadView.ToFx(ox + segs[k + 2] * s);
-                int y1 = CadView.ToFx(oy - segs[k + 3] * s);
+                int x0 = CadView.ToPx(ox + segs[k] * s);
+                int y0 = CadView.ToPx(oy - segs[k + 1] * s);
+                int x1 = CadView.ToPx(ox + segs[k + 2] * s);
+                int y1 = CadView.ToPx(oy - segs[k + 3] * s);
                 if (x0 == x1 && y0 == y1) {
-                    c.FillRect((int)Math.Round(ox + segs[k] * s), (int)Math.Round(oy - segs[k + 1] * s), thick, thick, col);
+                    c.FillRect(x0, y0, thick, thick, col);
                 } else {
                     batchXs.Add(x0); batchXs.Add(y0);
                     batchXs.Add(x1); batchXs.Add(y1);
@@ -1990,7 +1990,7 @@ public partial class CadView : Control {
             }
         }
         if (batchCounts.Count > 0) {
-            c.DrawPolyBatchFx(batchXs, batchCounts, col, thick);
+            c.DrawPolyBatch(batchXs, batchCounts, col, thick);
             batchXs.Clear();
             batchCounts.Clear();
         }

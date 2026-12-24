@@ -7,7 +7,6 @@ using Zan.Gui;
 using Zan.Gui.Backend;
 using Zan.Gui.Widget;
 using Zan.Gui.Cad;
-using Zan.Gui.Cad.CanvasBridge;
 
 // 绘图视口：世界坐标 ⇄ 屏幕像素、网格、图元绘制（16.8 AA）、夹点编辑、动态输入 HUD、
 // 右键上下文菜单以及鼠标/滚轮/键盘交互。所有编辑语义都委托给 Editor。
@@ -1142,7 +1141,7 @@ public partial class CadView : Control {
                     AppendClippedSegmentBatch(segs[k], segs[k + 1], segs[k + 2], segs[k + 3], view);
                 }
                 if (batchCounts.Count > 0) {
-                    c.DrawPolyBatchFx(batchXs, batchCounts, CadView.SnapColor, 1);
+                    c.DrawPolyBatch(batchXs, batchCounts, CadView.SnapColor, 1);
                     batchXs.Clear();
                     batchCounts.Clear();
                 }
@@ -1167,10 +1166,10 @@ public partial class CadView : Control {
         List<double> dash = new List<double>(); dash.Add(PxToWorld(6)); dash.Add(-PxToWorld(4));
         dashSegScratch.Clear(); LineTypes.Dashify(line,dash,1.0,dashSegScratch);
         for (int i = 0; i+3 < dashSegScratch.Count; i=i+4) {
-            batchXs.Add(CadView.ToFx(SX(dashSegScratch[i])));
-            batchXs.Add(CadView.ToFx(SY(dashSegScratch[i+1])));
-            batchXs.Add(CadView.ToFx(SX(dashSegScratch[i+2])));
-            batchXs.Add(CadView.ToFx(SY(dashSegScratch[i+3])));
+            batchXs.Add(CadView.ToPx(SX(dashSegScratch[i])));
+            batchXs.Add(CadView.ToPx(SY(dashSegScratch[i+1])));
+            batchXs.Add(CadView.ToPx(SX(dashSegScratch[i+2])));
+            batchXs.Add(CadView.ToPx(SY(dashSegScratch[i+3])));
             batchCounts.Add(2);
         }
     }
@@ -1181,7 +1180,7 @@ public partial class CadView : Control {
         if (locked && (!dynActive || (dyn.Valid() && cur.Same(CursorWorld)))) {
             batchXs.Clear(); batchCounts.Clear();
             AppendGuide(tracking.GuideX,cur,area); AppendGuide(tracking.GuideY,cur,area);
-            if (batchCounts.Count > 0) { c.DrawPolyBatchFx(batchXs,batchCounts,col,2); }
+            if (batchCounts.Count > 0) { c.DrawPolyBatch(batchXs,batchCounts,col,2); }
             batchXs.Clear(); batchCounts.Clear();
             int r = app.Scale(5);
             c.DrawRect(x-r,y-r,r*2,r*2,col,2);

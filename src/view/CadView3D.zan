@@ -2,7 +2,6 @@ using System;
 using System.Runtime.InteropServices;
 using Zan.Gui;
 using Zan.Gui.Cad;
-using Zan.Gui.Cad.CanvasBridge;
 
 // 商业级实时 3D CAD GPU 视口控制器（基于 Zan.Gui.Cad OpenGL 3.3 / GLES 3.0 / WebGL 2.0 管线）。
 // 关键工程特性：
@@ -427,7 +426,7 @@ public class CadView3D : IDisposable {
         SyncGpuCamera(ed, vw, vh);
 
         // 启动 GPU 3D 渲染会话（4x MSAA + 深度缓冲 + 6 剖切面）
-        bool started = CadCanvas.Begin3D(c, vx, vy, vw, vh, Bg3D, 4, gpuCam);
+        bool started = CadViewport.Begin3D(c.SurfaceId(), vx, vy, vw, vh, Bg3D, 4, gpuCam);
         if (started) {
             // 1) 世界地面网格、柔和接触阴影与 2D 草图（不参与剖切）
             CadViewport.ClearClipPlanes();
@@ -497,7 +496,7 @@ public class CadView3D : IDisposable {
             // 3f) Rhino 风格复合 Gumball 变换手柄（平移箭头 + 旋转弧环 + 缩放方块）
             DrawTransformGizmo(ed);
 
-            CadCanvas.End3D(c);
+            CadViewport.End3D(c.SurfaceId());
         } else {
             // CPU 回退保护（无 OpenGL 上下文时至少画出干净背景与 2D 线框提示）
             c.FillRect(vx, vy, vw, vh, Bg3D);

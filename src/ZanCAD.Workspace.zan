@@ -2314,10 +2314,6 @@ partial class ZanCAD : Form {
         string appTitle = AccountReleaseConfig.Current().ResolveAppTitle("ZanCAD");
         string title = appTitle + " — " + name + be + (doc.Dirty ? " *" : "");
         ui.SetTitle(title);
-        App app = ui.GetApp();
-        if (app != null) {
-            app.SetChromeStatus(I18n.F("Layer: {0}", doc.CurrentLayer), doc.Dirty ? I18n.T("modified") : "");
-        }
         int selCnt = doc.SelectionCount();
         string selBadge = selCnt > 0 ? (I18n.F("Selected {0}", Convert.ToString(selCnt)) + " · ") : "";
         string status = selBadge + doc.CurrentSheet().Name + be + " · "
